@@ -13,6 +13,9 @@ from cognee.infrastructure.databases.vector.embeddings.LiteLLMEmbeddingEngine im
 
 
 class _WordTokenizer:
+    model_input_limit = None
+    special_tokens = 0
+
     def count_tokens(self, text):
         return len(text.split())
 
@@ -103,7 +106,7 @@ class _FakeAiohttpResponse:
 
 
 @pytest.mark.asyncio
-async def test_ollama_sums_the_per_prompt_counts(monkeypatch):
+async def test_ollama_sums_the_per_request_counts(monkeypatch):
     import aiohttp
 
     from cognee.infrastructure.databases.vector.embeddings.OllamaEmbeddingEngine import (
@@ -112,16 +115,114 @@ async def test_ollama_sums_the_per_prompt_counts(monkeypatch):
 
     monkeypatch.setenv("MOCK_EMBEDDING", "false")
     with patch.object(OllamaEmbeddingEngine, "get_tokenizer", return_value=_WordTokenizer()):
-        engine = OllamaEmbeddingEngine(model="nomic-embed-text", dimensions=2)
+        engine = OllamaEmbeddingEngine(model="nomic-embed-text", dimensions=2, batch_size=2)
 
     def fake_post(self, url, *, json, **kwargs):
-        return _FakeAiohttpResponse({"embeddings": [[1.0, 0.0]], "prompt_eval_count": 4})
+        vectors = [[1.0, 0.0] for _ in json["input"]]
+        return _FakeAiohttpResponse({"embeddings": vectors, "prompt_eval_count": 4})
 
     monkeypatch.setattr(aiohttp.ClientSession, "post", fake_post)
     result = await engine.embed_text(["a", "b", "c"])
 
     assert len(result) == 3
-    assert result.tokens == 12
+    assert result.tokens == 8  # two requests
+
+
+@pytest.mark.asyncio
+async def test_ollama_sends_texts_in_batches(monkeypatch):
+    import aiohttp
+
+    from cognee.infrastructure.databases.vector.embeddings.OllamaEmbeddingEngine import (
+        OllamaEmbeddingEngine,
+    )
+
+    monkeypatch.setenv("MOCK_EMBEDDING", "false")
+    with patch.object(OllamaEmbeddingEngine, "get_tokenizer", return_value=_WordTokenizer()):
+        engine = OllamaEmbeddingEngine(model="nomic-embed-text", dimensions=1, batch_size=32)
+    sent = []
+
+    def fake_post(self, url, *, json, **kwargs):
+        sent.append(json["input"])
+        return _FakeAiohttpResponse({"embeddings": [[float(text)] for text in json["input"]]})
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", fake_post)
+    texts = [str(index) for index in range(70)]
+    result = await engine.embed_text(texts)
+
+    assert [len(batch) for batch in sent] == [32, 32, 6]
+    assert result == [[float(text)] for text in texts]
+
+
+@pytest.mark.asyncio
+async def test_ollama_refuses_a_reply_with_fewer_vectors_than_texts(monkeypatch):
+    """The old single-prompt /api/embeddings answers a batch with one vector; matching
+    it to the texts would attach later vectors to the wrong ones."""
+    import aiohttp
+
+    from cognee.infrastructure.databases.vector.embeddings.OllamaEmbeddingEngine import (
+        OllamaEmbeddingEngine,
+    )
+
+    monkeypatch.setenv("MOCK_EMBEDDING", "false")
+    with patch.object(OllamaEmbeddingEngine, "get_tokenizer", return_value=_WordTokenizer()):
+        engine = OllamaEmbeddingEngine(model="nomic-embed-text", dimensions=1, batch_size=32)
+    calls = {"count": 0}
+
+    def fake_post(self, url, *, json, **kwargs):
+        calls["count"] += 1
+        return _FakeAiohttpResponse({"embedding": [1.0]})
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", fake_post)
+
+    with pytest.raises(ValueError, match=r"1 vectors for 32 texts.*/api/embed"):
+        await engine._get_embeddings([str(index) for index in range(32)])
+    assert calls["count"] == 1  # final, not retried
+
+    # Callers, HTTP clients included, see the cause in the message itself.
+    from cognee.infrastructure.databases.exceptions import EmbeddingException
+
+    with pytest.raises(EmbeddingException) as raised:
+        await engine.embed_text([str(index) for index in range(32)])
+    assert "1 vectors for 32 texts" in raised.value.message
+    assert "/api/embed" in raised.value.message
+
+
+@pytest.mark.asyncio
+async def test_ollama_errors_from_other_libraries_do_not_reach_the_message(monkeypatch):
+    """aiohttp's errors carry the request URL, query-string credentials included, and the
+    EmbeddingException message is returned to API callers."""
+    import aiohttp
+    from tenacity import stop_after_attempt
+
+    from cognee.infrastructure.databases.exceptions import EmbeddingException
+    from cognee.infrastructure.databases.vector.embeddings.OllamaEmbeddingEngine import (
+        OllamaEmbeddingEngine,
+    )
+
+    class _UnreadableResponse(_FakeAiohttpResponse):
+        status = 200
+
+        async def json(self):
+            request_info = SimpleNamespace(real_url="http://ollama/api/embed?key=SECRET-KEY")
+            raise aiohttp.ContentTypeError(
+                request_info, (), status=200, message="unexpected mimetype: text/html"
+            )
+
+    monkeypatch.setenv("MOCK_EMBEDDING", "false")
+    with patch.object(OllamaEmbeddingEngine, "get_tokenizer", return_value=_WordTokenizer()):
+        engine = OllamaEmbeddingEngine(model="nomic-embed-text", dimensions=1)
+    monkeypatch.setattr(
+        OllamaEmbeddingEngine,
+        "_get_embeddings",
+        OllamaEmbeddingEngine._get_embeddings.retry_with(stop=stop_after_attempt(1)),
+    )
+    monkeypatch.setattr(
+        aiohttp.ClientSession, "post", lambda self, url, **kwargs: _UnreadableResponse({})
+    )
+
+    with pytest.raises(EmbeddingException) as raised:
+        await engine.embed_text(["hello"])
+    assert "SECRET-KEY" not in raised.value.message
 
 
 FASTEMBED = "cognee.infrastructure.databases.vector.embeddings.FastembedEmbeddingEngine"

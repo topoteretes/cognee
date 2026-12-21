@@ -7,14 +7,18 @@ from cognee.modules.retrieval.utils.results import display_value, payload, resul
 
 
 def _attached_conflict_texts(retrieved_objects: dict) -> set[str]:
-    """Conflict explanations the chunk and entity sections already carry.
+    """Conflict explanations the chunk, entity and fact sections already carry.
 
     They get one block of their own at the end, so the related-facts section
     must not repeat them.
     """
     return {
         text
-        for item in (*retrieved_objects.get("chunks", []), *retrieved_objects.get("entities", []))
+        for item in (
+            *retrieved_objects.get("chunks", []),
+            *retrieved_objects.get("entities", []),
+            *retrieved_objects.get("facts", []),
+        )
         for text in payload(item).get("conflicts", [])
     }
 
@@ -40,7 +44,7 @@ def format_hybrid_context_batch(global_contexts, retrieved_objects_list) -> list
 
 
 def extract_context_object_ids(retrieved_objects: Any) -> dict[str, list[str]] | None:
-    # Facts are EdgeType vector rows, not graph nodes, so they stay excluded.
+    # Facts carry only the id of their text, no node or edge id, so they add nothing here.
     # Rendered entity edges contribute edge_object_id when the graph stamped one.
     if not isinstance(retrieved_objects, dict):
         return None

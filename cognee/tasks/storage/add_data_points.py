@@ -28,8 +28,10 @@ from cognee.tasks.storage.exceptions import (
     InvalidDataPointsInAddDataPointsError,
 )
 
-from .chunk_ownership import collect_chunk_ownership
-from .index_data_points import index_data_points, indexing_budget
+from .chunk_ownership import collect_chunk_ownership, ownership_from_owner_map
+from .index_data_points import index_data_points
+
+# Deprecated, does nothing; still importable from this module for code that patches it.
 from .index_graph_edges import index_graph_edges
 
 if TYPE_CHECKING:
@@ -71,6 +73,25 @@ def _group_by_extra_keys(owner_map: dict) -> dict:
     return groups
 
 
+def _edge_identity(edge) -> tuple[str, str, str]:
+    return (str(edge[0]), str(edge[1]), str(edge[2]))
+
+
+def _ledger_groups(elements: list, identity, owner_map: dict | None, data_id, every_owner: bool):
+    """Elements per owning data id, for the rollback ledger.
+
+    An element ``owner_map`` does not name belongs to ``data_id``. A node has
+    one ledger row per owner (``every_owner``); an edge row holds a single
+    owner, so an edge goes to its first.
+    """
+    groups: dict = {}
+    for element in elements:
+        element_owners = (owner_map or {}).get(identity(element)) or [data_id]
+        for owner in element_owners if every_owner else element_owners[:1]:
+            groups.setdefault(owner, []).append(element)
+    return groups
+
+
 async def _run_to_completion(*coroutines) -> None:
     """Run the coroutines concurrently; raise the first error once every one has finished.
 
@@ -94,8 +115,9 @@ async def add_data_points(
     embed_triplets: bool | None = None,
     ctx: Optional["PipelineContext"] = None,
     graph_only: bool = False,
-    index_edges: bool = True,
+    index_edges: bool | None = None,
     replace_nodes: bool = False,
+    owner_map: dict | None = None,
 ) -> list[DataPoint]:
     """
     Add a batch of data points to the graph database by extracting nodes and edges,
@@ -105,25 +127,36 @@ async def add_data_points(
         data_points: Data points to process and insert into the graph.
         custom_edges: Custom edges between datapoints.
         embed_triplets: Deprecated and ignored (SDK-1115); removed in the next
-            release. Triplet embeddings were removed: graph completion searches
-            edges through the ``EdgeType_relationship_name`` index written here.
+            release. Triplet embeddings were removed.
         ctx: Pipeline runtime context (user, dataset, data_item).
         graph_only: Persist graph nodes and edges without initializing or writing
             a vector engine. Intended for deterministic extraction pipelines.
-        index_edges: Also embed the relationship names of the written edges
-            (the ``EdgeType_relationship_name`` index). ``index_chunks_for_search``
-            passes False: its edges are structural only and the final write of
-            the same chunks indexes them.
+        index_edges: Deprecated and ignored; removed in the next release. Edges
+            are not embedded: search reads them from the graph and ranks them
+            with the vectors of the nodes they join.
         replace_nodes: Store every node that already exists with the incoming
             properties (``add_nodes(replace=True)``), for tasks that change an
             existing node on purpose, such as a rewritten description.
+        owner_map: For a batch whose elements come from several data items (an
+            import): the ids of the data items owning each element, keyed by
+            node id (``str``) or by edge identity (source id, target id,
+            relationship name, each ``str``), first owner first. Deleting a
+            data item then removes what only it owns. An element not named is
+            owned by ``ctx.data_item``, as without the map. On a graph that
+            keeps ownership in the relational ledger an edge has one owner,
+            its first.
     """
     if embed_triplets is not None:
         warnings.warn(
             "add_data_points(embed_triplets=...) is deprecated and ignored: triplet embeddings "
-            "were removed, and graph completion uses the EdgeType_relationship_name index "
-            "that add_data_points writes. Drop the argument; it will be removed in "
-            "the next release.",
+            "were removed. Drop the argument; it will be removed in the next release.",
+            FutureWarning,
+            stacklevel=2,
+        )
+    if index_edges is not None:
+        warnings.warn(
+            "add_data_points(index_edges=...) is deprecated and ignored: edges are no longer "
+            "embedded. Drop the argument; it will be removed in the next release.",
             FutureWarning,
             stacklevel=2,
         )
@@ -207,34 +240,25 @@ async def add_data_points(
             # rollback ledger is written BEFORE the graph/vector writes so a
             # failed write can always be swept by the rollback handler.
             async with get_async_session() as session:
-                await upsert_nodes(
-                    nodes,
-                    tenant_id=user.tenant_id,
-                    user_id=user.id,
-                    dataset_id=dataset.id,
-                    data_id=data_id,
-                    session=session,
-                    pipeline_run_id=pipeline_run_id,
+                ledger = {
+                    "tenant_id": user.tenant_id,
+                    "user_id": user.id,
+                    "dataset_id": dataset.id,
+                    "session": session,
+                    "pipeline_run_id": pipeline_run_id,
+                }
+                node_groups = _ledger_groups(
+                    nodes, lambda node: str(node.id), owner_map, data_id, every_owner=True
                 )
-                await upsert_edges(
-                    edges,
-                    tenant_id=user.tenant_id,
-                    user_id=user.id,
-                    dataset_id=dataset.id,
-                    data_id=data_id,
-                    session=session,
-                    pipeline_run_id=pipeline_run_id,
-                )
-                if custom_edges:
-                    await upsert_edges(
-                        custom_edges,
-                        tenant_id=user.tenant_id,
-                        user_id=user.id,
-                        dataset_id=dataset.id,
-                        data_id=data_id,
-                        session=session,
-                        pipeline_run_id=pipeline_run_id,
+                for owner_id, owned_nodes in node_groups.items():
+                    await upsert_nodes(owned_nodes, data_id=owner_id, **ledger)
+                # The data point edges first, then the custom ones.
+                for edge_list in (edges, custom_edges):
+                    edge_groups = _ledger_groups(
+                        edge_list or [], _edge_identity, owner_map, data_id, every_owner=False
                     )
+                    for owner_id, owned_edges in edge_groups.items():
+                        await upsert_edges(owned_edges, data_id=owner_id, **ledger)
                 await session.commit()
 
     # Graph provenance is folded INTO the graph write so a node/edge is
@@ -255,9 +279,14 @@ async def add_data_points(
     if stores_provenance:
         fold_source_ref_key = make_source_ref_key(dataset.id, data_id)
         fold_run_arg = str(pipeline_run_id) if pipeline_run_id else None
-        ownership = await collect_chunk_ownership(data_points, dataset.id, data_id)
-        if not ownership.has_chunks:
-            ownership = None
+        if owner_map is not None:
+            # The caller states the owners: an imported batch belongs to the
+            # memories its elements were derived from, not to chunks of one item.
+            ownership = ownership_from_owner_map(owner_map, dataset.id)
+        else:
+            ownership = await collect_chunk_ownership(data_points, dataset.id, data_id)
+            if not ownership.has_chunks:
+                ownership = None
 
     def _group_nodes():
         groups: dict = {}
@@ -340,6 +369,7 @@ async def add_data_points(
             for keys, edge_keys in _group_by_extra_keys(in_batch).items():
                 identities = [EdgeIdentity(key[0], key[1], key[2]) for key in edge_keys]
                 await graph_engine.attach_edge_source_refs(identities, list(keys), fold_run_arg)
+        if ownership and ownership.has_chunks:
             # Relationship edges this batch's chunks produced but did not write
             # because the graph already held them. They gain their new owners
             # by ref attach alone — no rewrite, so stored edge properties
@@ -364,12 +394,10 @@ async def add_data_points(
     #     the vector collection directly and happily returns it — content from
     #     a run that reported failure, served to users, permanently.
     #
-    # So a node's vector is written only after its graph row, and an edge's
-    # vector only after its graph row. Across the two kinds the writes do
-    # overlap: the node vectors are written while the edge graph rows are, since
-    # neither depends on the other, and the edge vectors follow the edge rows.
-    # Finishing every graph write before any vector write was measured slower,
-    # because nothing overlapped any more.
+    # So a node's vector is written only after its graph row (edges have no
+    # vectors). The node vectors are written while the edge graph rows are, since
+    # neither depends on the other; finishing every graph write before any vector
+    # write was measured slower, because nothing overlapped any more.
     # Nodes index_chunks_for_search embedded earlier in this run (SDK-397) keep
     # their graph upsert but are not embedded a second time, on either path.
     already_indexed = ctx.extras.get(SEARCH_INDEXED_IDS) if ctx is not None else None
@@ -382,6 +410,9 @@ async def add_data_points(
         # Written in their own call, after the data point edges (COG-3488).
         # Note: custom_edges is already normalized (with nodes) above, before the
         # rollback-ledger upsert, so no second ensure_default_edge_properties here.
+        if owner_map is not None:
+            await _write_edges_grouped(custom_edges)
+            return
         await graph_engine.add_edges(
             custom_edges,
             source_ref_key=fold_source_ref_key,
@@ -408,29 +439,14 @@ async def add_data_points(
     else:
         await _write_nodes_grouped()
 
-        # One budget for both halves, so together they stay within
-        # EMBEDDING_MAX_CONCURRENT_DATA_POINTS at the provider and a slow store holds
-        # back embedding for both. The nodes are handed over as they are:
-        # index_data_points copies only what it must.
-        budget = indexing_budget(vector_engine)
-
-        async def _index_nodes():
-            await index_data_points(nodes_to_embed, vector_engine=vector_engine, budget=budget)
-
-        async def _write_edges_then_index():
+        async def _write_edges():
             await _write_edges_grouped(edges)
             if custom_edges:
                 await _write_custom_edges()
-            if index_edges:
-                # One pass over both edge lists: an edge type they share is
-                # embedded and written once, not once per list.
-                await index_graph_edges(
-                    edges + custom_edges if custom_edges else edges,
-                    vector_engine=vector_engine,
-                    budget=budget,
-                )
 
-        await _run_to_completion(_index_nodes(), _write_edges_then_index())
+        await _run_to_completion(
+            index_data_points(nodes_to_embed, vector_engine=vector_engine), _write_edges()
+        )
 
     if custom_edges:
         edges.extend(custom_edges)
@@ -462,7 +478,7 @@ async def add_data_points(
                     EdgeIdentity(edge_key[0], edge_key[1], edge_key[2])
                 )
         # Produced-but-existing relationship edges (see the non-hybrid path).
-        if ownership:
+        if ownership and ownership.has_chunks:
             for edge_key, owners in ownership.edge_owners.items():
                 if edge_key in written_edge_keys:
                     continue

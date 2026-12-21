@@ -1,7 +1,7 @@
 """``@cognee status``: who the member is to cognee, what cognee does with this channel, and
 the workspace's sync.
 
-Copied from cognee.modules.integrations.slack.status (cognee dev, 2026-11-12).
+Copied from cognee.modules.integrations.slack.status (cognee dev, 2026-11-30).
 
 Every row comes from data the code already keeps: the member's link, the connection's
 metadata (installer, selection, command allowlist, last sync counts), the answer's own scope
@@ -22,6 +22,7 @@ from cognee.modules.integrations.models.IntegrationCredential import Integration
 from cognee.modules.users.methods import get_user
 
 from cognee_connector_slack.cognee_host import channel_membership
+from cognee_connector_slack.cognee_host.options import history_since
 from cognee_connector_slack.cognee_host.persistence import PROVIDER, channel_allowed
 from cognee_connector_slack.cognee_host.sync import (
     LAST_SYNC_COUNTS_KEY,
@@ -61,6 +62,7 @@ async def status_message(
         ],
         [
             ("Memory", await _memory(credential)),
+            ("History", _history(credential)),
             ("Last sync", _last_sync(credential)),
             ("Next sync", await _next_sync(credential)),
         ],
@@ -138,6 +140,11 @@ async def _memory(credential: IntegrationCredential) -> str:
         f"{_count(len(selected), 'channel')} synced"
         f" ({shown} public, {len(selected) - shown} private) · {_count(items, 'conversation')}"
     )
+
+
+def _history(credential: IntegrationCredential) -> str:
+    since = history_since(credential.provider_metadata)
+    return "Everything" if since is None else f"From {since}"
 
 
 def _count(number: int, noun: str) -> str:

@@ -7,7 +7,6 @@ import io
 from pypdf import PdfReader, PdfWriter
 
 TYPE1_FONT = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"
-TYPE0_FONT_WITHOUT_DESCENDANTS = b"<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-H>>"
 
 
 def _pdf(objects: list[tuple[int, bytes]]) -> bytes:
@@ -54,9 +53,9 @@ def text_pdf(
 
 
 VALID = text_pdf()
-# pypdf raises on each of these; the exception kind varies by pypdf release.
+# pypdf raises on each of these; the exception kind varies by pypdf release. A Type0 font
+# without descendants was a third case: pypdf 6.21.4 and later read that file.
 CORRUPT_PDFS = {
-    "font without descendants": text_pdf(font=TYPE0_FONT_WITHOUT_DESCENDANTS),
     "unsupported filter": text_pdf(stream_filter=b"/Filter/Fl?teDecode"),
     "catalog without pages": text_pdf(catalog=b"<</Type/Catalog/Pagez 2 0 R>>"),
 }

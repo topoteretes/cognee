@@ -1,11 +1,13 @@
 """Move one cognee dataset between sandboxes as a COGX archive. Runs inside the sandbox.
 
-COGX is cognee's exchange format: a directory with ``manifest.json`` plus one
-JSONL file per record kind (entities, facts, documents, raw graph nodes),
-and, with ``include_permissions=True``, a ``permissions.json`` holding the
-dataset's owner and ACL grants with their credentials. ``cognee.export()``
-writes it; ``cognee.remember(COGXArchiveSource(dir))`` restores it with no
-LLM call (the graph is re-stored as it was; only embeddings are recomputed).
+COGX is cognee's exchange format. A COGX 1.0 archive is an Open Memory Protocol
+bundle: a directory with ``manifest.json``, ``memories.jsonl`` (the dataset's
+content) and ``tombstones.jsonl`` (what was forgotten), the graph beside them
+under ``cognee/graph/`` (entities, facts, raw graph nodes), and, with
+``include_permissions=True``, a ``permissions.json`` holding the dataset's
+owner and ACL grants with their credentials. ``cognee.export()`` writes it;
+``cognee.remember(OMPSource(dir, apply_permissions=True))`` restores it with
+no LLM call (the graph is re-stored as it was; only embeddings are recomputed).
 
 Two commands, one per side of a handover::
 
@@ -36,7 +38,7 @@ import cognee
 from cognee.infrastructure.databases.relational import create_db_and_tables
 from cognee.modules.data.methods import get_datasets
 from cognee.modules.migration.archive import pack_archive, unpack_archive
-from cognee.modules.migration.sources.cogx_archive import COGXArchiveSource
+from cognee.modules.migration.sources.omp import OMPSource
 from cognee.modules.users.methods import get_user_by_email
 
 # Written next to manifest.json so the importing side knows what it holds.
@@ -60,7 +62,8 @@ async def export_cmd(as_email: str, token_file: Path, out_dir: Path) -> None:
     tarball = pack_archive(out_dir, out_dir.with_suffix(out_dir.suffix + ".tar.gz"))
     print(
         f"[cogx] exported dataset '{result.dataset_name}' ({dataset_id}) as {as_email}: "
-        f"{result.num_nodes} nodes, {result.num_edges} edges"
+        f"{result.num_nodes} nodes, {result.num_edges} edges, "
+        f"{result.num_memories} memories, {result.num_tombstones} tombstones"
     )
     print(f"[cogx] archive files: {', '.join(files)}")
     print(f"[cogx] packed -> {tarball} ({tarball.stat().st_size / 1e3:.0f} kB)")
@@ -78,8 +81,10 @@ async def import_cmd(archive: Path, token_file: Path) -> None:
         # The importer is this sandbox's default user (a superuser, created on
         # first use). The archive's owner and granted users are recreated from
         # permissions.json and the dataset is restored under the owner.
+        # permissions.json is a Cognee file beside the OMP bundle: it is
+        # applied only when the import asks for it.
         result = await cognee.remember(
-            COGXArchiveSource(root), dataset_name=sidecar["dataset_name"]
+            OMPSource(root, apply_permissions=True), dataset_name=sidecar["dataset_name"]
         )
 
     summary = next((i for i in result.items if i.get("kind") == "migration_import"), {})
@@ -88,6 +93,9 @@ async def import_cmd(archive: Path, token_file: Path) -> None:
         f"{summary.get('graph_nodes', '?')} nodes, {summary.get('graph_edges', '?')} edges, "
         f"status {result.status}"
     )
+    # One outcome per memory and tombstone of the bundle (result.receipt has each).
+    outcomes = ", ".join(f"{n} {k}" for k, n in sorted(summary.get("outcome_counts", {}).items()))
+    print(f"[cogx] receipt: {outcomes or 'no records'}")
     for email, permissions_ in grants.items():
         print(f"[cogx] grant restored: {email} -> {', '.join(permissions_)}")
 

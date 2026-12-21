@@ -138,4 +138,4 @@ async def test_search_forwards_retriever_specific_config():
 
     url, kwargs = posts[0]
     assert url == "http://server/api/v1/search"
-    assert kwargs["json"]["retriever_specific_config"] == {"chunks_top_k": 3}
+    assert kwargs["json"]["retrieverSpecificConfig"] == {"chunks_top_k": 3}

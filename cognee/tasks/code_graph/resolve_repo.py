@@ -1,13 +1,14 @@
 """Resolve repository specs (local paths or remote git URLs) to local clones.
 
-Used by ``remember(..., content_type="code")`` so callers can pass a GitHub
-URL (or a list of them) and get the enola code-graph pipeline run on a local
-shallow clone, and by ``add()`` to recognise a GitHub/GitLab repository URL
-(:func:`code_repo_clone_url`) and clone it the same way. Clones live under
-``BaseConfig.repos_root_directory`` (``~/.cognee/repos`` by default) and are
-reused across calls; an existing clone is refreshed with a best-effort
-``git pull``. A ``branch`` can be chosen for a remote repository; each branch is
-cloned into a directory of its own.
+Used by ``add()`` to recognise a GitHub/GitLab repository URL
+(:func:`code_repo_clone_url`) and shallow-clone it for the enola code-graph
+route, and to clone every spec of a call that declares its repositories
+(``codegraph_config={"treat_as_repository": True}``). Clones live under
+``BaseConfig.repos_root_directory`` (``~/.cognee/repos`` by default), in a
+directory per tenant (or per user outside a tenant) when a caller is known. An
+existing clone is reused only after the caller's own fetch succeeds; a failed
+fetch raises. Callers of one clone take turns. A ``branch`` can be chosen for a
+remote repository; each branch is cloned into a directory of its own.
 """
 
 import asyncio
@@ -16,6 +17,7 @@ import hashlib
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -23,13 +25,12 @@ from fastapi import status
 
 from cognee.base_config import get_base_config
 from cognee.exceptions import CogneeSystemError
+from cognee.infrastructure.locks.repo_clone_lock import repo_clone_lock
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("code_graph")
 
 _REMOTE_PREFIXES = ("https://", "http://", "git@", "ssh://")
-
-_GIT_TIMEOUT_SECONDS = 600
 
 # github.com / gitlab.com repository roots are detected by shape; any other
 # host is a repository only when the URL ends in ".git". These are the
@@ -85,6 +86,18 @@ def default_clones_dir() -> Path:
     return Path(get_base_config().repos_root_directory)
 
 
+def owner_clones_dir(user) -> Path:
+    """The clones of one tenant, or of one user outside any tenant:
+    ``<default_clones_dir()>/<tenant id or user id>``.
+
+    Keyed the way a dataset's data root is, so the clones of different tenants
+    never share a directory. Users of one tenant share it;
+    ``resolve_repo_source`` reuses a clone only for a caller that can fetch the
+    repository itself.
+    """
+    return default_clones_dir() / str(user.tenant_id or user.id)
+
+
 class CodeRepositoryError(CogneeSystemError):
     def __init__(
         self,
@@ -112,7 +125,8 @@ def code_repo_clone_url(spec) -> str | None:
     GitLab's ``/-/`` pages) and forge site pages (``/topics/x``, ``/explore``)
     name pages, not repositories, and are left to the web-page path. ``git@``
     and ``ssh://`` specs are not detected: they have no web-page reading to
-    disambiguate from and stay explicit via ``remember(content_type="code")``.
+    disambiguate from and stay explicit via
+    ``codegraph_config={"treat_as_repository": True}``.
 
     The returned URL is normalised for ``git clone``: query and fragment
     dropped, trailing slash removed, userinfo (a token) kept -- redact it with
@@ -250,6 +264,52 @@ _LFS_OFF_ARGS = (
     "filter.lfs.required=false",
 )
 _LFS_OFF_ENV = {"GIT_LFS_SKIP_SMUDGE": "1"}
+# git authenticates with what the caller passed and nothing else: it must never
+# ask the server's terminal for a username or password in the caller's place.
+_NO_PROMPT_ENV = {"GIT_TERMINAL_PROMPT": "0"}
+# A transfer that stalls is stopped by git itself: below 1 KB/s for 60 s, git gives
+# up and cleans up after itself, like any failed clone or fetch. A large repository
+# that keeps arriving is never cut off, however long it takes. (HTTP(S) remotes,
+# the forge URLs; an ssh remote follows the server's own ssh settings.)
+_STALL_LIMIT_BYTES_PER_SECOND = 1000
+_STALL_SECONDS = 60
+
+
+def _stall_args() -> tuple:
+    return (
+        "-c",
+        f"http.lowSpeedLimit={_STALL_LIMIT_BYTES_PER_SECOND}",
+        "-c",
+        f"http.lowSpeedTime={_STALL_SECONDS}",
+    )
+
+
+def read_git(repo_path: Path, *args: str, stdin: str | None = None) -> tuple[int, str] | None:
+    """Run one read-only git command in a folder: ``(exit code, stdout)``.
+
+    None when git is not installed. For questions about a checkout (its commit, its
+    remote, the files it ignores); it blocks, so call it from a thread.
+    """
+    git_binary = shutil.which("git")
+    if git_binary is None:
+        return None
+    answer = subprocess.run(
+        [git_binary, "-C", str(repo_path), *args],
+        input=stdin.encode() if stdin is not None else None,
+        capture_output=True,
+        check=False,
+    )
+    return answer.returncode, answer.stdout.decode(errors="replace")
+
+
+def repository_key(url: str) -> str:
+    """What two spellings of one remote share: ``host/owner/repo``, lower-cased.
+
+    ``https://github.com/org/repo.git`` and ``git@github.com:org/repo`` name the
+    same repository and get the same key.
+    """
+    tail = url.strip().split("://")[-1].rsplit("@", 1)[-1].replace(":", "/")
+    return tail.rstrip("/").removesuffix(".git").lower()
 
 
 async def _run_git(args, cwd: Path | None = None, env: dict | None = None) -> tuple:
@@ -261,20 +321,23 @@ async def _run_git(args, cwd: Path | None = None, env: dict | None = None) -> tu
     process = await asyncio.create_subprocess_exec(
         git_binary,
         *_LFS_OFF_ARGS,
+        *_stall_args(),
         *args,
         cwd=str(cwd) if cwd else None,
-        env={**os.environ, **_LFS_OFF_ENV, **(env or {})},
+        env={**os.environ, **_LFS_OFF_ENV, **_NO_PROMPT_ENV, **(env or {})},
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        _stdout, stderr = await asyncio.wait_for(
-            process.communicate(), timeout=_GIT_TIMEOUT_SECONDS
-        )
-    except asyncio.TimeoutError:
-        process.kill()
+        _stdout, stderr = await process.communicate()
+    except asyncio.CancelledError:
+        # The caller went away (a cancelled request). git has to have stopped before
+        # the clone's lock passes to the next caller, who would otherwise meet its lock
+        # files. Terminated, not killed, so that git removes those files itself.
+        if process.returncode is None:
+            process.terminate()
         await process.wait()
-        raise CodeRepositoryError(message=f"git {args[0]} timed out after {_GIT_TIMEOUT_SECONDS}s.")
+        raise
     return process.returncode, stderr.decode(errors="replace")
 
 
@@ -299,15 +362,21 @@ async def resolve_repo_source(
     """Return a local directory for the repo spec, shallow-cloning remote URLs.
 
     Local paths are validated and returned as-is. Remote URLs are cloned with
-    ``--depth 1`` into ``clones_dir`` (default :func:`default_clones_dir`); an
-    existing clone is reused after a best-effort ``git pull --ff-only``.
+    ``--depth 1`` into ``clones_dir`` (default :func:`default_clones_dir`; callers
+    with a user pass :func:`owner_clones_dir`). An existing clone is reused only
+    after this call fetches the repository with its own ``credentials`` and resets
+    the clone to what it fetched; a fetch that fails raises, so a clone made with
+    another caller's token is never served to a caller who cannot fetch it.
+    Calls for one clone directory take turns (:func:`repo_clone_lock`): git fails a
+    fetch that meets another's in the same clone, so a second caller waits for the
+    first and then fetches for itself. Other clones are never waited for.
     Remote resolution follows ``ALLOW_HTTP_REQUESTS``: API calls need an
     explicit opt-in; other surfaces allow it unless a set value disables it. The
     refusal names the setting and reports HTTP 403.
 
     ``branch`` clones that branch instead of the remote's default, into a directory of
-    its own (see :func:`_clone_slug`); reusing it fetches and resets, which follows a
-    force push. A branch the remote does not have raises, and a local path rejects
+    its own (see :func:`_clone_slug`); fetching and resetting follows a force push on
+    either. A branch the remote does not have raises, and a local path rejects
     ``branch``.
 
     ``credentials`` is the preferred way to authenticate against a private
@@ -406,54 +475,65 @@ async def resolve_repo_source(
     def _branch_not_found() -> CodeRepositoryError:
         return CodeRepositoryError(message=f"Branch '{branch}' was not found in '{clean_url}'.")
 
-    if (target / ".git").is_dir():
-        # Legacy URL-embedded credentials: fetch from the explicit URL
-        # instead of the stored remote (which is deliberately
-        # credential-free). Out-of-band credentials ride the environment.
-        if branch is None:
-            pull_args = ["pull", "--ff-only"] + ([url] if has_credentials else [])
-            returncode, stderr = await _run_git(pull_args, cwd=target, env=auth_env)
-        else:
+    # One caller at a time writes this clone: git fails a clone or a fetch that meets
+    # the lock files of another. Held for the git commands only, never while the
+    # repository is read, and only callers of this same directory wait.
+    async with repo_clone_lock(target):
+        if (target / ".git").is_dir():
+            # An existing clone is used only once this call has fetched the
+            # repository with its own credentials: the clone may have been made with
+            # someone else's. So a failed fetch raises; it never falls back to the
+            # clone on disk.
+            #
             # Fetch and reset, not pull: a rebased or force-pushed branch is not a
-            # fast-forward. The ref is spelled out because git resolves a bare name
-            # itself (a tag before a branch, '+x' as a force refspec).
+            # fast-forward, and a shallow clone that cannot fast-forward would
+            # otherwise never refresh again. Legacy URL-embedded credentials fetch
+            # from the explicit URL instead of the stored remote (which is
+            # deliberately credential-free); out-of-band credentials ride the
+            # environment. A branch is spelled out as a ref because git resolves a
+            # bare name itself (a tag before a branch, '+x' as a force refspec);
+            # no branch follows the remote's default.
             remote = url if has_credentials else "origin"
-            fetch_args = ["fetch", "--depth", "1", remote, f"refs/heads/{branch}"]
-            returncode, stderr = await _run_git(fetch_args, cwd=target, env=auth_env)
-            if returncode != 0 and await _remote_ref_missing(url, branch, auth_env):
-                raise _branch_not_found()
-            if returncode == 0:
-                returncode, stderr = await _run_git(["reset", "--hard", "FETCH_HEAD"], cwd=target)
-        if returncode != 0:
-            # A stale clone is still indexable; the caller asked for the repo,
-            # not for freshness guarantees.
-            logger.warning(
-                "Reusing existing clone at %s (refresh failed: %s)", target, _scrub(stderr[-500:])
+            ref = f"refs/heads/{branch}" if branch is not None else "HEAD"
+            returncode, stderr = await _run_git(
+                ["fetch", "--depth", "1", remote, ref], cwd=target, env=auth_env
             )
-        return target
+            if returncode != 0:
+                if branch is not None and await _remote_ref_missing(url, branch, auth_env):
+                    raise _branch_not_found()
+                raise CodeRepositoryError(
+                    message=f"Could not fetch '{clean_url}' to refresh its clone: "
+                    f"{_scrub(stderr[-1000:])}"
+                )
+            returncode, stderr = await _run_git(["reset", "--hard", "FETCH_HEAD"], cwd=target)
+            if returncode != 0:
+                raise CodeRepositoryError(
+                    message=f"Could not update the clone of '{clean_url}': {_scrub(stderr[-1000:])}"
+                )
+            return target
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # Checked first: 'clone --branch' falls back to a tag of that name and leaves HEAD
-    # detached, which no later fetch of the branch would follow.
-    if branch is not None and await _remote_ref_missing(url, branch, auth_env):
-        raise _branch_not_found()
-    logger.info("Cloning %s into %s", clean_url, target)
-    # core.symlinks=false: git otherwise materializes symlinks committed in the
-    # remote, and nothing re-validates paths under the clone afterwards -- a repo
-    # containing '.enola -> ~/.ssh' would have the enola snapshot written through it,
-    # and 'mod.py -> /proc/self/environ' would be read into the code graph. With this
-    # set, git writes each symlink as a regular file containing its target path.
-    # Passed via -c on clone so it is persisted into the new repo's config and the
-    # later 'git pull --ff-only' honours it too.
-    branch_args = ["--branch", branch] if branch is not None else []
-    returncode, stderr = await _run_git(
-        ["clone", "-c", "core.symlinks=false", "--depth", "1", *branch_args, url, str(target)],
-        env=auth_env,
-    )
-    if returncode != 0:
-        raise CodeRepositoryError(
-            message=f"Failed to clone '{clean_url}': {_scrub(stderr[-1000:])}"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Checked first: 'clone --branch' falls back to a tag of that name and leaves HEAD
+        # detached, which no later fetch of the branch would follow.
+        if branch is not None and await _remote_ref_missing(url, branch, auth_env):
+            raise _branch_not_found()
+        logger.info("Cloning %s into %s", clean_url, target)
+        # core.symlinks=false: git otherwise materializes symlinks committed in the
+        # remote, and nothing re-validates paths under the clone afterwards -- a repo
+        # containing '.enola -> ~/.ssh' would have the enola snapshot written through it,
+        # and 'mod.py -> /proc/self/environ' would be read into the code graph. With this
+        # set, git writes each symlink as a regular file containing its target path.
+        # Passed via -c on clone so it is persisted into the new repo's config and the
+        # later fetch and reset honour it too.
+        branch_args = ["--branch", branch] if branch is not None else []
+        returncode, stderr = await _run_git(
+            ["clone", "-c", "core.symlinks=false", "--depth", "1", *branch_args, url, str(target)],
+            env=auth_env,
         )
-    if has_credentials:
-        await _run_git(["remote", "set-url", "origin", clean_url], cwd=target)
-    return target
+        if returncode != 0:
+            raise CodeRepositoryError(
+                message=f"Failed to clone '{clean_url}': {_scrub(stderr[-1000:])}"
+            )
+        if has_credentials:
+            await _run_git(["remote", "set-url", "origin", clean_url], cwd=target)
+        return target

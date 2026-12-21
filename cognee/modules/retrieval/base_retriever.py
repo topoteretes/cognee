@@ -205,16 +205,15 @@ class BaseRetriever(ABC):
         """Analyze a session turn before retrieval and fail open to the original query.
 
         The sequential search path calls it unless ``only_context`` is set or the class
-        sets ``supports_session_turn_preparation = False``. A turn judged not to need an
-        answer is acknowledged without retrieval; otherwise its ``effective_query`` drives
-        retrieval and context.
+        sets ``supports_session_turn_preparation = False``. Its ``effective_query`` drives
+        retrieval and context. Feedback classification never suppresses a memory lookup.
         """
         try:
             from cognee.infrastructure.session.get_session_manager import get_session_manager
             from cognee.infrastructure.session.session_manager import SessionTurnPreparation
 
             if not query:
-                return SessionTurnPreparation(should_answer=True, effective_query=query or "")
+                return SessionTurnPreparation(effective_query=query or "")
 
             session_manager = get_session_manager()
             return await session_manager.prepare_session_turn(
@@ -228,7 +227,7 @@ class BaseRetriever(ABC):
             )
             from cognee.infrastructure.session.session_manager import SessionTurnPreparation
 
-            return SessionTurnPreparation(should_answer=True, effective_query=query or "")
+            return SessionTurnPreparation(effective_query=query or "")
 
     @user_resolution_scope()
     async def get_completion(self, query: str) -> list[str] | list[dict]:

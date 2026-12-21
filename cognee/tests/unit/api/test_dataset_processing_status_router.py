@@ -104,7 +104,9 @@ def test_processing_status_returns_counts_and_items(authenticated_client, monkey
             {"id": str(pending_id), "name": "fresh.md", "completed": False},
         ],
     }
-    helper.assert_awaited_once_with(dataset_id, pipeline_name="cognify_pipeline")
+    helper.assert_awaited_once_with(
+        dataset_id, pipeline_name="cognify_pipeline", legacy_pipeline_name=None
+    )
 
 
 def test_processing_status_empty_dataset(authenticated_client, monkeypatch):
@@ -134,7 +136,9 @@ def test_processing_status_forwards_pipeline_query_param(authenticated_client, m
     )
 
     assert response.status_code == 200
-    helper.assert_awaited_once_with(dataset_id, pipeline_name="add_pipeline")
+    helper.assert_awaited_once_with(
+        dataset_id, pipeline_name="add_pipeline", legacy_pipeline_name=None
+    )
 
 
 def test_processing_status_unknown_or_unauthorized_dataset_is_404(

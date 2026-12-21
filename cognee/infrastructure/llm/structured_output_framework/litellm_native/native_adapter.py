@@ -46,6 +46,7 @@ from tenacity import (
 from cognee.infrastructure.files.utils.open_data_file import open_data_file
 from cognee.infrastructure.llm.exceptions import (
     ContentPolicyFilterError,
+    LLMEmptyResponseError,
     raise_if_budget_exhausted,
 )
 from cognee.infrastructure.llm.retry_config import llm_retry_condition, llm_retry_stop_condition
@@ -106,6 +107,22 @@ def _nonstrict_response_format(response_model: type[BaseModel]) -> dict:
             "strict": False,
         },
     }
+
+
+def _reply_content(response: litellm.ModelResponse, model: str) -> str:
+    """Return the reply text; raise ``LLMEmptyResponseError`` when the model wrote none."""
+    choice = response.choices[0]
+    if choice.message.content:
+        return choice.message.content
+    usage = getattr(response, "usage", None)
+    raise LLMEmptyResponseError(
+        model=model,
+        finish_reason=getattr(choice, "finish_reason", None),
+        completion_tokens=getattr(usage, "completion_tokens", None),
+        reasoning_tokens=getattr(
+            getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None
+        ),
+    )
 
 
 def _attach_raw_response(instance: BaseModel, response) -> BaseModel:
@@ -314,7 +331,7 @@ class NativeLiteLLMAdapter:
                 **merged_kwargs,
             )
             response = cast(litellm.ModelResponse, response)
-        raw_content = response.choices[0].message.content or "{}"
+        raw_content = _reply_content(response, model)
         return _attach_raw_response(response_model.model_validate_json(raw_content), response)
 
     async def _acreate_json_fallback(
@@ -331,8 +348,8 @@ class NativeLiteLLMAdapter:
     ) -> BaseModel:
         """Ask for a JSON object with the schema injected into the prompt.
 
-        On a validation failure we retry up to ``_MAX_VALIDATION_RETRIES`` times,
-        feeding the error back so the model can self-correct.
+        On an empty or invalid reply we retry up to ``_MAX_VALIDATION_RETRIES``
+        times, feeding the problem back so the model can self-correct.
         """
         schema_json = json.dumps(response_model.model_json_schema(), indent=2)
         augmented_system_prompt = (
@@ -345,7 +362,12 @@ class NativeLiteLLMAdapter:
         last_error: Exception | None = None
         for attempt in range(_MAX_VALIDATION_RETRIES):
             user_content = text_input
-            if last_error is not None:
+            if isinstance(last_error, LLMEmptyResponseError):
+                user_content = (
+                    f"{text_input}\n\n"
+                    "Your previous response was empty. Respond with the JSON object."
+                )
+            elif last_error is not None:
                 user_content = (
                     f"{text_input}\n\n"
                     f"Your previous response failed validation with this error:\n"
@@ -368,17 +390,19 @@ class NativeLiteLLMAdapter:
                 )
                 response = cast(litellm.ModelResponse, response)
 
-            raw_content = _strip_json_fence(response.choices[0].message.content or "{}")
             try:
+                raw_content = _strip_json_fence(_reply_content(response, model))
                 return _attach_raw_response(
                     response_model.model_validate_json(raw_content), response
                 )
-            except (ValidationError, json.JSONDecodeError) as exc:
+            except (LLMEmptyResponseError, ValidationError, json.JSONDecodeError) as exc:
                 last_error = exc
                 logger.warning(
-                    "litellm_native validation retry %s/%s: %s",
+                    "litellm_native: %s json fallback attempt %s/%s for %s failed: %s",
+                    model,
                     attempt + 1,
                     _MAX_VALIDATION_RETRIES,
+                    response_model.__name__,
                     exc,
                 )
 
@@ -418,14 +442,14 @@ class NativeLiteLLMAdapter:
                         strict=strict,
                         **merged_kwargs,
                     )
-                except ValidationError as error:
-                    # Output that fails app-side validation must not bubble into
-                    # the tenacity retry: that re-sends the same prompt blindly
-                    # (no error feedback) under a 240s stop floor. The
-                    # prompted-JSON path below has the self-correcting retry
-                    # loop, so route there instead.
+                except (LLMEmptyResponseError, ValidationError) as error:
+                    # An empty reply or output that fails app-side validation
+                    # must not bubble into the tenacity retry: that re-sends the
+                    # same prompt blindly (no error feedback) under a 240s stop
+                    # floor. The prompted-JSON path below has the self-correcting
+                    # retry loop, so route there instead.
                     logger.warning(
-                        "litellm_native: %s native output failed validation for %s; "
+                        "litellm_native: %s native reply for %s was unusable; "
                         "using json fallback (%s)",
                         model,
                         response_model.__name__,

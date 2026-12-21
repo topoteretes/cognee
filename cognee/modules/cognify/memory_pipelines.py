@@ -26,7 +26,9 @@ nothing in the pipeline package knows about the chain.
 The indexing run rolls back per item: an item that failed loses its chunks,
 the items that completed keep theirs, and the cognify run stores the failed
 item's chunks itself in its final write. That holds while the indexing run
-records failed items and carries on (``RAISE_INCREMENTAL_LOADING_ERRORS=false``).
+records failed items and carries on (``RAISE_INCREMENTAL_LOADING_ERRORS=false``,
+or its items ran in other processes through a data item executor, where a
+failed item arrives recorded).
 A failure it raises (its setup, the vector store, or by default any failed
 item, the policy the cognify run applies to its own items) fails the cognify
 run at once with that cause: extraction would hit it again after re-reading
@@ -82,6 +84,7 @@ _SHARED_RUN_PARAMS = (
     "embedding_config",
     "data_cache",
     "skip_connection_test",
+    "data_item_executor",
 )
 
 # The stage name the cognify run's subscribers see while the indexing run works.
@@ -214,13 +217,13 @@ async def _run_indexing(
 
 def _log_cognify_event(run_info: PipelineRunInfo, indexed: bool) -> None:
     if isinstance(run_info, PipelineRunCompleted):
-        processed, skipped = _item_counts(run_info)
+        processed, _skipped = _item_counts(run_info)
         logger.info(
             "Dataset %r memory is fully built: entities and relationships extracted for "
-            "%d item(s), %d already were. Chunk and graph searches answer.",
+            "%d item(s) in this run. Previously completed items stay searchable. "
+            "Chunk and graph searches answer.",
             run_info.dataset_name,
             processed,
-            skipped,
         )
     elif isinstance(run_info, PipelineRunErrored):
         still = (
@@ -279,13 +282,15 @@ async def _dataset_chain(
             _push_stage_progress(started, 0, len(selected))
             try:
                 # The ledger row of an item the indexing run stores first names
-                # the cognify run: the one callers follow and roll back.
+                # the cognify run: the one callers follow and roll back. As
+                # text: a run's extras go to its workers as JSON, and a run
+                # whose extras do not survive it keeps its items here.
                 indexed = await _run_indexing(
                     indexing_tasks,
                     {
                         **run_params,
                         "data": selected,
-                        "extras": {LEDGER_RUN_ID: started.pipeline_run_id},
+                        "extras": {LEDGER_RUN_ID: str(started.pipeline_run_id)},
                     },
                 )
             except Exception as error:
@@ -364,6 +369,11 @@ async def run_memory_pipelines(
     user, datasets = await resolve_authorized_user_datasets(
         cognify_params.get("datasets"), cognify_params.get("user")
     )
+    # Before the first dataset's chain: each chain's run_pipeline sees one dataset
+    # only, and would refuse a reserved run after the datasets before it had run.
+    reserved_run = cognify_params.get("reserved_run")
+    if reserved_run is not None:
+        reserved_run.require_only_dataset(datasets)
 
     # As in run_pipeline: a failed after-run hook of a completed run lets the
     # remaining datasets run, and one AfterRunHookError names them all.
