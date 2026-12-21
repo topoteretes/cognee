@@ -34,6 +34,32 @@ logger = get_logger()
 EmptyExampleStr = Annotated[str, WithJsonSchema({"type": "string", "example": ""})]
 
 
+def _open_uploaded_export(upload, directory: str, mode: str):
+    """Put an uploaded export in ``directory`` and open the source that reads it.
+
+    A ``.json`` upload is an inline Open Memory Protocol payload. Anything else
+    is a packed archive (tar or zip): a COGX 0.2 archive or an OMP bundle, told
+    apart by its manifest. Blocking file I/O: call it off the event loop.
+    """
+    import shutil
+    from pathlib import Path
+
+    from cognee.modules.migration import open_archive_source
+    from cognee.modules.migration.archive import unpack_archive
+
+    is_inline = (upload.filename or "").lower().endswith(".json")
+    upload_path = Path(directory) / ("payload.json" if is_inline else "upload.archive")
+    with open(upload_path, "wb") as handle:
+        shutil.copyfileobj(upload.file, handle)
+    if is_inline:
+        return open_archive_source(upload_path, mode=mode)
+    # Unpack from the copy on disk: on Python 3.10 the upload's
+    # SpooledTemporaryFile has no seekable(), which reading a zip member needs.
+    with open(upload_path, "rb") as handle:
+        archive_root = unpack_archive(handle, Path(directory) / "unpacked")
+    return open_archive_source(archive_root, mode=mode)
+
+
 async def _import_cogx_archives(
     uploads,
     dataset_name,
@@ -41,13 +67,17 @@ async def _import_cogx_archives(
     import_mode,
     user,
     run_in_background: bool = False,
+    self_improvement: bool = True,
 ):
-    """Import uploaded COGX archive tarballs (produced by ``cognee.push()``)."""
+    """Import uploaded exports: COGX archives (produced by ``cognee.push()``) and
+    Open Memory Protocol payloads, packed (tar, zip) or inline (``.json``)."""
+    import asyncio
+    import shutil
     import tarfile
     import tempfile
+    import zipfile
 
-    from cognee.modules.migration import COGXArchiveSource, import_memory_source
-    from cognee.modules.migration.archive import unpack_archive
+    from cognee.modules.migration import import_memory_source
     from cognee.modules.migration.sources.base import IMPORT_MODES
     from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
         resolve_authorized_user_datasets,
@@ -68,17 +98,26 @@ async def _import_cogx_archives(
 
         results = []
         for upload in uploads:
-            with tempfile.TemporaryDirectory() as temporary_directory:
-                archive_root = unpack_archive(upload.file, temporary_directory)
-                source = COGXArchiveSource(archive_root, mode=import_mode or "preserve")
-                results.append(
-                    await import_memory_source(
-                        source,
-                        dataset_name=dataset_name,
-                        user=user,
-                        run_in_background=run_in_background,
-                    )
+            # The import owns the directory and removes it after its last
+            # reader, which in the background runs after this response.
+            upload_directory = tempfile.mkdtemp(prefix="cognee-import-")
+            try:
+                source = await asyncio.to_thread(
+                    _open_uploaded_export, upload, upload_directory, import_mode or "preserve"
                 )
+            except BaseException:
+                await asyncio.to_thread(shutil.rmtree, upload_directory, True)
+                raise
+            results.append(
+                await import_memory_source(
+                    source,
+                    dataset_name=dataset_name,
+                    user=user,
+                    run_in_background=run_in_background,
+                    self_improvement=self_improvement,
+                    upload_directory=upload_directory,
+                )
+            )
         if not results:
             raise HTTPException(status_code=400, detail="No archive files were processed.")
 
@@ -95,7 +134,7 @@ async def _import_cogx_archives(
         # and actionable message; the global handler in cognee/api/client.py
         # returns them.
         raise
-    except (ValueError, tarfile.TarError):
+    except (ValueError, tarfile.TarError, zipfile.BadZipFile):
         # Log the detail server-side; the response stays generic so exception
         # text / stack frames are not exposed to the caller (CodeQL py/stack-trace-exposure).
         logger.exception("COGX archive import validation error")
@@ -234,9 +273,11 @@ def get_remember_router() -> APIRouter:
             ),
         ),
         chunk_size: int | None = Form(
-            default=4096,
+            default=None,
             description=(
-                "Maximum tokens per text chunk during ingestion (default: 4096). Each chunk "
+                "Maximum tokens per text chunk during ingestion. Omit it for the server's "
+                "default: its DEFAULT_CHUNK_SIZE setting, else 2048, or less where the "
+                "configured models take less. Each chunk "
                 "is processed by the LLM separately for entity extraction: larger chunks give "
                 "more context per extraction but fewer, coarser passes; smaller chunks give "
                 "finer-grained extraction at higher LLM cost."
@@ -375,7 +416,9 @@ def get_remember_router() -> APIRouter:
         - **self_improvement** (Optional[bool]): Run the improve loop after cognify
           (default: True). False gives a plain add + cognify ingestion.
         - **custom_prompt** (Optional[str]): Custom prompt for entity extraction.
-        - **chunk_size** (Optional[int]): Maximum tokens per chunk (default: 4096).
+        - **chunk_size** (Optional[int]): Maximum tokens per chunk. If omitted, the server's
+          default applies: its DEFAULT_CHUNK_SIZE setting, else 2048, or less where the
+          configured models take less.
         - **chunks_per_batch** (Optional[int]): Chunks per cognify batch.
         - **ontology_key** (Optional[List[str]]): Reference to one or more previously uploaded ontology files to use for knowledge graph construction.
         - **graph_model** (Optional[str]): JSON-serialised graph model schema (same dict format accepted by the cognify endpoint).
@@ -532,6 +575,8 @@ def get_remember_router() -> APIRouter:
                 import_mode,
                 user,
                 run_in_background=run_in_background or False,
+                # Left out, it is on, as for every other multipart upload.
+                self_improvement=self_improvement is not False,
             )
 
         if content_type and content_type not in ("skills", "code", "cogx-archive"):

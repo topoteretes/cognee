@@ -268,6 +268,30 @@ async def test_failed_chunk_write_leaves_epoch_n_live(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_failed_database_write_keeps_row_values_out_of_the_error(monkeypatch):
+    """SQL parameters and driver row detail never reach the result's error text."""
+    from sqlalchemy.exc import IntegrityError
+
+    driver_error = Exception("DETAIL: Failing row contains (private-row-value).")
+    driver_error.sqlstate = "23505"
+    graph_engine = _graph_engine(
+        [("chunk-1", {"type": "DocumentChunk", "text": "alpha corpus"})],
+    )
+    graph_engine.set_node_truth_state = AsyncMock(
+        side_effect=IntegrityError("INSERT ...", {"text": "private-row-value"}, driver_error)
+    )
+
+    result, _vector_engine = await _run_build(
+        monkeypatch, graph_engine=graph_engine, embedding_engine=RecordingEmbeddingEngine()
+    )
+
+    assert result["status"] == STATUS_ERRORED
+    assert "private-row-value" not in result["error"]
+    assert "IntegrityError" in result["error"]
+    assert "SQLSTATE 23505" in result["error"]
+
+
+@pytest.mark.asyncio
 async def test_failed_node_load_leaves_epoch_n_live(monkeypatch):
     graph_engine = _graph_engine([])
     graph_engine.get_graph_data = AsyncMock(side_effect=RuntimeError("graph down"))
