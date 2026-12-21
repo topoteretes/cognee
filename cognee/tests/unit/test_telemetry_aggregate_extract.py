@@ -85,6 +85,22 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
             ],
         )
 
+    def test_guard_blocks_local_socket_and_temp_paths(self):
+        for cell in (
+            "GET /run/cognee/private.sock/api/v1/search",
+            "GET /var/run/cognee.sock/api/v1/search",
+            "GET /tmp/cognee.sock/api/v1/search",
+        ):
+            self.assertTrue(
+                any(pattern.search(cell) for pattern in self.extract.CELL_PATTERNS), cell
+            )
+        self.assertFalse(
+            any(
+                pattern.search("GET /api/v1/datasets/{dataset_id}/graph")
+                for pattern in self.extract.CELL_PATTERNS
+            )
+        )
+
     def test_error_types_are_class_names_or_buckets(self):
         self._insert_event("Pipeline Run Errored", "1.6.0", {"exception_type": "ValueError"})
         self._insert_event("Pipeline Run Errored", "1.6.0", {"exception_type": "ValueError"}, "b")

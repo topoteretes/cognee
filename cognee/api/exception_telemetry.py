@@ -41,7 +41,20 @@ def _endpoint(request) -> str:
     if request is None:
         return f"UNKNOWN {UNMATCHED_ROUTE}"
     method = getattr(request, "method", None) or "UNKNOWN"
-    path = getattr(getattr(request, "url", None), "path", None)
+    # Read the route from the ASGI scope, not request.url: behind a Unix
+    # socket with no Host header, Starlette builds the URL from the socket
+    # path, so url.path would leak a local filesystem path into telemetry.
+    scope = getattr(request, "scope", None)
+    path = None
+    if isinstance(scope, dict):
+        scope_path = scope.get("path")
+        if isinstance(scope_path, str) and scope_path:
+            root_path = scope.get("root_path") or ""
+            path = scope_path
+            if root_path and not path.startswith(root_path):
+                path = f"{root_path}{path}"
+    if not path:
+        path = getattr(getattr(request, "url", None), "path", None)
     if not path:
         return f"{method} {UNMATCHED_ROUTE}"
     params = dict(getattr(request, "path_params", None) or {})
