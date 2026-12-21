@@ -22,6 +22,7 @@ from cognee.infrastructure.databases.provenance.markers import stores_provenance
 from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.users.methods import get_default_user
+from cognee.tests.integration.tasks.connectors.waiting_revisions import waiting_revisions
 
 from cognee_connector_notion import notion_source
 
@@ -438,8 +439,12 @@ async def test_editing_a_parent_in_notion_keeps_the_edges_of_its_unchanged_child
     fake.pages[ROOT]["last_edited_time"] = "2026-02-01T00:00:00.000Z"
     await _sync_and_cognify(fake)
 
-    # The parent was extracted again under a new document id; the children were not.
-    assert (await _notion_data())[ROOT].id != root_id
+    # The parent keeps its document, now at its new revision; the children were not touched.
+    parent = (await _notion_data())[ROOT]
+    assert parent.id == root_id
+    assert "pending_revision" not in parent.system_metadata
+    with open(parent.raw_data_location.removeprefix("file://"), encoding="utf-8") as stored:
+        assert "Q5 moves orders to Redis." in stored.read()
     assert await _page_tree() == before
 
 
