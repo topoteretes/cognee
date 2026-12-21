@@ -12,6 +12,7 @@ from cognee.modules.users.models.Role import Role
 from cognee.modules.users.models.UserApiKey import UserApiKey
 from cognee.modules.users.models.UserRole import UserRole
 from cognee.modules.users.models.UserTenant import UserTenant
+from cognee.modules.users.permissions.methods.delete_grants import delete_grants
 
 
 async def revoke_tenant_access(session: AsyncSession, user_id: UUID, tenant_id: UUID) -> None:
@@ -54,12 +55,11 @@ async def revoke_tenant_access(session: AsyncSession, user_id: UUID, tenant_id: 
 
     # Subquery for dataset ids in this tenant
     dataset_ids_in_tenant = select(Dataset.id).where(Dataset.tenant_id == tenant_id)
-    # Revoke their permissions on datasets in this tenant
-    await session.execute(
-        delete(ACL).where(
-            ACL.principal_id.in_(principal_ids),
-            ACL.dataset_id.in_(dataset_ids_in_tenant),
-        )
+    # Revoke their permissions on datasets in this tenant.
+    await delete_grants(
+        session,
+        ACL.principal_id.in_(principal_ids),
+        ACL.dataset_id.in_(dataset_ids_in_tenant),
     )
 
     # Revoke capabilities granted to them personally in this tenant.

@@ -29,11 +29,12 @@ The handover itself has three forms (`--handover`, default `cogx`):
   archive, cognee's exchange format. In the parent, `cogx_handover.py export`
   runs `cognee.export(dataset_id, format="cogx", include_permissions=True)` as
   the dataset's owner: a directory of plain files (`manifest.json`,
-  `entities.jsonl`, `facts.jsonl`, `documents.jsonl`, `nodes.jsonl` with the
-  chunks, and `permissions.json` with the owner and ACL grants, credentials
-  included), packed to a few kB. The host pulls the tarball and the token and
+  `memories.jsonl`, `tombstones.jsonl`, the graph under `cognee/graph/` as
+  `entities.jsonl`, `facts.jsonl` and `nodes.jsonl` with the chunks, and
+  `permissions.json` with the owner and ACL grants, credentials included),
+  packed to a few kB. The host pulls the tarball and the token and
   pushes them into a fresh sandbox from the snapshot, where
-  `cogx_handover.py import` runs `cognee.remember(COGXArchiveSource(dir))`:
+  `cogx_handover.py import` runs `cognee.remember(OMPSource(dir, apply_permissions=True))`:
   the dataset is restored under its archived owner with the archived grants,
   with no LLM call (embeddings are recomputed). Only that dataset crosses; the
   supervisor's private dataset never leaves the first sandbox. Restored
