@@ -72,7 +72,7 @@ class TestAuthFlow:
         assert access_token
 
         # Create an API key using the bearer token
-        # Note: There is a maximum number of API keys allowed per user (10)
+        # Note: There is a maximum number of API keys allowed per user (MAX_USER_API_KEYS, default 100)
         create_key_response = client.post(
             "/api/v1/auth/api-keys",
             json={"name": "integration test key"},
@@ -198,7 +198,7 @@ class TestHashApiKey:
         access_token = login_response.json()["access_token"]
 
         # Create an API key with HASH_API_KEY=True active
-        # Note: There is a maximum number of API keys allowed per user (10)
+        # Note: There is a maximum number of API keys allowed per user (MAX_USER_API_KEYS, default 100)
         with patch("cognee.modules.users.api_key.hash_api_key.HASH_API_KEY", True):
             create_key_response = client.post(
                 "/api/v1/auth/api-keys",

@@ -831,7 +831,7 @@ def get_integrations_router():
         returned key is shown once and never retrievable again.
 
         Provisioning never deletes a key. An agent already holding
-        ``MAX_USER_API_KEYS`` keys (default 10) answers 409 and nothing changes:
+        ``MAX_USER_API_KEYS`` keys (default 100) answers 409 and nothing changes:
         free a slot through ``DELETE /plugins/{plugin_key}/keys/{key_id}``.
         Provisioning does not revoke a leaked key either: revoke it the same
         way, or every key through ``DELETE /plugins/{plugin_key}``.

@@ -99,7 +99,10 @@ async function recallError(r: Response): Promise<Error> {
   let errorMsg = `Recall failed (${r.status})`;
   try {
     const body = await r.json();
-    if (body.error) errorMsg = body.error;
+    // Cognee errors (an unknown scope, a denied dataset) arrive as `detail`
+    // from the global handler; the route's own answers use `error`.
+    if (typeof body.detail === "string") errorMsg = body.detail;
+    else if (body.error) errorMsg = body.error;
     if (body.hint) errorMsg += ` — ${body.hint}`;
   } catch { /* no JSON body */ }
   return new Error(errorMsg);

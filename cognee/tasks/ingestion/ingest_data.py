@@ -436,6 +436,7 @@ async def ingest_data(
             item_external_metadata = None
             item_system_metadata = None
             item_node_set = None
+            item_importance_weight = importance_weight
 
             if isinstance(data_item, DataItem):
                 current_label = data_item.label
@@ -443,6 +444,8 @@ async def ingest_data(
                 item_external_metadata = data_item.external_metadata
                 item_system_metadata = data_item.system_metadata
                 item_node_set = data_item.node_set
+                if data_item.importance_weight is not None:
+                    item_importance_weight = data_item.importance_weight
 
             effective_node_set = _union_node_sets(node_set, item_node_set)
 
@@ -595,7 +598,7 @@ async def ingest_data(
                 # Same PATCH rule for the label: absent means "leave unchanged".
                 if current_label is not None:
                     data_point.label = current_label
-                data_point.importance_weight = importance_weight
+                data_point.importance_weight = item_importance_weight
 
                 if content_changed:
                     data_point.pipeline_status = {}
@@ -638,7 +641,7 @@ async def ingest_data(
                     pipeline_status={},
                     token_count=-1,
                     label=current_label,
-                    importance_weight=importance_weight,
+                    importance_weight=item_importance_weight,
                 )
 
                 new_datapoints.append(data_point)
