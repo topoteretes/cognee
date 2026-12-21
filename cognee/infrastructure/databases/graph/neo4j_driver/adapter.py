@@ -1590,6 +1590,36 @@ class Neo4jAdapter(GraphDBInterface):
         results = await self.query(query, {"node_ids": node_ids})
         return [_strip_provenance(result["node"]) for result in results]
 
+    async def get_node_ids_by_property(
+        self, node_types: list[str], property_name: str, values: list[Any]
+    ) -> list[str]:
+        """Ids of typed nodes whose property is one of ``values``, filtered in Cypher."""
+        if not node_types or not values:
+            return []
+        query = f"""
+        MATCH (n:`{BASE_LABEL}`)
+        WHERE n.type IN $types AND toStringOrNull(n[$property]) IN $values
+        RETURN n.id AS id
+        """
+        params = {
+            "types": list(node_types),
+            "property": property_name,
+            "values": [str(value) for value in values],
+        }
+        return [str(record["id"]) for record in await self.query(query, params)]
+
+    async def get_outgoing_edge_keys(self, source_ids: list[str]) -> list[tuple[str, str, str]]:
+        """Keys of the edges leaving ``source_ids``, each source matched by its id index."""
+        if not source_ids:
+            return []
+        query = f"""
+        UNWIND $ids AS source_id
+        MATCH (n:`{BASE_LABEL}` {{id: source_id}})-[r]->(m:`{BASE_LABEL}`)
+        RETURN n.id AS source, m.id AS target, type(r) AS relationship
+        """
+        records = await self.query(query, {"ids": [str(source_id) for source_id in source_ids]})
+        return [(str(r["source"]), str(r["target"]), r["relationship"]) for r in records]
+
     def _build_node_feedback_items(
         self, node_feedback_weights: dict[str, float]
     ) -> list[dict[str, Any]]:
@@ -2045,6 +2075,72 @@ class Neo4jAdapter(GraphDBInterface):
         except Exception as e:
             logger.error(f"Error during neighborhood retrieval: {e!s}")
             raise
+
+    async def count_relations(self, node_ids: list[str], at_most: int) -> dict[str, int]:
+        """Edges touching each node, from its id index, stopped at ``at_most``. See the
+        interface."""
+        if at_most < 0:
+            raise ValueError("at_most must be >= 0")
+        ids = list(dict.fromkeys(str(node_id) for node_id in node_ids))
+        if not ids:
+            return {}
+        rows = await self.query(
+            f"""
+            UNWIND $ids AS wanted
+            CALL {{
+                WITH wanted
+                MATCH (n:`{BASE_LABEL}` {{id: wanted}})-[r]-()
+                WITH DISTINCT r LIMIT $at_most
+                RETURN count(r) AS edges
+            }}
+            RETURN wanted, edges
+            """,
+            {"ids": ids, "at_most": at_most},
+        )
+        counts = {record["wanted"]: int(record["edges"]) for record in rows}
+        return {node_id: counts.get(node_id, 0) for node_id in ids}
+
+    async def get_edges_between(
+        self, node_ids: list[str], other_ids: list[str]
+    ) -> tuple[list[tuple[str, dict[str, Any]]], list[tuple[str, str, str, dict[str, Any]]]]:
+        """Edges between the two sets, both ends found by the id index, and their ends.
+        See the interface."""
+        first = list(dict.fromkeys(str(node_id) for node_id in node_ids))
+        second = list(dict.fromkeys(str(node_id) for node_id in other_ids))
+        if not first or not second:
+            return [], []
+        edges_query = f"""
+        MATCH (n:`{BASE_LABEL}`)-[r]->(m:`{BASE_LABEL}`)
+        WHERE (n.id IN $first AND m.id IN $second) OR (n.id IN $second AND m.id IN $first)
+        RETURN properties(r) AS properties, TYPE(r) AS type
+        """
+        found = {}
+        for record in await self.query(edges_query, {"first": first, "second": second}):
+            properties = _strip_provenance(record["properties"])
+            edge = (
+                properties["source_node_id"],
+                properties["target_node_id"],
+                record["type"],
+                properties,
+            )
+            found[edge[:3]] = edge
+        edges = list(found.values())
+        ends = list(dict.fromkeys(end for edge in edges for end in edge[:2]))
+        if not ends:
+            return [], []
+        nodes_result = await self.query(
+            f"""
+            MATCH (n:`{BASE_LABEL}`)
+            WHERE n.id IN $ids
+            RETURN n.id AS id, properties(n) AS properties
+            """,
+            {"ids": ends},
+        )
+        nodes = []
+        for record in nodes_result:
+            properties = _strip_provenance(record["properties"])
+            nodes.append((properties["id"], properties))
+        return nodes, edges
 
     async def get_id_filtered_graph_data(self, target_ids: list[str]):
         """

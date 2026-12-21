@@ -2,8 +2,7 @@
 Graph persistence and indexing tasks.
 
 This module provides tasks for adding structured DataPoints to the graph database,
-deduplicating extracted nodes and edges, and managing vector-based indexing for both
-nodes and relationship types.
+deduplicating extracted nodes and edges, and indexing nodes for vector search.
 """
 
 from .add_data_points import add_data_points

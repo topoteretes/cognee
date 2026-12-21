@@ -21,7 +21,7 @@ def _is_hybrid_provider(graph_config: dict, vector_config: dict) -> bool:
     if unified and unified in UNIFIED_PROVIDERS:
         return True
 
-    # Original logic for neptune and future paired providers
+    # Paired providers: graph and vector name the same hybrid backend
     graph_provider = graph_config.get("graph_database_provider", "")
     vector_provider = vector_config.get("vector_db_provider", "")
     return graph_provider in HYBRID_PROVIDERS and graph_provider == vector_provider
@@ -34,35 +34,29 @@ async def _create_hybrid_adapter(graph_config: dict, vector_config: dict):
     unified_provider = os.environ.get("USE_UNIFIED_PROVIDER", "")
     provider = unified_provider or graph_config["graph_database_provider"]
 
-    if provider == "neptune_analytics":
-        from cognee.infrastructure.databases.hybrid.neptune_analytics.NeptuneAnalyticsAdapter import (
-            NEPTUNE_ANALYTICS_ENDPOINT_URL,
-            NeptuneAnalyticsAdapter,
-        )
-        from cognee.infrastructure.databases.vector.embeddings import (
-            EmbeddingGateway,
-            get_embedding_engine,
-        )
-
-        graph_url = graph_config.get("graph_database_url", "")
-        if not graph_url:
-            raise OSError("Missing Neptune endpoint.")
-
-        if not graph_url.startswith(NEPTUNE_ANALYTICS_ENDPOINT_URL):
-            raise ValueError(
-                f"Neptune endpoint must have the format "
-                f"'{NEPTUNE_ANALYTICS_ENDPOINT_URL}<GRAPH_ID>'"
-            )
-
-        graph_identifier = graph_url.replace(NEPTUNE_ANALYTICS_ENDPOINT_URL, "")
-        embedding_engine = EmbeddingGateway(get_embedding_engine())
-
-        return NeptuneAnalyticsAdapter(
-            graph_id=graph_identifier,
-            embedding_engine=embedding_engine,
-        )
-
     raise OSError(f"Unsupported hybrid provider: {provider}")
+
+
+def _same_postgres_database(graph_engine, vector_engine) -> bool:
+    """Whether the graph and the vectors are Postgres adapters of one database with one
+    user, so one statement can join the graph's edges to the stored vectors.
+
+    The adapters announce their side of the join with a class attribute. They may be
+    pinned to different schemas of the database: the vector tables carry their schema
+    in the SQL. The user must be the same because the statement runs on the graph's
+    connection and reads the vector tables.
+    """
+    if not getattr(graph_engine, "supports_nearest_neighbors", False):
+        return False
+    if not getattr(vector_engine, "supports_scoring_tables", False):
+        return False
+    graph_url, vector_url = graph_engine.engine.url, vector_engine.engine.url
+    return (graph_url.host, graph_url.port, graph_url.database, graph_url.username) == (
+        vector_url.host,
+        vector_url.port,
+        vector_url.database,
+        vector_url.username,
+    )
 
 
 async def get_unified_engine() -> UnifiedStoreEngine:
@@ -72,7 +66,9 @@ async def get_unified_engine() -> UnifiedStoreEngine:
       so multi-tenant routing works identically.
     - Detects hybrid providers (where graph and vector share a backend) and
       creates a single adapter instance with HYBRID_* capabilities.
-    - For separate backends, delegates to the existing cached factories.
+    - For separate backends, delegates to the existing cached factories. A Postgres
+      graph and pgvector in one database stay two adapters and get HYBRID_SEARCH:
+      their tables can be joined in one statement (``nearest_neighbors``).
 
     This function is NOT cached itself because it must respect per-request
     ContextVar values.  The underlying engine factories (get_graph_engine,
@@ -99,8 +95,11 @@ async def get_unified_engine() -> UnifiedStoreEngine:
     graph_engine = await get_graph_engine()
     vector_engine = await get_vector_engine_async()
 
+    capabilities = EngineCapability.GRAPH | EngineCapability.VECTOR
+    if _same_postgres_database(graph_engine, vector_engine):
+        capabilities |= EngineCapability.HYBRID_SEARCH
     return UnifiedStoreEngine(
         graph_engine=graph_engine,
         vector_engine=vector_engine,
-        capabilities=EngineCapability.GRAPH | EngineCapability.VECTOR,
+        capabilities=capabilities,
     )

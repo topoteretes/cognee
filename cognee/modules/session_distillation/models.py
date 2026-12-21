@@ -80,6 +80,12 @@ CODING_WRITER_STYLE_LINE = (
     "STYLE: compact — statement at most 25 words, one sentence (or 'problem → working form' "
     "for a pitfall), name the file/symbol/command, no explanation of how it was learned"
 )
+# The writer's style under the quality gate (``lesson_gate``).
+GATE_WRITER_STYLE_LINE = (
+    "STYLE: one sentence of at most 30 words, an instruction with its reason or the situation "
+    "it applies to, name the file/symbol/command, no label at the start, no explanation of "
+    "how it was learned"
+)
 
 
 class CodingProposedLesson(ProposedLesson):
@@ -141,20 +147,69 @@ class CodingWrittenLesson(WrittenLesson):
     """A written coding lesson: typed, and keyed when it is a state or a pitfall.
 
     ``turn_context`` is the context JSON of the turn the lesson was learned in (the
-    plugin's ``date``, ``end_commit``, ``branch``, ...), attached after the writer call;
-    a private attribute, so the LLM schema does not carry it.
+    plugin's ``date``, ``end_commit``, ``branch``, ...) and ``qa_ids`` are the ids of
+    all its turns, oldest first; both are attached after the writer call. Under the
+    quality gate (``lesson_gate``) the first part's verdict is attached too:
+    ``gate_reason`` when it failed, else ``stamps``. All are private attributes, so
+    the LLM schema does not carry them.
     """
 
     _turn_context: dict = PrivateAttr(default_factory=dict)
+    _qa_ids: list = PrivateAttr(default_factory=list)
+    _gate_checked: bool = PrivateAttr(default=False)
+    _gate_reason: str | None = PrivateAttr(default=None)
+    _stamps: list = PrivateAttr(default_factory=list)
 
     @property
     def turn_context(self) -> dict:
         return self._turn_context
 
-    def with_turn_context(self, context: dict) -> "CodingWrittenLesson":
+    @property
+    def qa_ids(self) -> list[str]:
+        return self._qa_ids
+
+    @property
+    def gate_checked(self) -> bool:
+        return self._gate_checked
+
+    @property
+    def gate_reason(self) -> str | None:
+        return self._gate_reason
+
+    @property
+    def stamps(self) -> list[dict]:
+        return self._stamps
+
+    def with_turn_context(
+        self, context: dict, qa_ids: list[str] | None = None
+    ) -> "CodingWrittenLesson":
         lesson = self.model_copy()
         lesson._turn_context = dict(context)
+        lesson._qa_ids = list(qa_ids or [])
         return lesson
+
+    def with_gate_check(self, reason: str | None, stamps: list[dict]) -> "CodingWrittenLesson":
+        lesson = self.model_copy()
+        lesson._gate_checked = True
+        lesson._gate_reason = reason
+        lesson._stamps = list(stamps)
+        return lesson
+
+    # The base reasons plus the two the second part of the quality gate judges; the
+    # writer is told about them only by the gate's prompt.
+    reason: (
+        Literal[
+            "already_known",
+            "not_durable",
+            "unsupported",
+            "not_an_instruction",
+            "no_reason_or_situation",
+        ]
+        | None
+    ) = Field(
+        default=None,
+        description="Why the lesson was rejected, when accept is False.",
+    )
 
     lesson_type: LessonType = Field(
         default="other",
@@ -189,3 +244,7 @@ class DistillationResult(BaseModel):
     documents: list[str] = Field(default_factory=list)
     # New gated entries sealed without curation because the run was capped.
     uncurated_entries: int = 0
+    # Coding mode: the lessons the run stored (``{"data_id", "statement",
+    # "lesson_type"}``) and the ones it rejected (``{"statement", "reason"}``).
+    stored: list[dict] = Field(default_factory=list)
+    rejected: list[dict] = Field(default_factory=list)

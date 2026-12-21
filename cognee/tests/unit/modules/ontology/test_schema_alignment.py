@@ -245,7 +245,6 @@ async def test_migration_uses_the_given_resolver_and_sources(monkeypatch):
         migration, "schema_only_ingestion", AsyncMock(return_value=({"customers": table}, []))
     )
     monkeypatch.setattr(migration, "index_data_points", AsyncMock())
-    monkeypatch.setattr(migration, "index_graph_edges", AsyncMock())
     graph_db = MagicMock(add_nodes=AsyncMock(), add_edges=AsyncMock(), get_graph_data=AsyncMock())
 
     await migration.migrate_relational_database(

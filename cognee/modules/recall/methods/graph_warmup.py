@@ -19,10 +19,13 @@ readiness states:
   The probe carries that dataset's memory state and message (see
   ``cognee.modules.cognify.memory_status``); recall searches at chunk level
   and says the answers improve once extraction completes.
-* ``never_built`` — no pipeline has ever touched the datasets (or none has
-  finished or failed yet, or a build is still indexing).
+* ``empty`` — nothing to build from: the user can read no dataset, or no
+  pipeline ever ran for the target datasets.
+* ``never_built`` — a build is on its way but nothing answers yet (it has not
+  finished or failed, or it is still indexing).
 
-Only ``warm`` is cached (see ``assess_memory_readiness``); every cold state is
+Only a ``warm`` from a completed graph-writing run is cached (see
+``assess_memory_readiness``); every cold state and the staging-only warm are
 re-probed so the first recall after a fix sees the fresh truth.
 
 Explicitly passed ``dataset_ids`` are intersected with the datasets the user
@@ -60,6 +63,8 @@ _warmup_cache: dict[tuple, tuple["WarmupProbe", float]] = {}
 # Readiness states, also used as the marker `status` values by recall().
 STATE_WARM = "warm"
 STATE_NEVER_BUILT = "never_built"
+# Nothing to build from: no readable dataset, or no pipeline ever ran for them.
+STATE_EMPTY = "empty"
 STATE_BUILD_FAILED = "build_failed"
 STATE_PARTIAL = "partial"
 
@@ -74,6 +79,10 @@ class WarmupProbe:
     # chunks answer (cognee.modules.cognify.memory_status vocabulary).
     memory_state: str | None = None
     message: str | None = None
+    # Set for a ``warm`` verdict that rests on the staging-only fail-safe, not
+    # on a completed graph-writing run: it may be stale the moment a build
+    # starts, so it is never cached.
+    staged_only: bool = False
 
     @property
     def is_warm(self) -> bool:
@@ -113,7 +122,7 @@ async def get_graph_build_status(user, dataset_ids: list[UUID] | None) -> Warmup
         permitted = set(permitted_ids)
         ids = [dataset_id for dataset_id in dataset_ids if dataset_id in permitted]
     if not ids:
-        return WarmupProbe(STATE_NEVER_BUILT, 0)
+        return WarmupProbe(STATE_EMPTY, 0)
 
     async with get_relational_engine().get_async_session() as session:
         # Hot path first: any completed graph-writing run means warm.
@@ -203,8 +212,8 @@ async def get_graph_build_status(user, dataset_ids: list[UUID] | None) -> Warmup
     if any_run:
         # Only staging rows exist: staged-but-not-cognified data, or a custom
         # pipeline that builds graphs without logging runs. Fail-safe → warm.
-        return WarmupProbe(STATE_WARM, _WARM_COUNT)
-    return WarmupProbe(STATE_NEVER_BUILT, 0)
+        return WarmupProbe(STATE_WARM, _WARM_COUNT, staged_only=True)
+    return WarmupProbe(STATE_EMPTY, 0)
 
 
 async def get_graph_datapoint_count(user, dataset_ids: list[UUID] | None) -> int:
@@ -216,19 +225,21 @@ async def get_graph_datapoint_count(user, dataset_ids: list[UUID] | None) -> int
 async def assess_memory_readiness(user, dataset_ids: list[UUID] | None) -> WarmupProbe:
     """Return the cached-when-warm readiness verdict for recall's guard.
 
-    Only *warm* verdicts are cached (for RECALL_WARMUP_CACHE_TTL): warm is
-    effectively monotone — a later forget() merely falls through to a normal
-    search on an empty graph — while a cached cold verdict would keep
-    short-circuiting recalls after a fix or a completed build. Cold states
-    therefore always re-run the probe.
+    Only a *warm* verdict that rests on a completed graph-writing run is cached
+    (for RECALL_WARMUP_CACHE_TTL): that warm is effectively monotone — a later
+    forget() merely falls through to a normal search on an empty graph — while
+    a cached cold verdict would keep short-circuiting recalls after a fix or a
+    completed build. Cold states therefore always re-run the probe, and so does
+    the staging-only fail-safe warm: a build that starts after it would
+    otherwise be answered "run cognify" for the length of the TTL.
 
-    Fails open: any probe or config error reports warm, so a broken probe can
-    never block a real search.
+    Fails open: any probe error reports warm, so a broken probe can never block
+    a real search. A config error raises, as it does in recall.
     """
     from cognee.modules.recall.config import get_recall_config
 
+    config = get_recall_config()
     try:
-        config = get_recall_config()
         key = (
             str(user.id),
             "__all__"
@@ -248,7 +259,7 @@ async def assess_memory_readiness(user, dataset_ids: list[UUID] | None) -> Warmu
         ):
             probe = WarmupProbe(STATE_NEVER_BUILT, probe.datapoint_count)
 
-        if probe.is_warm:
+        if probe.is_warm and not probe.staged_only:
             if len(_warmup_cache) >= _CACHE_MAX_ENTRIES:
                 _evict_expired()
             _warmup_cache[key] = (probe, time.monotonic() + config.recall_warmup_cache_ttl)
@@ -261,6 +272,9 @@ async def assess_memory_readiness(user, dataset_ids: list[UUID] | None) -> Warmu
 
 
 async def is_memory_warm(user, dataset_ids: list[UUID] | None) -> tuple[bool, int]:
-    """Backward-compatible wrapper over ``assess_memory_readiness``."""
+    """Return the readiness verdict as ``(is_warm, datapoint_count)``.
+
+    A malformed recall config raises, as in ``assess_memory_readiness``.
+    """
     probe = await assess_memory_readiness(user, dataset_ids)
     return probe.is_warm, probe.datapoint_count
