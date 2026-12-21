@@ -596,8 +596,9 @@ def _extraction_fails_for(needle):
 async def test_one_page_that_cannot_be_extracted_does_not_freeze_the_tree_of_the_rest(
     clean_environment, mock_ai
 ):
-    """By default (RAISE_INCREMENTAL_LOADING_ERRORS) a failing item raises its own error
-    and the run ends with it; a page that moved in the same sync still gets its parent."""
+    """An edited page whose new revision cannot be built keeps the one before and is
+    reported on the run, which goes on; a page that moved in the same sync still gets its
+    parent."""
     fake = _structured_tree()
     fake.pages[MID] = _page(MID, "Middle", {"type": "page_id", "page_id": ROOT})
     fake.blocks[MID] = [_paragraph("b7", "A page between.")]
@@ -612,8 +613,11 @@ async def test_one_page_that_cannot_be_extracted_does_not_freeze_the_tree_of_the
     fake.pages[SUB]["last_edited_time"] = "2026-03-01T00:00:00.000Z"
     await _sync(fake, roots=(ROOT, OTHER))
 
-    with _extraction_fails_for("POISON"), pytest.raises(Exception, match="injected extraction"):
-        await cognee.cognify(datasets=[DATASET_NAME])
+    with _extraction_fails_for("POISON"):
+        result = await cognee.cognify(datasets=[DATASET_NAME])
+
+    (run,) = result.values()
+    assert "injected extraction" in run.pending_revision_error
 
     assert {edge for edge in await _page_tree() if edge[0] == CHILD} == {(CHILD, MID)}
 
