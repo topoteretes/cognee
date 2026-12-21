@@ -53,8 +53,8 @@ async def agent_memory_e2e_env(tmp_path):
     cognee.config.system_root_directory(str(root / "system"))
 
     # Disable session-turn gating (auto_feedback). Memory retrieval runs with
-    # memory_only_context=False, so the turn analysis would otherwise intercept the retrieval
-    # query with a clarifying acknowledgement instead of returning the memory answer. The
+    # memory_only_context=False, so the turn analysis would otherwise rewrite the retrieval
+    # query before the memory lookup. The
     # turn-gating layer has dedicated coverage (e.g. test_session_context_turn_flow.py).
     prev_auto_feedback = os.environ.get("AUTO_FEEDBACK")
     os.environ["AUTO_FEEDBACK"] = "False"

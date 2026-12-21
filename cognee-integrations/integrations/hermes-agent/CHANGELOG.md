@@ -12,11 +12,29 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ## [1.4.4]
 
 ### Changed
+- **A shorter README opening (SDK-2157).** The README starts with what the plugin does
+  in plain text, which the Hermes marketplace shows (it drops the HTML header), and
+  Features lists outcomes plus a table of the six tools. The recall-mode and
+  `cognee_switch_dataset` details moved to
+  [Recall mode and dataset switching](README.md#recall-mode-and-dataset-switching).
 - **The plugin's source moved to the cognee repository (SDK-1489).** It now lives in
   `cognee-integrations/integrations/hermes-agent` in
   [topoteretes/cognee](https://github.com/topoteretes/cognee); earlier history is in
   `integrations/hermes-agent` of topoteretes/cognee-integrations. The PyPI package name,
   the entry points and `cognee-hermes-install` are unchanged.
+- **Local mode installs cognee 1.6.13** (was 1.6.6, SDK-2152). A runtime installed for 1.6.6
+  keeps local mode off until `hermes cognee install-runtime` upgrades it, and
+  `hermes cognee status` shows it as outdated. Embedded mode now needs cognee 1.6.13 or newer
+  in Hermes's own environment. Without an LLM key, cognee 1.6.13 embeds with
+  `perplexity-ai/pplx-embed-v1-0.6b` (about 710 MB, downloaded on first use) instead of
+  bge-small (67 MB), and re-embeds the datasets bge-small built once, when the server starts
+  (see the README's keyless section).
+- **`hermes cognee index-repo` needs two server settings on cognee 1.6.13.** Left unset, cognee
+  1.6.13 refuses a local repository path (HTTP 400) unless the server runs with
+  `ACCEPT_LOCAL_FILE_PATH=true`, and a git URL (HTTP 403) unless it runs with
+  `ALLOW_HTTP_REQUESTS=true`; 1.6.6 allowed both. Like the other cognee plugins, this one sets
+  neither on the local server it starts: with them, any client of that server can make it read
+  a path on this disk or fetch a URL. Set them in `~/.hermes/.env` to index repositories.
 
 ### Fixed
 - **The local runtime ignores the host's `PYTHONPATH` and `PYTHONHOME` (#6808).** A packaged
