@@ -56,14 +56,18 @@ def _has_stamp_on(file: str, dialect: str):
 
     ``stamps`` is a JSON array inside a JSON column, and SQL has no common way to look
     into one: PostgreSQL unnests it with ``json_array_elements``, SQLite with
-    ``json_each``.
+    ``json_each``. A row whose ``stamps`` is not an array has no stamp on any file.
     """
-    from sqlalchemy import JSON, column, func, select
+    from sqlalchemy import JSON, case, column, func, select
 
     if dialect == "postgresql":
-        stamp = func.json_array_elements(Data.system_metadata["stamps"]).table_valued(
-            column("value", JSON), name="stamp"
-        )
+        stamps = Data.system_metadata["stamps"]
+        # ``json_array_elements`` raises on anything but an array, and PostgreSQL may
+        # evaluate it before the other conditions, so the array test is inside its
+        # argument: without an array the CASE is NULL, which unnests to no rows.
+        stamp = func.json_array_elements(
+            case((func.json_typeof(stamps) == "array", stamps))
+        ).table_valued(column("value", JSON), name="stamp")
         stamp_file = stamp.c.value["file"].as_string()
     else:
         stamp = func.json_each(Data.system_metadata, "$.stamps").table_valued("value", name="stamp")
