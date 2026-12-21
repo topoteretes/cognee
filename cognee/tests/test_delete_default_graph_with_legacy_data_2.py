@@ -28,7 +28,7 @@ from cognee.modules.graph.utils.get_graph_from_model import get_graph_from_model
 from cognee.modules.pipelines.models import DataItemStatus
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.data_models import Edge, KnowledgeGraph, Node, SummarizedContent
-from cognee.tasks.storage import index_data_points, index_graph_edges
+from cognee.tasks.storage import index_data_points
 from cognee.tests.utils.assert_edges_vector_index_not_present import (
     assert_edges_vector_index_not_present,
 )
@@ -47,6 +47,7 @@ from cognee.tests.utils.extract_summary import extract_summary
 from cognee.tests.utils.filter_overlapping_entities import filter_overlapping_entities
 from cognee.tests.utils.filter_overlapping_relationships import filter_overlapping_relationships
 from cognee.tests.utils.get_contains_edge_text import get_contains_edge_text
+from cognee.tests.utils.index_legacy_edge_texts import index_legacy_edge_texts
 
 
 def create_legacy_data_points():
@@ -336,7 +337,8 @@ async def main(mock_create_structured_output: AsyncMock):
 
     await assert_graph_edges_present(expected_relationships)
 
-    await assert_edges_vector_index_present(expected_relationships)
+    # Only the legacy relationships have edge-text vectors: edges are not embedded any more.
+    await assert_edges_vector_index_present(legacy_relationships)
 
     # Delete John's data
     await datasets.delete_data(dataset_id, johns_data_id, user)  # type: ignore
@@ -352,7 +354,7 @@ async def main(mock_create_structured_output: AsyncMock):
     await assert_graph_edges_present(
         maries_relationships + overlapping_relationships + legacy_relationships
     )
-    await assert_edges_vector_index_present(maries_relationships + legacy_relationships)
+    await assert_edges_vector_index_present(legacy_relationships)
 
     await assert_graph_edges_not_present(johns_relationships)
 
@@ -372,6 +374,23 @@ async def main(mock_create_structured_output: AsyncMock):
     # We check only by relationship name and we need edges that are created by John's data and no other.
     await assert_edges_vector_index_not_present(johns_contains_relationships)
 
+    # The legacy relationships by the edge text they were indexed with, read while their
+    # nodes are still in the graph.
+    legacy_nodes_by_id = {node.id: node for node in legacy_data_points}
+    legacy_edge_texts = [
+        (
+            edge[0],
+            edge[1],
+            get_contains_edge_text(
+                legacy_nodes_by_id[edge[1]].name, legacy_nodes_by_id[edge[1]].description
+            )
+            if edge[2] == "contains"
+            else edge[2],
+            {},
+        )
+        for edge in legacy_relationships
+    ]
+
     # Delete legacy data
     await datasets.delete_data(dataset_id, legacy_document.id, user)  # type: ignore
 
@@ -384,11 +403,12 @@ async def main(mock_create_structured_output: AsyncMock):
 
     # Assert relationships presence in the graph, vector collections and nodes table
     await assert_graph_edges_present(maries_relationships + overlapping_relationships)
-    await assert_edges_vector_index_present(maries_relationships)
 
     await assert_graph_edges_not_present(johns_relationships + legacy_relationships)
 
-    # Vector index didn't change after deleting legacy data
+    # Vector index didn't change after deleting legacy data: the legacy relationships keep
+    # their edge-text vectors.
+    await assert_edges_vector_index_present(legacy_edge_texts, convert_to_new_format=False)
 
 
 async def create_mocked_legacy_data(user):
@@ -433,7 +453,7 @@ async def create_mocked_legacy_data(user):
         return relationship[2]
 
     await index_data_points(graph_nodes)
-    await index_graph_edges(
+    await index_legacy_edge_texts(
         [
             (
                 edge[0],

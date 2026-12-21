@@ -102,6 +102,12 @@ Full walkthrough: `examples/demos/permissions/user_permissions_and_access_contro
   `DELETE /api-keys/{id}` removes); send it as `X-Api-Key: <key>`.
 - **Default user over HTTP:** it has no password unless
   `DEFAULT_USER_PASSWORD` is set (the server logs a warning at startup).
+- **Change a password:** send `{"password": "<new>"}` to
+  `PATCH /api/v1/users/me` (your own, signed in or with an API key) or
+  `PATCH /api/v1/users/{id}` (anyone's, superuser only).
+  `POST /api/v1/auth/forgot-password` sends nothing to the user: cognee does
+  not deliver reset tokens unless you add that to
+  `UserManager.on_after_forgot_password`.
 - **Permissions routes** (`/api/v1/permissions`):
 
 | Endpoint | What it does |
@@ -159,8 +165,8 @@ isolation; `REQUIRE_AUTHENTICATION=false` with access control on is ignored
   so two users' `"notes"` datasets are unrelated.
 - **Unsupported backends are a hard error.** With access control on, both
   the graph and vector backends need a dataset-database handler. If either
-  lacks one (e.g. Neptune, Neptune Analytics, most community vector
-  adapters), cognee raises `OSError` naming it
+  lacks one (e.g. ladybug-remote, most community adapters), cognee raises
+  `OSError` naming it
   (`multi_user_support_possible()` in `cognee/context_global_variables.py`),
   never a silent fall back to shared databases. Switch backends or set
   `ENABLE_BACKEND_ACCESS_CONTROL=false`. See the
