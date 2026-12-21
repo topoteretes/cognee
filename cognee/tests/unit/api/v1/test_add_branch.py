@@ -65,7 +65,7 @@ async def test_the_branch_reaches_run_tasks_and_the_add_task(executor):
 
 
 @pytest.mark.asyncio
-async def test_remember_passes_the_branch_to_add_and_not_to_cognify():
+async def test_remember_passes_the_branch_to_add_and_not_to_cognify(stub_run_reservation):
     import cognee
 
     user = MagicMock(id=uuid4())

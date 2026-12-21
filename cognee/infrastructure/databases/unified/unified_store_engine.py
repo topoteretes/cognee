@@ -29,7 +29,7 @@ class UnifiedStoreEngine(GraphVectorStoreInterface):
     """Facade that wraps graph and vector engines with capability flags.
 
     For separate backends (e.g. Ladybug + LanceDB), holds two independent engine
-    instances.  For hybrid backends (e.g. Neptune Analytics), both properties
+    instances.  For hybrid backends (one store for both roles), both properties
     point to the same adapter object.
 
     The pipeline can check ``has_capability()`` to decide whether to optimise
@@ -80,6 +80,36 @@ class UnifiedStoreEngine(GraphVectorStoreInterface):
     @property
     def is_same_backend(self) -> bool:
         return self._graph is not None and self._graph is self._vector
+
+    async def nearest_neighbors(
+        self,
+        node_ids: list[str],
+        query_vector: list[float],
+        collections_by_type: dict[str, str],
+        limit: int,
+    ) -> list[str]:
+        """The ids of each node's graph neighbours nearest ``query_vector``, up to
+        ``limit`` of each node type, read by one store that holds both the edges and
+        the vectors.
+
+        ``collections_by_type`` maps a node type name to the vector collection its nodes
+        are scored from; a type whose collection does not exist is left out.
+        """
+        if not self.has_capability(EngineCapability.HYBRID_SEARCH):
+            raise RuntimeError(
+                "This UnifiedStoreEngine has no HYBRID_SEARCH capability. "
+                "Check has_capability(EngineCapability.HYBRID_SEARCH) before calling "
+                ".nearest_neighbors()"
+            )
+        tables = await self.vector.scoring_tables(
+            sorted(set(collections_by_type.values())), query_vector
+        )
+        tables_by_type = {
+            type_name: tables[collection]
+            for type_name, collection in collections_by_type.items()
+            if collection in tables
+        }
+        return await self.graph.nearest_neighbors(node_ids, tables_by_type, limit)
 
     def supports_graph_provenance_delete(self) -> bool:
         """Return True when this engine can perform graph-provenance delete/rollback.

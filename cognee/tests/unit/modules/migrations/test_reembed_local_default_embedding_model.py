@@ -224,9 +224,9 @@ async def _record(dataset_id) -> dict:
 
 
 async def _upgrade(dataset_id, version_changed: bool = False) -> dict | None:
-    """What the runner does for one dataset on startup."""
+    """What the runner does for one dataset on startup, up to this migration."""
     return await runner._migrate_dataset(
-        get_relational_engine(), await _row(dataset_id), "test", version_changed, "head"
+        get_relational_engine(), await _row(dataset_id), "test", version_changed, SLUG
     )
 
 

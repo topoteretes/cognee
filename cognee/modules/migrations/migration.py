@@ -45,11 +45,16 @@ class MigrationContext:
             (access control on: one database pair per dataset), or ``None`` in
             global mode (access control off: one global pair backs every
             dataset, so ledger updates apply unscoped).
+        graph_is_postgres_demo: True when the graph factory serves this database's
+            graph from ``PostgresDemoAdapter`` (cognee's own), so a graph still in the
+            previous layout is converted; an adapter registered for the provider by
+            another package keeps its tables.
     """
 
     graph_engine: Any
     vector_engine: Any
     dataset_id: UUID | None = None
+    graph_is_postgres_demo: bool = False
 
 
 @dataclass(frozen=True)

@@ -51,10 +51,12 @@ async def _read_nodes_or_raise(graph_engine, node_ids) -> list[dict]:
     """A failed read must not look like deleted entities or a completed empty review."""
     if not node_ids:
         return []
-    # get_nodes() is the by-id read, but Ladybug returns [] and Neptune a partial list when it
-    # fails, and a node missing here deletes every FactConflict about it. The filtered read
-    # raises; its discarded edge query is the price, and batching re-runs both per batch.
-    nodes, _ = await graph_engine.get_filtered_graph_data([{"id": list(node_ids)}])
+    # get_nodes() is the by-id read, but an adapter may return [] or a partial list when it
+    # fails (Ladybug returns []), and a node missing here deletes every FactConflict about
+    # it. The filtered read raises and can skip the edge query.
+    nodes, _ = await graph_engine.get_filtered_graph_data(
+        [{"id": list(node_ids)}], include_edges=False
+    )
     return _to_property_dicts(nodes)
 
 
@@ -107,7 +109,13 @@ def _is_reviewable_entity(node: dict) -> bool:
 def _to_conflict_record(node_id, properties: dict) -> dict:
     """A stored FactConflict as plain property dict, with its list fields read back."""
     record = {**properties, "id": str(node_id)}
-    for name in ("values", "sources", "rejected_fact_ids", "rejected_fact_texts"):
+    for name in (
+        "values",
+        "sources",
+        "rejected_fact_ids",
+        "rejected_fact_texts",
+        "kept_fact_ids",
+    ):
         record[name] = [str(value) for value in read_list_property(properties, name)]
         record.pop(f"{name}_json", None)
     return record
@@ -321,16 +329,38 @@ def _normalize_date(value, warned: set[str]) -> str | None:
         return None
 
 
-async def _attach_source_evidence(facts: dict[str, dict], dataset_id: str) -> None:
+async def _attach_source_evidence(
+    facts: dict[str, dict],
+    dataset_id: str,
+    graph_engine,
+    nodes: dict[str, dict],
+    dataset_node_ids: set[str] | None,
+) -> None:
     """Give every fact its citing documents, its latest stated date and when it was last seen."""
+    records = await get_edge_sources(UUID(dataset_id), [UUID(edge_id) for edge_id in facts])
+    # A conflict cites its facts' chunks, and a missing chunk fails its write. Deleting a
+    # chunk deletes its evidence, so a missing one is a defect. A live source can be
+    # outside the one-hop read, so the unseen ids are read together.
+    unseen = {str(record.chunk_id) for record in records} - nodes.keys()
+    if dataset_node_ids is not None:
+        unseen &= dataset_node_ids
+    present = {node["id"] for node in await _read_nodes_or_raise(graph_engine, sorted(unseen))}
+    missing = {str(record.chunk_id) for record in records} - nodes.keys() - present
+    if missing:
+        raise ValueError(
+            f"Edge evidence of dataset {dataset_id} cites {len(missing)} chunks "
+            f"that are not in the graph: {sorted(missing)[:10]}"
+        )
+
     warned: set[str] = set()
     date_key = get_improve_config().effective_date_key
-    for record in await get_edge_sources(UUID(dataset_id), [UUID(edge_id) for edge_id in facts]):
+    for record in records:
+        chunk_id = str(record.chunk_id)
         fact = facts[str(record.edge_id)]
         effective_date = _normalize_date((record.external_metadata or {}).get(date_key), warned)
         fact["sources"].append(
             {
-                "chunk_id": str(record.chunk_id),
+                "chunk_id": chunk_id,
                 "data_id": str(record.data_id),
                 "document": record.document_name,
                 "effective_date": effective_date,
@@ -383,7 +413,7 @@ async def read_entity_facts(
     )
     nodes.update(type_nodes)
     _attach_entity_types(nodes, edges + type_edges)
-    await _attach_source_evidence(facts, dataset_id)
+    await _attach_source_evidence(facts, dataset_id, graph_engine, nodes, dataset_node_ids)
 
     return ReviewScope(
         dataset_id,

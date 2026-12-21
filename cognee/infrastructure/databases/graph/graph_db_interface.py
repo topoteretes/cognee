@@ -97,7 +97,7 @@ def temporal_anchors_from_rows(
 
 class GraphDBInterface(ABC):
     """
-    Interface every graph backend implements (Ladybug/Kuzu, Neo4j, Neptune, Turso, Postgres demo).
+    Interface every graph backend implements (Ladybug/Kuzu, Neo4j, Turso, Postgres demo).
 
     Cognify's ``add_data_points``, the retrievers, ``improve()`` stages, ``forget()`` and
     the graph view all talk to the engine through these methods, so a backend's graph code
@@ -857,6 +857,45 @@ class GraphDBInterface(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} has no get_outgoing_edge_keys")
 
+    async def count_relations(self, node_ids: list[str], at_most: int) -> dict[str, int]:
+        """How many edges touch each of ``node_ids``, counted up to ``at_most``.
+
+        Keyed by node id; a node with more edges than ``at_most`` reports ``at_most``, and
+        a node that is not in the graph reports 0. Overriding adapters stop counting at
+        ``at_most`` through their edge index, so a node with many edges costs no more to
+        probe than one with ``at_most``. This default reads each node's edges.
+        """
+        if at_most < 0:
+            raise ValueError("at_most must be >= 0")
+        return {
+            node_id: min(len(await self.get_edges(node_id)), at_most)
+            for node_id in dict.fromkeys(str(node_id) for node_id in node_ids)
+        }
+
+    async def get_edges_between(
+        self, node_ids: list[str], other_ids: list[str]
+    ) -> tuple[list[Node], list[EdgeData]]:
+        """The edges with one end in ``node_ids`` and the other in ``other_ids``, either
+        way round, and the nodes at their ends, in the form ``get_neighborhood`` returns.
+
+        Overriding adapters look the edges up from both sets through their edge index,
+        so the read does not grow with the other edges of a node in ``node_ids``. This
+        default filters the one-hop neighbourhood of ``node_ids``.
+        """
+        if not node_ids or not other_ids:
+            return [], []
+        nodes, edges = await self.get_neighborhood(list(node_ids), depth=1)
+        first = {str(node_id) for node_id in node_ids}
+        second = {str(node_id) for node_id in other_ids}
+        kept = [
+            edge
+            for edge in edges
+            if (str(edge[0]) in first and str(edge[1]) in second)
+            or (str(edge[1]) in first and str(edge[0]) in second)
+        ]
+        ends = {str(end) for edge in kept for end in edge[:2]}
+        return [node for node in nodes if str(node[0]) in ends], kept
+
     async def get_top_degree_node_ids(self, top_k: int) -> list[str]:
         """Ids of up to ``top_k`` well-connected nodes, to seed a graph view.
 
@@ -1334,8 +1373,8 @@ class GraphDBInterface(ABC):
     async def get_triplets_batch(self, offset: int, limit: int) -> list[dict[str, Any]]:
         """Retrieve a batch of triplets (source, edge, target).
 
-        Optional extension — implemented by PostgresDemoAdapter, Neo4jAdapter,
-        and LadybugAdapter but not NeptuneGraphDB.
+        Optional extension — implemented by PostgresDemoAdapter, Neo4jAdapter
+        and LadybugAdapter.
 
         Parameters
         ----------

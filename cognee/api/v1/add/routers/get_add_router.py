@@ -1,11 +1,15 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, status
 from fastapi.responses import JSONResponse
 from pydantic import WithJsonSchema
 
 from cognee import __version__ as cognee_version
+from cognee.api.codegraph_config_field import (
+    CODEGRAPH_CONFIG_DESCRIPTION,
+    parse_codegraph_config,
+)
 from cognee.api.DTO import ErrorResponse
 from cognee.api.upload_fields import OptionalUploadFile, drop_blank_uploads
 from cognee.api.v1.exceptions import DocumentUpdateRequiredError
@@ -55,13 +59,17 @@ def get_add_router() -> APIRouter:
             description=(
                 "Data given as strings instead of uploads, one entry each: raw text to "
                 "ingest, a local file or directory path on the server's filesystem or an "
-                "s3:// object read with the server's AWS credentials (both require "
-                "ACCEPT_LOCAL_FILE_PATH), a web URL to fetch, a GitHub/GitLab repository URL, "
+                "s3:// object read with the server's AWS credentials (both refused "
+                "over HTTP unless the server sets ACCEPT_LOCAL_FILE_PATH=true), a web URL "
+                "to fetch, a GitHub/GitLab repository URL, "
                 "which is shallow-cloned and indexed as a code graph by cognify (both "
                 "require ALLOW_HTTP_REQUESTS=true on the server), or a database "
                 "connection string (postgresql://, mysql://, sqlite:///, ...), refused "
                 "over the API with 422 DatabaseIngestionDisabled unless the server sets "
-                "ALLOW_DATABASE_INGESTION=true. Combined with "
+                "ALLOW_DATABASE_INGESTION=true, and then only for a database on a "
+                "public server, or on a private address when the server also sets "
+                "ALLOW_PRIVATE_DATABASE_HOSTS=true (422 DatabaseSourceRefused "
+                "otherwise). Combined with "
                 "'data': uploads come first, then these entries; labels and "
                 "external_metadata pair with that combined order. Empty entries are "
                 "ignored."
@@ -121,6 +129,16 @@ def get_add_router() -> APIRouter:
         ),
         node_set: list[str] | None = Form(default=[""], example=[""]),
         run_in_background: bool | None = Form(default=False),
+        codegraph_config: str | None = Form(
+            default=None,
+            examples=[""],
+            description=(
+                CODEGRAPH_CONFIG_DESCRIPTION + " add() reads the first three. With "
+                "'treat_as_repository' the call takes repository specs in 'raw_data' and "
+                "no file uploads; labels and external_metadata pair with the specs and "
+                "apply to every record a repository produces."
+            ),
+        ),
         user: User = Depends(get_authenticated_user),
     ):
         """
@@ -145,8 +163,13 @@ def get_add_router() -> APIRouter:
             read with the server's own network position. Disabled over the API by
             default: the request fails with 422 DatabaseIngestionDisabled unless the
             server sets ALLOW_DATABASE_INGESTION=true (the SDK, CLI and MCP server
-            ingest databases without the setting). Cognee's own databases are refused
-            either way, and a sqlite:/// path must be an existing file.
+            ingest databases without the setting). With the setting on, the API admits
+            only a database on a public server: a host that is, or resolves to, a
+            loopback, private or otherwise non-public address fails with 422
+            DatabaseSourceRefused, unless the server also sets
+            ALLOW_PRIVATE_DATABASE_HOSTS=true, which admits loopback and private
+            addresses. Cognee's own databases are refused either way, and a
+            sqlite:/// path must be an existing file.
           At least one of data or raw_data is required. Uploads come first, then
           raw_data entries; labels and external_metadata pair with that combined order.
         - **labels** (Optional[str]): JSON array of per-item labels, e.g.
@@ -157,6 +180,13 @@ def get_add_router() -> APIRouter:
                  e.g. [{"source": "crm"}, null], paired positionally with the data items
                  (one entry per item; null or {} skips that item). Merged into each
                  item's stored external_metadata.
+        - **codegraph_config** (Optional[str]): JSON object of options for code repositories:
+                 `include_documents` (false leaves a repository's README and docs out),
+                 `repo_credentials` (a token for private repository URLs) and
+                 `treat_as_repository` (every raw_data entry is a repository path or git
+                 URL, also where none is detected: an ssh remote, a forge URL without .git).
+                 A repository's label and external_metadata apply to its manifest and to
+                 each of its document records.
         - **dlt_config** (Optional[str]): JSON object of options for table sources (CSV
                  files and database connection strings), e.g. {"primary_key": "id"}.
                  An unknown key is rejected with 400.
@@ -216,6 +246,18 @@ def get_add_router() -> APIRouter:
         # String inputs join the uploads as one item list, uploads first. Drop
         # empty entries — Swagger UI submits untouched array items as "".
         raw_items = [item.strip() for item in (raw_data or []) if item and item.strip()]
+        code_options = parse_codegraph_config(codegraph_config)
+        if code_options.get("treat_as_repository") and data:
+            # Declared repositories are specs, not uploads. Labels and metadata pair
+            # with the specs like any other entries, and each repository gives its
+            # pair to every record it produces.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "codegraph_config 'treat_as_repository' takes repository paths or git "
+                    "URLs via 'raw_data': no file uploads."
+                ),
+            )
         data = [*(data or []), *raw_items]
 
         # Labels and metadata ride on DataItems, which ingestion unwraps to
@@ -245,6 +287,7 @@ def get_add_router() -> APIRouter:
                 if node_set != [""]
                 else None,  # Transform default node_set endpoint value to None
                 dlt_config=dlt_options,
+                **({"codegraph_config": code_options} if code_options else {}),
             )
 
             if isinstance(add_run, PipelineRunErrored):

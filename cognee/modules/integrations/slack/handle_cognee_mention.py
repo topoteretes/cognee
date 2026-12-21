@@ -86,7 +86,7 @@ from cognee.modules.retrieval.hybrid.context import extract_context_object_ids
 from cognee.modules.retrieval.utils.used_graph_elements import extract_from_scored_results
 from cognee.modules.search.types import SearchType
 from cognee.modules.users.methods import get_user
-from cognee.tasks.ingestion.connectors.slack import SlackSourceError
+from cognee.tasks.ingestion.connectors.slack import SlackAPIError, SlackSourceError
 
 logger = logging.getLogger(__name__)
 
@@ -759,7 +759,8 @@ def _message(channel: str, payload: dict[str, Any], thread_ts: str | None) -> di
 
 
 async def _post(credential: IntegrationCredential, method: str, body: dict[str, Any]) -> None:
-    """Call the Slack Web API ``method`` with the bot token. Raises on any refusal."""
+    """Call the Slack Web API ``method`` with the bot token. Raises ``SlackAPIError`` when
+    Slack refuses it, answers another status or a body that is not a JSON object."""
     token = await access_token_for(credential)
     async with (
         client_session(PROVIDER, timeout=_TIMEOUT) as session,
@@ -772,7 +773,14 @@ async def _post(credential: IntegrationCredential, method: str, body: dict[str, 
         ) as response,
     ):
         if response.status != 200:
-            raise RuntimeError(f"Slack {method} failed: HTTP {response.status}")
-        answer = await response.json()
+            raise SlackAPIError(method, f"HTTP {response.status}")
+        try:
+            # Any content type, as ``SlackClient`` reads it: a proxy's HTML page is the
+            # decode error below, not a ``ContentTypeError`` that looks like the network.
+            answer = await response.json(content_type=None)
+        except ValueError:
+            answer = None
+    if not isinstance(answer, dict):
+        raise SlackAPIError(method, "invalid_response")
     if not answer.get("ok"):
-        raise RuntimeError(f"Slack {method} failed: {answer.get('error', 'unknown')}")
+        raise SlackAPIError(method, answer.get("error", "unknown"))

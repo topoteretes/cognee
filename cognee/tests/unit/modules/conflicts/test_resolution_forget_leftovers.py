@@ -9,8 +9,7 @@ What happens on the branch: ``_preserve_user_resolutions`` prunes ``rejected_fac
 and (since 5403540d3) ``sources`` to what still exists, but it unions
 ``rejected_fact_texts`` and ``values`` with the stored lists, so "Company has CEO Bob"
 and Bob's deleted node id stay on the FactConflict node for good. The stale text keeps
-rewriting standalone fact hits with that sentence to the accepted fact
-(``apply_fact_hit_resolutions``), and the stale value id keeps the conflict in review
+dropping related facts with that sentence (``drop_rejected_facts``), and the stale value id keeps the conflict in review
 scope for a node that no longer exists. The test fails until every list on the node
 describes only facts, values and chunks that still exist.
 """

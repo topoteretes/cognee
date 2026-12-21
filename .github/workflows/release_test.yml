@@ -19,15 +19,36 @@ on:
         default: local
         type: string
         description: "Pypi-compatible version of cognee to use. For example, 0.5.2.dev0. `local` (default) - Installing Cognee from local source"
+      run_locomo:
+        description: "Run the full paid LoCoMo benchmark for this release candidate (may take several hours)"
+        required: false
+        default: false
+        type: boolean
   pull_request:
     branches:
       - main
 
 concurrency:
-  group: release-tests-${{ github.head_ref || github.run_id }}
+  group: release-tests-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+
+  locomo-benchmark:
+    name: LoCoMo release benchmark
+    # Explicit release validation only: PR activity must not spend the model budget.
+    if: >-
+      github.repository == 'topoteretes/cognee' &&
+      github.event_name == 'workflow_dispatch' && inputs.run_locomo
+    permissions:
+      contents: read
+    uses: ./.github/workflows/locomo_eval.yml
+    with:
+      run_locomo: true
+      conversations: "0-9"
+      configuration: "20-20-20"
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 
   mcp-test:
     name: MCP Tests
@@ -94,7 +115,7 @@ jobs:
     with:
       python-versions: '["3.11.x", "3.12.x", "3.13.x"]'
       os: '["ubuntu-22.04"]'
-      extra-dependencies: 'postgres aws neptune langchain dlt'
+      extra-dependencies: 'postgres aws langchain dlt'
     secrets: inherit
 
   # The PR gate runs the search suite on one Python per backend combo. The

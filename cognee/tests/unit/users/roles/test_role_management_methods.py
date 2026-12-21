@@ -16,6 +16,7 @@ _remove_user_mod = importlib.import_module(
 class FakeResult:
     def __init__(self, value):
         self.value = value
+        self.rowcount = 0
 
     def scalars(self):
         return self
@@ -38,7 +39,7 @@ class FakeSession:
 
     async def execute(self, statement):
         self.statements.append(statement)
-        if getattr(statement, "is_delete", False):
+        if getattr(statement, "is_delete", False) or getattr(statement, "is_update", False):
             return FakeResult(None)
         return FakeResult(self.select_values.pop(0))
 

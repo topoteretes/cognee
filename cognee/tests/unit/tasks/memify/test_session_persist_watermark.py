@@ -53,6 +53,12 @@ class FakeSessionManager:
     async def get_session(self, *, user_id, session_id=None, formatted=False, **_):
         return list(self.qa.get((user_id, session_id), []))
 
+    async def get_qa_count(self, *, user_id, session_id):
+        return len(self.qa.get((user_id, session_id), []))
+
+    async def get_qa_entries_range(self, *, user_id, session_id, start, end):
+        return list(self.qa.get((user_id, session_id), []))[start:end]
+
     async def get_session_context_entries(self, *, user_id, session_id=None, raise_on_error=False):
         return list(self.context.get((user_id, session_id), []))
 
@@ -337,3 +343,99 @@ async def test_multi_run_completeness_without_reingestion(user, manager, monkeyp
     # now marks it done.
     assert "unique-question-6" in combined
     assert await get_persisted_qa_count(manager, user_id, SESSION) == 7
+
+
+@pytest.mark.asyncio
+async def test_noop_improve_does_not_read_qa_payloads(user, manager, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from cognee.tasks.memify.extract_user_sessions import has_new_session_qa
+
+    user_id = str(user.id)
+    manager.add_entry(user_id, SESSION, "old", "answer")
+    await save_persisted_qa_count(manager, user_id, SESSION, 1)
+    monkeypatch.setattr(manager, "get_session", AsyncMock(side_effect=AssertionError("full read")))
+    bounded = AsyncMock(side_effect=AssertionError("unchanged session payload read"))
+    monkeypatch.setattr(manager, "get_qa_entries_range", bounded)
+    assert not await has_new_session_qa(manager, user_id, [SESSION])
+    assert await _extract_windows([SESSION]) == []
+    bounded.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_append_after_count_stays_pending_for_next_pass(user, manager, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    user_id = str(user.id)
+    manager.add_entry(user_id, SESSION, "persisted", "answer")
+    manager.add_entry(user_id, SESSION, "pending", "answer")
+    await save_persisted_qa_count(manager, user_id, SESSION, 1)
+    read_range = manager.get_qa_entries_range
+
+    async def concurrent_append(**kwargs):
+        manager.add_entry(user_id, SESSION, "arrived during read", "answer")
+        return await read_range(**kwargs)
+
+    monkeypatch.setattr(manager, "get_session", AsyncMock(side_effect=AssertionError("full read")))
+    monkeypatch.setattr(manager, "get_qa_entries_range", concurrent_append)
+    windows = await _extract_windows([SESSION])
+    assert windows[0].persisted_qa_count == 2
+    assert "pending" in windows[0].text
+    assert "arrived during read" not in windows[0].text
+    await save_persisted_qa_count(manager, user_id, SESSION, 2)
+    monkeypatch.setattr(manager, "get_qa_entries_range", read_range)
+    windows = await _extract_windows([SESSION])
+    assert windows[0].persisted_qa_count == 3
+    assert "arrived during read" in windows[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent_count", [7, 10, 12])
+async def test_concurrent_persistence_never_replays_covered_window(
+    user, manager, monkeypatch, concurrent_count
+):
+    user_id = str(user.id)
+    for index in range(10):
+        manager.add_entry(user_id, SESSION, f"question-{index}", "answer")
+    await save_persisted_qa_count(manager, user_id, SESSION, 5)
+    read_range = manager.get_qa_entries_range
+
+    async def concurrent_persist(**kwargs):
+        for index in range(10, concurrent_count):
+            manager.add_entry(user_id, SESSION, f"question-{index}", "answer")
+        await save_persisted_qa_count(manager, user_id, SESSION, concurrent_count)
+        return await read_range(**kwargs)
+
+    monkeypatch.setattr(manager, "get_qa_entries_range", concurrent_persist)
+    windows = await _extract_windows([SESSION])
+    if concurrent_count >= 10:
+        assert windows == []
+    else:
+        assert len(windows) == 1
+        assert windows[0].persisted_qa_count == 10
+        assert "question-6" not in windows[0].text
+        assert "question-7" in windows[0].text
+        assert "question-9" in windows[0].text
+    assert await get_persisted_qa_count(manager, user_id, SESSION) == concurrent_count
+
+
+@pytest.mark.asyncio
+async def test_persistence_after_initial_count_does_not_look_like_a_session_reset(
+    user, manager, monkeypatch
+):
+    user_id = str(user.id)
+    for index in range(10):
+        manager.add_entry(user_id, SESSION, f"question-{index}", "answer")
+    await save_persisted_qa_count(manager, user_id, SESSION, 5)
+    count_qa = manager.get_qa_count
+
+    async def concurrent_persist(**kwargs):
+        count = await count_qa(**kwargs)
+        for index in range(10, 12):
+            manager.add_entry(user_id, SESSION, f"question-{index}", "answer")
+        await save_persisted_qa_count(manager, user_id, SESSION, 12)
+        return count
+
+    monkeypatch.setattr(manager, "get_qa_count", concurrent_persist)
+    assert await _extract_windows([SESSION]) == []
+    assert await get_persisted_qa_count(manager, user_id, SESSION) == 12

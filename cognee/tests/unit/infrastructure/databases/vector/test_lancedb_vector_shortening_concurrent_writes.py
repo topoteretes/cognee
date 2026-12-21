@@ -1,0 +1,149 @@
+"""LanceDB vector shortening preserves concurrent writes."""
+
+import asyncio
+import importlib
+import threading
+from uuid import uuid4
+
+import lance
+import numpy as np
+import pyarrow as pa
+import pytest
+
+from cognee_db_workers.lancedb_vector_shortening import (
+    VectorShorteningError,
+    shorten_vectors,
+)
+
+DIMENSIONS = 4
+
+
+def _float32_rows(rows: int) -> pa.Table:
+    vectors = np.ones((rows, DIMENSIONS), dtype="float32")
+    return pa.table(
+        {
+            "id": [str(uuid4()) for _ in range(rows)],
+            "vector": pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), DIMENSIONS),
+        }
+    )
+
+
+def _ids(uri: str) -> set[str]:
+    return set(lance.dataset(uri).to_table(columns=["id"]).column("id").to_pylist())
+
+
+def test_a_row_another_writer_commits_during_the_rewrite_is_kept(tmp_path, monkeypatch):
+    uri = str(tmp_path / "t.lance")
+    dataset = lance.write_dataset(_float32_rows(30), uri, max_rows_per_file=10)
+    appended = _float32_rows(1)
+    read_batches = dataset.to_batches
+
+    def batches_with_a_concurrent_append(**kwargs):
+        for index, batch in enumerate(read_batches(**kwargs)):
+            if index == 1:
+                lance.write_dataset(appended, uri, mode="append")
+            yield batch
+
+    monkeypatch.setattr(dataset, "to_batches", batches_with_a_concurrent_append)
+    with pytest.raises(VectorShorteningError, match="run again"):
+        shorten_vectors(dataset, 2, batch_size=10)
+
+    latest = lance.dataset(uri)
+    assert latest.count_rows() == 31
+    assert appended.column("id")[0].as_py() in _ids(uri)
+    assert latest.schema.field("vector").type.value_type == pa.float32()
+
+    # Run again with nobody writing, the rewrite goes through and keeps that row.
+    shorten_vectors(latest, 2)
+    resized = lance.dataset(uri)
+    assert resized.count_rows() == 31
+    assert resized.schema.field("vector").type == pa.list_(pa.float32(), 2)
+
+
+def test_a_stale_handle_of_the_table_is_not_rewritten_over_newer_versions(tmp_path):
+    uri = str(tmp_path / "t.lance")
+    stale = lance.write_dataset(_float32_rows(5), uri)
+    lance.write_dataset(_float32_rows(1), uri, mode="append")
+
+    with pytest.raises(VectorShorteningError):
+        shorten_vectors(stale, 2)
+
+    assert lance.dataset(uri).count_rows() == 6
+
+
+def test_a_conflicting_rewrite_never_publishes_a_version(tmp_path, monkeypatch):
+    uri = str(tmp_path / "t.lance")
+    dataset = lance.write_dataset(_float32_rows(10), uri)
+    read_batches = dataset.to_batches
+    real_write = lance.write_dataset
+
+    def batches_with_a_concurrent_append(**kwargs):
+        for batch in read_batches(**kwargs):
+            real_write(_float32_rows(1), uri, mode="append")
+            yield batch
+
+    monkeypatch.setattr(dataset, "to_batches", batches_with_a_concurrent_append)
+    with pytest.raises(VectorShorteningError, match="run again"):
+        shorten_vectors(dataset, 2)
+
+    latest = lance.dataset(uri)
+    assert latest.version == dataset.version + 1
+    assert latest.count_rows() == 11
+    real_write(_float32_rows(1), uri, mode="append")
+    assert lance.dataset(uri).count_rows() == 12
+
+
+class _Embeddings:
+    def get_vector_size(self):
+        return DIMENSIONS
+
+    def get_batch_size(self):
+        return 10
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_rewrite_keeps_the_write_lock_until_its_thread_ends(
+    tmp_path, monkeypatch
+):
+    """The rewrite runs in a thread, which a cancellation cannot stop. The adapter's
+    write lock must stay held until it ends: a delete let in before would be replaced
+    by the rewrite's copy of the rows it read earlier."""
+    adapter_module = importlib.import_module(
+        "cognee.infrastructure.databases.vector.lancedb.LanceDBAdapter"
+    )
+    adapter = adapter_module.LanceDBAdapter(str(tmp_path / "db"), None, _Embeddings())
+    connection = await adapter.get_connection()
+    rows = _float32_rows(2)
+    await connection.create_table("Index_text", data=rows)
+    deleted = rows.column("id")[0].as_py()
+
+    started, proceed = threading.Event(), threading.Event()
+    rewrite = adapter_module.shorten_vectors
+
+    def held_rewrite(*args, **kwargs):
+        started.set()
+        assert proceed.wait(10), "the test did not release the rewrite"
+        return rewrite(*args, **kwargs)
+
+    monkeypatch.setattr(adapter_module, "shorten_vectors", held_rewrite)
+    try:
+        rewriting = asyncio.create_task(adapter.shorten_collection_vectors("Index_text", 2))
+        assert await asyncio.to_thread(started.wait, 10)
+        rewriting.cancel()
+        await asyncio.sleep(0.05)
+        # Cancelled, but its thread still writes: no other writer may be let in.
+        assert not rewriting.done() and adapter.VECTOR_DB_LOCK.locked()
+
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await rewriting
+        assert not adapter.VECTOR_DB_LOCK.locked()
+
+        await adapter.delete_data_points("Index_text", [deleted])
+        collection = await adapter.get_collection("Index_text")
+        remaining = (await collection.query().to_arrow()).column("id").to_pylist()
+        assert remaining == [rows.column("id")[1].as_py()]
+        assert (await collection.schema()).field("vector").type == pa.list_(pa.float32(), 2)
+    finally:
+        proceed.set()
+        await adapter.close()
