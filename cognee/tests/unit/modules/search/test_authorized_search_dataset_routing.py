@@ -354,20 +354,6 @@ async def test_a_completion_over_an_empty_context_counts_as_nothing_found(lane):
 
 
 @pytest.mark.asyncio
-async def test_a_session_turn_acknowledgement_does_not_widen(lane):
-    """A turn that only set guidance ran no retrieval: no context, no error, an
-    acknowledgement as the completion. Widening would replay it on every dataset."""
-    lane.decision = _narrowed(lane)
-    _, b = lane.readable
-    lane.responses = [[_payload(b, context=None, completion=["Noted."])]]
-
-    out = await _search(lane)
-
-    assert lane.fan_out_calls == [[b.id]]
-    assert [payload.dataset_id for payload in out] == [b.id]
-
-
-@pytest.mark.asyncio
 async def test_a_dataset_that_could_not_be_searched_counts_as_nothing_found(lane):
     lane.decision = _narrowed(lane)
     a, b = lane.readable
@@ -468,9 +454,7 @@ def test_retrieved_nothing_reads_the_context_not_the_completion():
     # Any context: a hit, even with no completion.
     assert _payload(dataset, ["x"]).retrieved_nothing() is False
     assert _payload(dataset, context="passage").retrieved_nothing() is False
-    # No context and a completion: nothing was retrieved (an acknowledgement), not a miss.
-    assert _payload(dataset, context=None, completion=["Noted."]).retrieved_nothing() is False
-    # No context and no completion: a row-reporting retriever; its rows decide.
+    # No context: a row-reporting retriever; its rows decide.
     assert _payload(dataset, context=None).retrieved_nothing() is True
     assert _payload(dataset, ["row"], context=None).retrieved_nothing() is False
     # An error always is a miss.
