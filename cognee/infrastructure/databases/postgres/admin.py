@@ -23,10 +23,12 @@ from cognee.infrastructure.databases.exceptions.exceptions import (
     DatasetDatabaseLimitError,
     DatasetStorageMissingError,
 )
+from cognee.infrastructure.databases.postgres.deadlock import iter_error_chain
 
 logger = logging.getLogger(__name__)
 
 _MAINTENANCE_DB_NAME = "postgres"
+_INVALID_CATALOG_NAME_SQLSTATE = "3D000"
 _confirmed_databases: set[tuple[str, int, str]] = set()
 
 # Advisory locks that make the create helpers atomic across every process in
@@ -319,19 +321,25 @@ async def ensure_pg_database_exists(
 async def _database_accepts_connection(
     db_name: str, host: str, port: int | str, username: str, password: str
 ) -> bool:
-    """Whether ``db_name`` exists and this role can connect to it.
-
-    Any failure (the database is missing, or the role may not connect) answers
-    False, and the caller falls back to the maintenance database as before.
-    """
+    """Return False only when PostgreSQL reports a missing database."""
+    if not db_name:
+        raise ValueError("Invalid Postgres database name")
+    # Existing names can contain characters such as dots. Only DDL needs our
+    # identifier restrictions, which CreateDatabase enforces before creation.
     engine = create_async_engine(
-        _build_db_url(_validate_database_identifier(db_name), host, port, username, password),
+        _build_db_url(db_name, host, port, username, password),
         connect_args=_admin_connect_args(),
     )
     try:
         connection = await engine.connect()
-    except (DBAPIError, OSError):
-        return False
+    except Exception as error:
+        # Initial connections can raise a raw asyncpg error before SQLAlchemy wraps it.
+        if any(
+            getattr(cause, "sqlstate", None) == _INVALID_CATALOG_NAME_SQLSTATE
+            for cause in iter_error_chain(error)
+        ):
+            return False
+        raise
     else:
         await connection.close()
         return True
@@ -348,17 +356,13 @@ async def create_pg_database_if_not_exists(
 ) -> bool:
     """Create a Postgres database if it does not already exist.
 
-    Connects to the cluster's 'postgres' maintenance database in AUTOCOMMIT
-    mode and runs ``CREATE DATABASE`` guarded by an existence check. The check
-    and the create are made atomic with a session-level advisory lock on the
-    database name (``CREATE DATABASE`` has no ``IF NOT EXISTS``), so concurrent
-    callers create the database once; Postgres releases the lock if the
-    connection drops.
+    Connect to the target first so its owner can use an existing database
+    without CONNECT on the maintenance database. Only SQLSTATE 3D000 (missing
+    database) triggers provisioning. Other connection errors propagate.
 
-    A database that already exists is found through its own connection first,
-    so a role that owns its database but has no CONNECT on the maintenance
-    database (as least-privilege setups such as CloudNativePG's grant) needs
-    nothing more.
+    On the maintenance database, a session-level advisory lock serializes the
+    existence check and ``CREATE DATABASE`` in AUTOCOMMIT mode. Concurrent
+    callers create the database once, even if several found it missing.
 
     Returns:
         True if the database was created, False if it already existed.
