@@ -88,6 +88,7 @@ class MistralAdapter(GenericAPIAdapter):
         }.get(mode, mode)
         self.aclient = instructor.from_litellm(
             litellm.acompletion,
+            async_client=True,
             mode=mode,
             api_key=get_llm_config().llm_api_key,
         )
