@@ -58,9 +58,6 @@ OPENAI_COMPATIBLE_DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS = 16
 # far less blocked.
 HOSTED_DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS = 128
 
-# EMBEDDING_MAX_CONCURRENT_DATA_POINTS's default.
-LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS = 150
-
 DEFAULT_EMBEDDING_RATE_LIMIT_ENABLED = False
 DEFAULT_EMBEDDING_RATE_LIMIT_REQUESTS = 60
 DEFAULT_EMBEDDING_RATE_LIMIT_INTERVAL = 60
@@ -207,11 +204,9 @@ class EmbeddingConfig(BaseSettings):
     # effective_max_concurrent_requests works the default out per request.
     embedding_max_concurrent_requests: int | None = Field(default=None, ge=0)
     # The old per-storage-step bound on data points in flight, still set by existing
-    # deployments; a value other than its default sets the request cap to that many
-    # data points in requests (cap_from_max_concurrent_data_points).
-    embedding_max_concurrent_data_points: int = Field(
-        default=LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS, ge=1
-    )
+    # deployments; any value sets the request cap to that many data points in
+    # requests (cap_from_max_concurrent_data_points). Unset, it has no effect.
+    embedding_max_concurrent_data_points: int | None = Field(default=None, ge=1)
     huggingface_tokenizer: str | None = None
     # Some providers (e.g. NVIDIA NIM's nv-embed family) require an
     # "input_type" field in the embedding request body (typically "query" or
@@ -350,7 +345,7 @@ def effective_max_concurrent_requests(config, llm_config) -> int:
     """The embedding request cap in force now; 0 means no cap.
 
     An explicit EMBEDDING_MAX_CONCURRENT_REQUESTS wins. Next, an
-    EMBEDDING_MAX_CONCURRENT_DATA_POINTS a deployment changed sets the cap as data
+    EMBEDDING_MAX_CONCURRENT_DATA_POINTS a deployment set sets the cap as data
     points in flight, divided by the request size. Otherwise the default comes from
     the provider and model the engine runs with (the keyless fastembed default
     included). Worked out per request, so a provider switched through the
@@ -359,7 +354,7 @@ def effective_max_concurrent_requests(config, llm_config) -> int:
     if config.embedding_max_concurrent_requests is not None:
         return config.embedding_max_concurrent_requests
     data_points = config.embedding_max_concurrent_data_points
-    if data_points != LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS:
+    if data_points is not None:
         return cap_from_max_concurrent_data_points(data_points, _request_size(config))
     provider, model = resolve_embedding_names(config, llm_config)
     return default_max_concurrent_requests(provider, model)

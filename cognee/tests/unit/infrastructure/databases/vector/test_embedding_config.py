@@ -463,8 +463,9 @@ def _old_setting_config(monkeypatch, data_points, batch_size, write_batch_size=1
         ("ollama", "1000", 27),
         ("ollama", "2000", 55),
         ("openai", "1000", 27),
+        # An explicit 150, the old default, counts too.
         ("ollama", "150", 4),
-        ("openai", "150", 128),
+        ("openai", "150", 4),
     ],
 )
 def test_old_data_points_setting_means_data_points_in_flight(
@@ -535,6 +536,17 @@ def test_config_api_translates_the_old_data_points_setting(api_embedding_config,
     config.set_embedding_config({"embedding_max_concurrent_data_points": 75})
     # 75 data points in requests of the default 32 texts.
     assert _cap(api_embedding_config) == 2
+
+
+def test_config_api_counts_an_explicit_old_default(api_embedding_config, monkeypatch):
+    from cognee.api.v1.config.config import config
+    from cognee.infrastructure.databases.vector.config import get_vectordb_config
+
+    monkeypatch.setattr(get_vectordb_config(), "vector_write_batch_size", 128)
+    api_embedding_config.embedding_provider = "openai"
+    config.set_embedding_config({"embedding_max_concurrent_data_points": 150})
+    # 150 // 32, not OpenAI's default of 128.
+    assert _cap(api_embedding_config) == 4
 
 
 def test_config_api_keeps_an_explicit_cap_when_the_old_setting_comes_later(
