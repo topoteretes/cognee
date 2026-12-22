@@ -4,7 +4,7 @@ from typing import Any
 import instructor
 import litellm
 from litellm import JSONSchemaValidationError
-from mistralai import Mistral  # ty:ignore[unresolved-import]
+from mistralai import Mistral  # ty:ignore[import-not-found]
 from pydantic import BaseModel
 from tenacity import (
     before_sleep_log,

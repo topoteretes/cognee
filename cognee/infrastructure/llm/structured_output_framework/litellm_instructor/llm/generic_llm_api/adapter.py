@@ -54,7 +54,7 @@ def _enrich_llm_span(model: str, name: str) -> None:
         return
 
     try:
-        from opentelemetry import trace as otel_trace  # ty:ignore[unresolved-import]
+        from opentelemetry import trace as otel_trace
 
         from cognee.context_global_variables import current_caller, current_pipeline_stage
         from cognee.modules.observability.tracing import (

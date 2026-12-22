@@ -96,7 +96,7 @@ class LangchainChunkEngine:
 
             A tuple with the contents of the code chunks and their respective numbered lists.
         """
-        from langchain_text_splitters import (  # ty:ignore[unresolved-import]
+        from langchain_text_splitters import (  # ty:ignore[import-not-found]
             Language,
             RecursiveCharacterTextSplitter,
         )
@@ -139,7 +139,7 @@ class LangchainChunkEngine:
             A tuple comprising the content of the character chunks and their indexed
             representations.
         """
-        from langchain_text_splitters import (  # ty:ignore[unresolved-import]
+        from langchain_text_splitters import (  # ty:ignore[import-not-found]
             RecursiveCharacterTextSplitter,
         )
 
