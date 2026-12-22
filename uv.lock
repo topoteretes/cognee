@@ -1603,7 +1603,7 @@ wheels = [
 
 [[package]]
 name = "cognee"
-version = "1.6.18"
+version = "1.6.19"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },
