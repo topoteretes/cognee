@@ -82,7 +82,9 @@ def iter_repository_files(
     With ``fail_closed``, any walk or stat error raises
     :class:`FailClosedListingError` instead of silently dropping the subtree
     (``os.walk`` without ``onerror`` swallows unreadable directories), and a
-    symlink anywhere in the walk raises rather than being followed.
+    symlink anywhere in the walk raises rather than being followed — unless
+    the ignore rules explicitly prune/skip that path, in which case the
+    operator's exclusion wins and the symlink is never entered or yielded.
     """
     if not include_subdirectories:
         if not fail_closed:
@@ -90,6 +92,8 @@ def iter_repository_files(
             return
         for path in directory.iterdir():
             if path.is_symlink():
+                if ignore is not None and ignore.should_skip(path)[0]:
+                    continue
                 raise FailClosedListingError(f"Symlink in listed directory: {path}")
             path.stat()
             if path.is_file():
@@ -102,9 +106,12 @@ def iter_repository_files(
         pruned: list[str] = []
         for dirname in list(dirnames):
             child = root_path / dirname
+            if ignore is not None and ignore.should_prune(child):
+                pruned.append(dirname)
+                continue
             if fail_closed and child.is_symlink():
                 raise FailClosedListingError(f"Symlink in listed directory: {child}")
-            if (ignore is not None and ignore.should_prune(child)) or is_linked_git_worktree(child):
+            if is_linked_git_worktree(child):
                 pruned.append(dirname)
         for dirname in pruned:
             dirnames.remove(dirname)
@@ -112,6 +119,8 @@ def iter_repository_files(
             candidate = root_path / filename
             if fail_closed:
                 if candidate.is_symlink():
+                    if ignore is not None and ignore.should_skip(candidate)[0]:
+                        continue
                     raise FailClosedListingError(f"Symlink in listed directory: {candidate}")
                 candidate.stat()
             yield candidate

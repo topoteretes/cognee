@@ -1,0 +1,24 @@
+#!/bin/bash
+# Find symlinks under GIT-HOME that Cognee's fail-closed listing will block on:
+# symlinks outside pruned/ignored directories, minus paths already in the
+# root .cogneeignore (lines 155-160). Run from anywhere; paths are relative to GIT-HOME.
+#
+# Step 1: append the 3 remaining unignored symlink paths (verified exhaustive
+# by in-container scan; 0 dataset members at each path) to the root .cogneeignore.
+cat >> "$HOME/Documents/GIT-HOME/.cogneeignore" <<'EOF'
+OPENSRC/Laptop-Setup/ohmyzsh/plugins/per-directory-history/per-directory-history.plugin.zsh
+OPENSRC/Laptop-Setup/ohmyzsh/themes/macovsky-ruby.zsh-theme
+ProjectMeta/repos/Cloudreach-Platform/cr-ops-scripts/cr-role-finder/ops_aws_accounts.txt
+EOF
+
+# Step 2: verify no unignored symlinks remain (expected: no output).
+cd "$HOME/Documents/GIT-HOME" || exit 1
+find . -type d \( \
+  -name .git -o -name .hg -o -name .svn -o -name .idea -o -name .vscode -o -name .fleet -o -name .history \
+  -o -name node_modules -o -name .venv -o -name venv -o -name __pycache__ \
+  -o -name .mypy_cache -o -name .pytest_cache -o -name .ruff_cache -o -name .tox -o -name .nox -o -name .hypothesis \
+  -o -name .cache -o -name .next -o -name .nuxt -o -name .svelte-kit -o -name .turbo -o -name .parcel-cache \
+  -o -name .gradle -o -name .pnpm-store -o -name .terraform -o -name .local-cache \
+\) -prune -o -type l -print 2>/dev/null \
+  | grep -v -E 'codebase-memory-mcp/Formula$|cognee/\.claude/skills$|aurora-dsql.*/(references|mcp|scripts)$|llm-repo-baseline/\.claude/skills/|llama\.cpp-turboquant/build/bin/|per-directory-history\.plugin\.zsh$|macovsky-ruby\.zsh-theme$|cr-role-finder/ops_aws_accounts\.txt$' \
+  | sort

@@ -52,6 +52,44 @@ def test_fail_closed_listing_raises_on_symlink(tmp_path):
         list_source_files(root, LocalFolderOptions())
 
 
+def test_fail_closed_listing_raises_on_symlink_dir(tmp_path):
+    root = tmp_path / "root"
+    (root / "real").mkdir(parents=True)
+    (root / "real" / "a.md").write_text("a")
+    (root / "linked").symlink_to(root / "real", target_is_directory=True)
+    with pytest.raises(FailClosedListingError):
+        list_source_files(root, LocalFolderOptions())
+
+
+def test_ignored_symlink_file_does_not_block_listing(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.md").write_text("a")
+    (root / "link.md").symlink_to(root / "a.md")
+    (root / ".cogneeignore").write_text("link.md\n")
+    listing = list_source_files(root, LocalFolderOptions())
+    assert set(listing.listed) == {"a.md"}
+
+
+def test_ignored_symlink_dir_does_not_block_listing(tmp_path):
+    root = tmp_path / "root"
+    (root / "real").mkdir(parents=True)
+    (root / "real" / "a.md").write_text("a")
+    (root / "linked").symlink_to(root / "real", target_is_directory=True)
+    (root / ".cogneeignore").write_text("linked/\n")
+    listing = list_source_files(root, LocalFolderOptions())
+    assert set(listing.listed) == {"real/a.md"}
+
+
+def test_excluded_symlink_file_does_not_block_listing(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.md").write_text("a")
+    (root / "link.md").symlink_to(root / "a.md")
+    listing = list_source_files(root, LocalFolderOptions(exclude=["link.md"]))
+    assert set(listing.listed) == {"a.md"}
+
+
 def test_listing_hashes_and_skips_with_reasons(tmp_path):
     root = tmp_path / "root"
     root.mkdir()

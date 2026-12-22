@@ -152,12 +152,23 @@ are not, so set them in the shell for each `up`:
 | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
 | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY` | LLM extraction. Unset means keyless mode.                                                                                        |
 | `COGNEE_UI_TAG`                                | UI image tag. Default `fork`, built from `cognee-frontend` by `up` when missing. Any other tag must already exist locally. |
+| `COGNIFY_PROCESSING_MODE`, `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH`, `KUZU_BUFFER_POOL_SIZE` | Approved `up` settings (see below). Set them in the shell for each `up`; they are not saved to `.env`. |
+
+Every macOS `up` in this guide uses the approved command below: unset the five
+per-run compaction overrides so the Compose defaults apply, take `COGNEE_API_KEY`
+from the macOS Keychain, run sequential cognify with 16 chunks per batch, pin the
+4 GiB Kuzu buffer pool, and pass `--env-name team-local`, `--image cognee-team:dev`
+and `--timeout-seconds 600` with all three approved sources. The only additions
+ever made are context-specific: `--skip-check` on the first run (before the first
+key is minted), `COGNEE_STEP_TIMING=true`, or `LLM_PROVIDER`/`LLM_MODEL`/`LLM_API_KEY`
+exported in the same shell. Windows snippets use the PowerShell equivalent of the
+same prefix (see the Windows section).
 
 ### LLM credentials
 
 With no LLM credentials the stack runs keyless: `cognify` extracts the graph with the local
-GLiNER demo model and `recall` returns chunks. To use an LLM, pass the provider, model and key in
-the same `up` command (the per-OS sections show the shell form).
+GLiNER demo model and `recall` returns chunks. To use an LLM, export the provider, model and key
+in the same shell and run the approved `up` command (the per-OS sections show the shell form).
 
 Always set `LLM_PROVIDER` with the key. Without it the container holds the key under the default
 `openai` provider until `check` rejects it, and `check` runs only after the container starts.
@@ -222,15 +233,30 @@ different password, login in step 5 fails with `LOGIN_BAD_CREDENTIALS`.
 ### 4. Start the service (first run)
 
 ```bash
+unset \
+  PIPELINE_COMPACTION_EVERY_N_ITEMS \
+  PIPELINE_COMPACTION_INTERVAL_SECONDS \
+  LANCEDB_COMPACTION_MAX_TASKS_PER_RUN \
+  LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN \
+  LANCEDB_COMPACTION_RETENTION_SECONDS
+
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)" \
+COGNIFY_PROCESSING_MODE=sequential \
+COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
+KUZU_BUFFER_POOL_SIZE=4294967296 \
 uv run --with keyring distributed/deploy/team/cognee_team.py up \
+  --env-name team-local \
   --image cognee-team:dev \
+  --timeout-seconds 600 \
   --skip-check \
-  --source ~/Documents/team-docs \
-  --source ~/Documents/team-notes
+  --source ~/Documents/Documents/atos-documents \
+  --source ~/Documents/Documents/docs-and-guides \
+  --source ~/Documents/GIT-HOME
 ```
 
-`--skip-check` is needed on the first run only: `check` needs an API key, and you mint the first
-key in the next step. What `up` does:
+`--skip-check` is the one addition to the approved command on the first run only: `check` needs
+an API key, and you mint the first key in the next step (until then the `COGNEE_API_KEY` lookup
+above returns empty). What `up` does:
 
 - Resolves the image (see "The team image") and saves it in `.env`.
 - Creates state folders under `~/.cognee/team-local/`.
@@ -255,10 +281,26 @@ ingestion is running. Environment variables set in the shell reach the API
 container, for example per-step timing for a long run:
 
 ```bash
-COGNEE_STEP_TIMING=true uv run --with keyring distributed/deploy/team/cognee_team.py up \
+export COGNEE_STEP_TIMING=true
+
+unset \
+  PIPELINE_COMPACTION_EVERY_N_ITEMS \
+  PIPELINE_COMPACTION_INTERVAL_SECONDS \
+  LANCEDB_COMPACTION_MAX_TASKS_PER_RUN \
+  LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN \
+  LANCEDB_COMPACTION_RETENTION_SECONDS
+
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)" \
+COGNIFY_PROCESSING_MODE=sequential \
+COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
+KUZU_BUFFER_POOL_SIZE=4294967296 \
+uv run --with keyring distributed/deploy/team/cognee_team.py up \
+  --env-name team-local \
   --image cognee-team:dev \
-  --source ~/Documents/team-docs \
-  --source ~/Documents/team-notes
+  --timeout-seconds 600 \
+  --source ~/Documents/Documents/atos-documents \
+  --source ~/Documents/Documents/docs-and-guides \
+  --source ~/Documents/GIT-HOME
 ```
 
 Verify afterwards: `curl http://127.0.0.1:8000/health`, `docker ps` (both `cognee-team` and
@@ -268,11 +310,29 @@ For the repeatable low-memory macOS sequence—stop, rebuild the API and UI, res
 bounded settings, resume an existing dataset, and stop processing safely—use
 [&#34;Low-memory hosts: repeatable rebuild, restart and resume&#34;](#low-memory-hosts-repeatable-rebuild-restart-and-resume).
 
-To pass LLM credentials, set them in the same shell command:
+To pass LLM credentials, export them in the same shell and run the approved command:
 
 ```bash
-LLM_PROVIDER=anthropic LLM_MODEL=anthropic/claude-haiku-4-5-20251001 LLM_API_KEY=<key> \
-uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docs
+export LLM_PROVIDER=anthropic LLM_MODEL=anthropic/claude-haiku-4-5-20251001 LLM_API_KEY=...
+
+unset \
+  PIPELINE_COMPACTION_EVERY_N_ITEMS \
+  PIPELINE_COMPACTION_INTERVAL_SECONDS \
+  LANCEDB_COMPACTION_MAX_TASKS_PER_RUN \
+  LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN \
+  LANCEDB_COMPACTION_RETENTION_SECONDS
+
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)" \
+COGNIFY_PROCESSING_MODE=sequential \
+COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
+KUZU_BUFFER_POOL_SIZE=4294967296 \
+uv run --with keyring distributed/deploy/team/cognee_team.py up \
+  --env-name team-local \
+  --image cognee-team:dev \
+  --timeout-seconds 600 \
+  --source ~/Documents/Documents/atos-documents \
+  --source ~/Documents/Documents/docs-and-guides \
+  --source ~/Documents/GIT-HOME
 ```
 
 ### 5. Mint the first API key
@@ -365,10 +425,29 @@ Follow [Configure MCP Clients](#configure-mcp-clients) and the per-client guides
 
 ### Day-to-day commands
 
-Later `up` runs reuse the saved image, so `--image` is optional:
+Later `up` runs use the same approved command — the image, env name and timeout are passed
+explicitly every time, even though a saved image would also resolve:
 
 ```bash
-uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docs
+unset \
+  PIPELINE_COMPACTION_EVERY_N_ITEMS \
+  PIPELINE_COMPACTION_INTERVAL_SECONDS \
+  LANCEDB_COMPACTION_MAX_TASKS_PER_RUN \
+  LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN \
+  LANCEDB_COMPACTION_RETENTION_SECONDS
+
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)" \
+COGNIFY_PROCESSING_MODE=sequential \
+COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
+KUZU_BUFFER_POOL_SIZE=4294967296 \
+uv run --with keyring distributed/deploy/team/cognee_team.py up \
+  --env-name team-local \
+  --image cognee-team:dev \
+  --timeout-seconds 600 \
+  --source ~/Documents/Documents/atos-documents \
+  --source ~/Documents/Documents/docs-and-guides \
+  --source ~/Documents/GIT-HOME
+
 uv run --with keyring distributed/deploy/team/cognee_team.py check
 uv run --with keyring distributed/deploy/team/cognee_team.py down
 ```
@@ -440,11 +519,28 @@ No code changed, so nothing to rebuild:
 3. Verify: `docker ps` shows `cognee-team` and `cognee-team-frontend` healthy,
    `curl http://127.0.0.1:8000/health` succeeds, then
    `uv run --with keyring distributed/deploy/team/cognee_team.py check`.
-4. If anything is missing or stale, bring the stack up explicitly (the saved
-   image is reused, so `--image` is optional):
+4. If anything is missing or stale, bring the stack up explicitly with the
+   approved command:
 
    ```bash
-   uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docs
+   unset \
+     PIPELINE_COMPACTION_EVERY_N_ITEMS \
+     PIPELINE_COMPACTION_INTERVAL_SECONDS \
+     LANCEDB_COMPACTION_MAX_TASKS_PER_RUN \
+     LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN \
+     LANCEDB_COMPACTION_RETENTION_SECONDS
+
+   COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)" \
+   COGNIFY_PROCESSING_MODE=sequential \
+   COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
+   KUZU_BUFFER_POOL_SIZE=4294967296 \
+   uv run --with keyring distributed/deploy/team/cognee_team.py up \
+     --env-name team-local \
+     --image cognee-team:dev \
+     --timeout-seconds 600 \
+     --source ~/Documents/Documents/atos-documents \
+     --source ~/Documents/Documents/docs-and-guides \
+     --source ~/Documents/GIT-HOME
    ```
 
 5. Stop cleanly with `cognee_team.py down` when you are finished for the day.
@@ -458,11 +554,28 @@ No code changed, so nothing to rebuild:
    docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .
    ```
 
-3. Restart with the wrapper and the same `--source` values as your first run:
+3. Restart with the wrapper using the approved command (the same `--source`
+   values as your first run):
 
    ```bash
+   unset \
+     PIPELINE_COMPACTION_EVERY_N_ITEMS \
+     PIPELINE_COMPACTION_INTERVAL_SECONDS \
+     LANCEDB_COMPACTION_MAX_TASKS_PER_RUN \
+     LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN \
+     LANCEDB_COMPACTION_RETENTION_SECONDS
+
+   COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)" \
+   COGNIFY_PROCESSING_MODE=sequential \
+   COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
+   KUZU_BUFFER_POOL_SIZE=4294967296 \
    uv run --with keyring distributed/deploy/team/cognee_team.py up \
-     --image cognee-team:dev --source ~/Documents/team-docs
+     --env-name team-local \
+     --image cognee-team:dev \
+     --timeout-seconds 600 \
+     --source ~/Documents/Documents/atos-documents \
+     --source ~/Documents/Documents/docs-and-guides \
+     --source ~/Documents/GIT-HOME
    ```
 
 4. Verify as in B.3. If the frontend fails to start with *"joining network
@@ -493,12 +606,28 @@ The wrapper's `up` will **not** refresh an existing UI image, so:
 
 1. Build both images (either order; they are independent):
    the API command from scenario C.2 and the UI command from scenario D.1.
-2. Restart with the wrapper (one step recreates both containers in the safe
-   order, with the image pin saved):
+2. Restart with the wrapper using the approved command (one step recreates
+   both containers in the safe order, with the image pin saved):
 
    ```bash
+   unset \
+     PIPELINE_COMPACTION_EVERY_N_ITEMS \
+     PIPELINE_COMPACTION_INTERVAL_SECONDS \
+     LANCEDB_COMPACTION_MAX_TASKS_PER_RUN \
+     LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN \
+     LANCEDB_COMPACTION_RETENTION_SECONDS
+
+   COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)" \
+   COGNIFY_PROCESSING_MODE=sequential \
+   COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
+   KUZU_BUFFER_POOL_SIZE=4294967296 \
    uv run --with keyring distributed/deploy/team/cognee_team.py up \
-     --image cognee-team:dev --source ~/Documents/team-docs
+     --env-name team-local \
+     --image cognee-team:dev \
+     --timeout-seconds 600 \
+     --source ~/Documents/Documents/atos-documents \
+     --source ~/Documents/Documents/docs-and-guides \
+     --source ~/Documents/GIT-HOME
    ```
 
 3. Verify as in B.3, then run your normal smoke check (open the UI, run a
@@ -553,9 +682,21 @@ different password, login in step 5 fails with `LOGIN_BAD_CREDENTIALS`.
 
 ### 4. Start the service (first run)
 
+This is the PowerShell equivalent of the approved macOS command (replace the
+`--source` values with your mounts):
+
 ```powershell
+Remove-Item Env:PIPELINE_COMPACTION_EVERY_N_ITEMS, Env:PIPELINE_COMPACTION_INTERVAL_SECONDS, `
+  Env:LANCEDB_COMPACTION_MAX_TASKS_PER_RUN, Env:LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN, `
+  Env:LANCEDB_COMPACTION_RETENTION_SECONDS -ErrorAction SilentlyContinue
+$env:COGNEE_API_KEY = uv run --with keyring python -c "import keyring; print(keyring.get_password('cognee-team', 'COGNEE_API_KEY') or '')"
+$env:COGNIFY_PROCESSING_MODE = "sequential"
+$env:COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH = "16"
+$env:KUZU_BUFFER_POOL_SIZE = "4294967296"
 uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
+  --env-name team-local `
   --image cognee-team:dev `
+  --timeout-seconds 600 `
   --skip-check `
   --source "$HOME\Documents\team-docs" `
   --source "$HOME\Documents\team-notes"
@@ -572,7 +713,17 @@ To pass LLM credentials, set them in the same PowerShell session before `up`:
 $env:LLM_PROVIDER = "anthropic"
 $env:LLM_MODEL = "anthropic/claude-haiku-4-5-20251001"
 $env:LLM_API_KEY = Read-Host "LLM API key"
+Remove-Item Env:PIPELINE_COMPACTION_EVERY_N_ITEMS, Env:PIPELINE_COMPACTION_INTERVAL_SECONDS, `
+  Env:LANCEDB_COMPACTION_MAX_TASKS_PER_RUN, Env:LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN, `
+  Env:LANCEDB_COMPACTION_RETENTION_SECONDS -ErrorAction SilentlyContinue
+$env:COGNEE_API_KEY = uv run --with keyring python -c "import keyring; print(keyring.get_password('cognee-team', 'COGNEE_API_KEY') or '')"
+$env:COGNIFY_PROCESSING_MODE = "sequential"
+$env:COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH = "16"
+$env:KUZU_BUFFER_POOL_SIZE = "4294967296"
 uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
+  --env-name team-local `
+  --image cognee-team:dev `
+  --timeout-seconds 600 `
   --source "$HOME\Documents\team-docs"
 ```
 
@@ -679,10 +830,22 @@ absent.
 
 ### Day-to-day commands
 
-Later `up` runs reuse the saved image, so `--image` is optional:
+Later `up` runs use the same approved command (PowerShell form; the image, env
+name and timeout are passed explicitly every time):
 
 ```powershell
-uv run --with keyring .\distributed\deploy\team\cognee_team.py up --source "$HOME\Documents\team-docs"
+Remove-Item Env:PIPELINE_COMPACTION_EVERY_N_ITEMS, Env:PIPELINE_COMPACTION_INTERVAL_SECONDS, `
+  Env:LANCEDB_COMPACTION_MAX_TASKS_PER_RUN, Env:LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN, `
+  Env:LANCEDB_COMPACTION_RETENTION_SECONDS -ErrorAction SilentlyContinue
+$env:COGNEE_API_KEY = uv run --with keyring python -c "import keyring; print(keyring.get_password('cognee-team', 'COGNEE_API_KEY') or '')"
+$env:COGNIFY_PROCESSING_MODE = "sequential"
+$env:COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH = "16"
+$env:KUZU_BUFFER_POOL_SIZE = "4294967296"
+uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
+  --env-name team-local `
+  --image cognee-team:dev `
+  --timeout-seconds 600 `
+  --source "$HOME\Documents\team-docs"
 uv run --with keyring .\distributed\deploy\team\cognee_team.py check
 uv run --with keyring .\distributed\deploy\team\cognee_team.py down
 ```
@@ -1114,7 +1277,8 @@ document support. `--no-cache` is not required.
 
 ##### 4. Bring the stack back online with low-memory settings
 
-Clear any per-run compaction overrides so this sequence uses the tested Compose defaults:
+Use the approved command. It clears any per-run compaction overrides so this
+sequence uses the tested Compose defaults, and passes every source slot:
 
 ```bash
 unset \
@@ -1124,17 +1288,17 @@ unset \
   LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN \
   LANCEDB_COMPACTION_RETENTION_SECONDS
 
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)" \
 COGNIFY_PROCESSING_MODE=sequential \
 COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
 KUZU_BUFFER_POOL_SIZE=4294967296 \
-COGNEE_UI_TAG=fork \
 uv run --with keyring distributed/deploy/team/cognee_team.py up \
   --env-name team-local \
   --image cognee-team:dev \
   --timeout-seconds 600 \
-  --source <slot-1> \
-  --source <slot-2> \
-  --source <slot-3>
+  --source ~/Documents/Documents/atos-documents \
+  --source ~/Documents/Documents/docs-and-guides \
+  --source ~/Documents/GIT-HOME
 ```
 
 These settings are recommended for a memory-starved 16 GB macOS host:
@@ -1144,7 +1308,7 @@ These settings are recommended for a memory-starved 16 GB macOS host:
 | `COGNIFY_PROCESSING_MODE`             | `sequential` | One data item and one GLiNER runtime batch at a time.                                                                                 |
 | `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH` | `16`         | Preferred throughput/memory balance from FR-0026. Do not lower it for Ladybug buffer-manager failures.                                |
 | `KUZU_BUFFER_POOL_SIZE`               | `4294967296` | FR-0031 stopgap for `git-repository-prose` on this 16 GB host. The pool must exceed the Ladybug graph file size; 2x is recommended. |
-| `COGNEE_UI_TAG`                       | `fork`       | Runs the repository's UI image, not an upstream UI image.                                                                             |
+| `COGNEE_API_KEY`                      | Keychain     | Read from the `cognee-team` keyring item, never typed or saved to `.env`. No `COGNEE_UI_TAG` is set: its default is `fork`, the repository's UI image. |
 
 The five compaction controls cleared above then use these Compose defaults:
 
@@ -1350,7 +1514,7 @@ stage only; the add stage keeps its own `data_per_batch`.
 | CLI                | `cognee-cli cognify --processing-mode sequential`, `cognee-cli remember ... --processing-mode sequential` |
 | HTTP               | `processing_mode` on `POST /api/v1/cognify` (JSON) and `POST /api/v1/remember` (form)                   |
 | SDK                | `cognee.cognify(processing_mode="sequential")`, `cognee.remember(..., processing_mode="sequential")`      |
-| Whole stack        | `COGNIFY_PROCESSING_MODE=sequential uv run ... cognee_team.py up ...` in the shell that runs `up`         |
+| Whole stack        | The approved `up` command (`COGNIFY_PROCESSING_MODE=sequential` prefix; see low-memory step 4)            |
 
 An explicit `sequential` combined with `data_per_batch` above 1 is rejected before any work starts
 (HTTP 400, this API's answer to invalid input); `1` is allowed. `chunks_per_batch` may be raised
@@ -1466,15 +1630,41 @@ from `cognee-frontend` (first run only, a few minutes); it never pulls the unpin
 `COGNEE_UI_TAG` other than `fork` must already exist locally, or `up` stops with a message.
 
 ```bash
+unset \
+  PIPELINE_COMPACTION_EVERY_N_ITEMS \
+  PIPELINE_COMPACTION_INTERVAL_SECONDS \
+  LANCEDB_COMPACTION_MAX_TASKS_PER_RUN \
+  LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN \
+  LANCEDB_COMPACTION_RETENTION_SECONDS
+
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)" \
+COGNIFY_PROCESSING_MODE=sequential \
+COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
+KUZU_BUFFER_POOL_SIZE=4294967296 \
 uv run --with keyring distributed/deploy/team/cognee_team.py up \
-  --image cognee-team:dev --source ~/Documents/team-docs
+  --env-name team-local \
+  --image cognee-team:dev \
+  --timeout-seconds 600 \
+  --source ~/Documents/Documents/atos-documents \
+  --source ~/Documents/Documents/docs-and-guides \
+  --source ~/Documents/GIT-HOME
 ```
 
 In PowerShell (documented, unverified):
 
 ```powershell
+Remove-Item Env:PIPELINE_COMPACTION_EVERY_N_ITEMS, Env:PIPELINE_COMPACTION_INTERVAL_SECONDS, `
+  Env:LANCEDB_COMPACTION_MAX_TASKS_PER_RUN, Env:LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN, `
+  Env:LANCEDB_COMPACTION_RETENTION_SECONDS -ErrorAction SilentlyContinue
+$env:COGNEE_API_KEY = uv run --with keyring python -c "import keyring; print(keyring.get_password('cognee-team', 'COGNEE_API_KEY') or '')"
+$env:COGNIFY_PROCESSING_MODE = "sequential"
+$env:COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH = "16"
+$env:KUZU_BUFFER_POOL_SIZE = "4294967296"
 uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
-  --image cognee-team:dev --source "$HOME\Documents\team-docs"
+  --env-name team-local `
+  --image cognee-team:dev `
+  --timeout-seconds 600 `
+  --source "$HOME\Documents\team-docs"
 ```
 
 `--with-ui` is still accepted and does nothing. Rebuild the UI image after every upstream sync
