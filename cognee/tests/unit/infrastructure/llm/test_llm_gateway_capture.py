@@ -121,13 +121,17 @@ def capture_receiver(request):
             thread.join()
 
 
+@pytest.fixture(scope="module")
+def initialized_scrubber():
+    """Load the real detectors before measuring delivery or file flush."""
+    llm_calls.scrub_llm_call_content("", "", None)
+
+
+@pytest.mark.usefixtures("initialized_scrubber")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_content", [False, True])
 async def test_gateway_exports_schema_v2(gateway, capture_receiver, monkeypatch, include_content):
     url, requests, received, release, first_response_sent = capture_receiver
-    if include_content:
-        # The retry deadline measures HTTP delivery after the detector has initialized.
-        await asyncio.to_thread(llm_calls.scrub_llm_call_content, "", "", None)
     monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
     monkeypatch.delenv("ENV", raising=False)
     email = "help@juniper-tools.example"
@@ -336,6 +340,7 @@ def _records(directory):
     ]
 
 
+@pytest.mark.usefixtures("initialized_scrubber")
 @pytest.mark.asyncio
 async def test_a_call_through_the_gateway_is_recorded(gateway):
     answer = _with_usage(Person(name="Marie Curie"), prompt_tokens=31, completion_tokens=7)
@@ -360,6 +365,7 @@ async def test_a_call_through_the_gateway_is_recorded(gateway):
     assert record["duration_ms"] >= 0
 
 
+@pytest.mark.usefixtures("initialized_scrubber")
 @pytest.mark.asyncio
 async def test_a_plain_text_call_is_recorded_with_its_text(gateway):
     directory = gateway(FakeClient(result="OK"), ENABLED="true", INCLUDE_CONTENT="true")
@@ -478,6 +484,7 @@ class Contact(BaseModel):
     details: dict[str, list[str | int | bool | None]]
 
 
+@pytest.mark.usefixtures("initialized_scrubber")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capture_receiver", [(204, 204)], indirect=True)
 @pytest.mark.parametrize("sink", ["file", "proxy"])

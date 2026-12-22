@@ -106,11 +106,11 @@ class ProxyWriter:
                         break
                     try:
                         batch.append(_proxy_record(item()))
-                    except Exception as error:  # noqa: BLE001
+                    except Exception as error:
                         self._failed = True
                         logger.warning(
-                            "LLM call capture proxy could not render a record (%s)",
-                            type(error).__name__,
+                            "LLM call capture proxy could not render a record",
+                            exc_info=(RuntimeError, RuntimeError(type(error).__name__), None),
                         )
                     try:
                         item = self._queue.get_nowait()
