@@ -171,6 +171,35 @@ async def test_try_acquire_does_not_barge_past_a_waiter():
     lock.release()
 
 
+def test_try_acquire_succeeds_when_only_dead_waiter_remains():
+    """An orphaned waiter from a closed loop must not block try_acquire on a free lock."""
+    lock = LoopAgnosticLock()
+    assert lock.try_acquire()
+
+    dead_loop = asyncio.new_event_loop()
+    abandoned = dead_loop.create_task(lock.acquire())
+    dead_loop.run_until_complete(asyncio.sleep(0.01))
+    lock.release()
+    dead_loop.close()
+
+    assert lock.try_acquire()
+    assert lock.locked()
+    lock.release()
+    del abandoned
+
+
+def test_try_acquire_wakes_live_waiter_behind_dead_head_and_returns_false():
+    """If a live waiter sits behind an orphaned head, try_acquire yields to it."""
+    lock = LoopAgnosticLock()
+    order: list[str] = []
+    w2 = _park_waiter_then_orphan_after_release(lock, order)
+
+    assert not lock.try_acquire()
+    w2.join(timeout=5)
+    assert order == ["w2"]
+    assert not lock.locked()
+
+
 def test_release_of_unlocked_lock_raises():
     with pytest.raises(RuntimeError):
         LoopAgnosticLock().release()
