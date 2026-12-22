@@ -253,6 +253,9 @@ jobs:
           base-extras: ''
           extra-dependencies: ''
 
+      - name: Check OpenAI-compatible embeddings against a local server
+        run: uv run python ./cognee/tests/e2e/keyless/test_openai_compatible_embeddings.py
+
       # No LLM_API_KEY, no EMBEDDING_*: GRAPH_EXTRACTOR=auto must resolve to
       # GLiNER and embeddings to fastembed, and add -> cognify -> search ->
       # visualize -> remember -> recall must all complete without a provider
