@@ -32,6 +32,7 @@ from cognee.infrastructure.databases.exceptions import (
     EmbeddingCredentialsError,
     EmbeddingEncodingError,
     EmbeddingException,
+    EmbeddingTimeoutError,
 )
 from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import (
     EmbeddingEngine,
@@ -285,12 +286,14 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                         tokens=left_result.tokens + right_result.tokens,
                     )
 
-            if isinstance(error, (openai.APITimeoutError, httpx.TimeoutException)):
+            if isinstance(
+                error, (asyncio.TimeoutError, openai.APITimeoutError, httpx.TimeoutException)
+            ):
                 logger.error(
                     "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'.",
                     self.endpoint,
                 )
-                raise EmbeddingException(embedding_timeout_message(self.http_timeout)) from error
+                raise EmbeddingTimeoutError(embedding_timeout_message(self.http_timeout)) from error
 
             if isinstance(error, httpx.ConnectError):
                 logger.error(

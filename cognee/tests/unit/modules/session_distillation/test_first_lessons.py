@@ -472,7 +472,7 @@ async def test_first_lessons_run_on_a_server_that_refuses_local_paths_from_calle
 
     monkeypatch.setattr(lesson_gate.enola_serve, "ensure_index_current", current)
 
-    async def no_lessons(dataset_id):
+    async def no_lessons(dataset_id, file=None):
         return []
 
     async def no_summaries(dataset_id):

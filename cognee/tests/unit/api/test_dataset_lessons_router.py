@@ -90,6 +90,7 @@ ANSWER = {
             "updated_at": "2026-12-01T10:00:00+00:00",
         }
     ],
+    "stamped_files": ["queue.py", "src/jobs.py"],
 }
 
 
@@ -176,6 +177,7 @@ def test_lessons_forwards_every_option_and_needs_read_access(client, monkeypatch
                 "updatedAt": "2026-12-01T10:00:00+00:00",
             }
         ],
+        "stampedFiles": ["queue.py", "src/jobs.py"],
     }
 
 
@@ -197,8 +199,9 @@ def test_lessons_defaults_and_requires_the_project(client, monkeypatch):
 
     async def fake_read(dataset, project, **options):
         seen.update(project=project, **options)
+        # The answer to a request with a file, which does not name the stamped files.
         return {
-            **ANSWER,
+            **{key: value for key, value in ANSWER.items() if key != "stamped_files"},
             "project_node_sets": [],
             "stamps_checked": False,
             "total_lessons": 1,
@@ -238,6 +241,14 @@ def test_lessons_defaults_and_requires_the_project(client, monkeypatch):
     }
     # Without a query a lesson has no distance, and without a checked checkout no
     # stamp keys: a key the answer does not hold stays out.
+    assert set(response.json()) == {
+        "datasetId",
+        "projectNodeSets",
+        "stampsChecked",
+        "totalLessons",
+        "lessons",
+        "todoItems",
+    }
     [lesson] = response.json()["lessons"]
     assert set(lesson) == {
         "dataId",
@@ -312,7 +323,10 @@ def test_the_openapi_schema_describes_both_answers(client):
         "totalLessons",
         "lessons",
         "todoItems",
+        "stampedFiles",
     }
+    # An answer to a request with a file has no list of stamped files.
+    assert "stampedFiles" not in schemas["LessonsResponseDTO"]["required"]
     assert {"dataId", "origin", "gateStatus", "useCount", "stampStatus", "movedTo"} <= set(
         schemas["LessonDTO"]["properties"]
     )
