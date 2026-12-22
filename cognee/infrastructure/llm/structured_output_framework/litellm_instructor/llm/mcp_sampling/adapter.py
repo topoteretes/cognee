@@ -64,7 +64,7 @@ class MCPSamplingAdapter(LLMInterface):
         # deployment; the dict fallback only ever reaches mock sessions in
         # environments without mcp.
         try:
-            from mcp.types import SamplingMessage, TextContent  # ty:ignore[unresolved-import]
+            from mcp.types import SamplingMessage, TextContent  # ty:ignore[import-not-found]
 
             messages: list[Any] = [
                 SamplingMessage(role="user", content=TextContent(type="text", text=user_text))

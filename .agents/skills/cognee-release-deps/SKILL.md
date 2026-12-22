@@ -27,9 +27,10 @@ uv run --no-project --python 3.12 --exclude-newer '2 days' --with packaging \
   3.10 3.11 3.12 3.13 3.14
 ```
 
-The report probes stable releases for the host platform without resolving
-transitive dependencies. The Release Test Workflow includes the Linux report
-in its job summary. Reported candidates alone do not fail the job. Review
+The report probes direct requirements for the host platform. It permits
+prereleases only for requirements already specifying one, such as OpenTelemetry
+logging. Review those separately and prefer stable releases. Run from the
+repository root and review
 other OS markers, exact pins, duplicates across extras and
 `tool.uv.constraint-dependencies` separately.
 Check comments, git history, upstream changes and Cognee call sites for each
@@ -78,7 +79,7 @@ the remaining blockers, including any lock-only refresh.
 ```sh
 set -e
 uv lock --upgrade --resolution highest
-uv run --no-project --python 3.12 python scripts/check_dependency_age.py
+uv run --no-project --python 3.12 python .agents/skills/cognee-release-deps/scripts/check_dependency_age.py
 uv lock --check
 git diff origin/dev -- pyproject.toml
 ```
@@ -117,6 +118,8 @@ Run `uv pip check` and the same feature tests in both. Verify the wheel's
 Exercise real plugin startup with the CI extras in a clean process. Block
 outbound connections and remove credentials. Check default initialization
 before applying test mocks or telemetry opt-outs that could hide failures.
+For DeepEval, use `cognee/tests/e2e/deepeval/pytest_consumer_check.py`
+outside the project's pytest configuration, which disables its plugin.
 
 Run from the repository root. Use separate environments for each supported
 minor. Match the range in `requires-python` and the license matrix in
@@ -200,11 +203,12 @@ Flag any incompatibility still possible for PyPI users after a lock-only hold.
 
 ## Follow CI through completion
 
-After publishing, verify the base, draft status and head SHA. Monitor all
-checks for that commit, including jobs created later by dependent workflows.
+After publishing, record the tested base and head SHAs and verify draft
+status. Monitor all checks for that commit, including jobs created later
+by dependent workflows.
 
 ```sh
-gh pr view "$pr" --json baseRefName,baseRefOid,headRefOid,isDraft
+gh pr view "$pr" --json baseRefName,baseRefOid,headRefOid,isDraft,mergeable
 gh pr checks "$pr" --watch --interval 60
 gh pr checks "$pr" --json workflow,name,bucket,state,link
 ```
@@ -236,6 +240,9 @@ release or resolve dependencies outside the lock.
    Label inconclusive failures as unresolved and explain what blocks diagnosis.
 
 Before recommending a merge, reconcile the final CI logs with the coverage
-record. Run any missing targeted checks above on the final head. Report the
+record. Run any missing targeted checks above on the final head. Fetch the
+latest target branch and check for conflicts or overlapping updates. If the
+dependency graph changed upstream, preserve those changes, repeat resolution
+and verification, and follow CI on the updated head. Report the
 SHA, checks passed, failures, uncovered combinations, fixes and remaining
 uncertainty. Leave merging and releasing to the maintainer.

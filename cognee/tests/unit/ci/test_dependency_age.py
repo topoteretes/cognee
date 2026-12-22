@@ -1,10 +1,16 @@
 """Release checks include late wheels and source distributions on every Python branch."""
 
+import runpy
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
-from scripts.check_dependency_age import check_dependency_age
+SCRIPT = (
+    Path(__file__).resolve().parents[4]
+    / ".agents/skills/cognee-release-deps/scripts/check_dependency_age.py"
+)
+check_dependency_age = runpy.run_path(str(SCRIPT))["check_dependency_age"]
 
 NOW = datetime(2026, 5, 10, 14, tzinfo=timezone.utc)
 AT_CUTOFF = "2026-05-08T14:00:00Z"

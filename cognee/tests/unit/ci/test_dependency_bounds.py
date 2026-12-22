@@ -39,7 +39,7 @@ def test_reports_blocked_releases_per_extra_and_python(capsys):
         command = call.args[0]
         assert command[command.index("--python-version") + 1] == python
         assert command[command.index("--exclude-newer") + 1] == "2 days"
-        assert command[command.index("--prerelease") + 1] == "disallow"
+        assert command[command.index("--prerelease") + 1] == "explicit"
         assert call.kwargs["check"]
         probes = set(map(Requirement, call.kwargs["input"].splitlines()))
         expected = {Requirement("sample-pkg>=1,!=2.0"), Requirement("sample-pkg>=1.5")}
@@ -53,3 +53,28 @@ def test_reports_blocked_releases_per_extra_and_python(capsys):
     assert "3.10 [core] sample_pkg" not in report
     assert "3.14 [core] sample_pkg" in report
     assert report.count("[tools] sample-pkg[tools]") == 2
+
+
+def test_explicit_beta_floor_can_be_probed_alongside_stable_dependencies(capsys):
+    config = {
+        "project": {
+            "dependencies": ["stable<2"],
+            "optional-dependencies": {
+                "tracing": ["opentelemetry-instrumentation-logging>=0.67b2,<1"]
+            },
+        },
+        "tool": {"uv": {"exclude-newer": "2 days"}},
+    }
+    with patch("subprocess.run") as compile_versions:
+        compile_versions.return_value = subprocess.CompletedProcess(
+            [], 0, "opentelemetry-instrumentation-logging==0.67b2\nstable==2.1\n"
+        )
+        report_bounds(config, ["3.10"])
+
+    command = compile_versions.call_args.args[0]
+    assert command[command.index("--prerelease") + 1] == "explicit"
+    assert (
+        "opentelemetry-instrumentation-logging>=0.67b2"
+        in compile_versions.call_args.kwargs["input"]
+    )
+    assert capsys.readouterr().out.strip() == "3.10 [core] stable<2 -> 2.1"

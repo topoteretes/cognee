@@ -38,7 +38,7 @@ def check_dependency_age(packages: list[dict], now: datetime) -> int:
 if __name__ == "__main__":
     import tomllib
 
-    with (Path(__file__).resolve().parents[1] / "uv.lock").open("rb") as lockfile:
+    with Path("uv.lock").open("rb") as lockfile:
         lock = tomllib.load(lockfile)
     count = check_dependency_age(lock["package"], datetime.now(timezone.utc))
     print(f"Verified {count} PyPI files aged at least {MINIMUM_AGE.days} days.")

@@ -2,7 +2,9 @@ import posixpath
 import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar
+from typing import TYPE_CHECKING, Any, BinaryIO, Generic
+
+from typing_extensions import TypeVar
 
 from cognee.exceptions import CogneeConfigurationError
 from cognee.infrastructure.files.storage.FileBufferedReader import FileBufferedReader
@@ -26,8 +28,10 @@ T = TypeVar("T")
 if TYPE_CHECKING:
     from fsspec import AbstractFileSystem
 
+FileSystemT = TypeVar("FileSystemT", bound="AbstractFileSystem", default="AbstractFileSystem")
 
-class RemoteFileStorage(Storage):
+
+class RemoteFileStorage(Storage, Generic[FileSystemT]):
     """
     File storage on an object store reached through an fsspec filesystem.
 
@@ -38,13 +42,13 @@ class RemoteFileStorage(Storage):
 
     scheme: str
     storage_path: str
-    fs: "AbstractFileSystem"
+    fs: FileSystemT
 
     def __init__(self, storage_path: str):
         self.storage_path = normalize_remote_url(storage_path) or storage_path
         self.fs = self._create_filesystem()
 
-    def _create_filesystem(self) -> "AbstractFileSystem":
+    def _create_filesystem(self) -> FileSystemT:
         """Build the backend's fsspec filesystem from its settings."""
         raise NotImplementedError
 

@@ -1,7 +1,7 @@
 import logging
 from typing import Any
 
-import anthropic  # ty:ignore[unresolved-import]
+import anthropic  # ty:ignore[import-not-found]
 import instructor
 from instructor.core.patch import AsyncInstructorChatCompletionCreate
 from pydantic import BaseModel
