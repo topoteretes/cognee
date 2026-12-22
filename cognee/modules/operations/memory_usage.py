@@ -2,15 +2,17 @@
 
 ``get_memory_usage`` answers "who used memory, for what, and what did it cost":
 calls, failures, latency and tokens per operation, user, dataset and day. It
-reads the single row every ``remember``, ``recall``, ``search``, ``forget``,
-``improve``, ``delete`` and ``prune`` call writes (``record_operation``) and
-aggregates in the database, so a long window costs one grouped query.
+reads the single row each operation writes: ``remember``, ``recall``,
+``search``, ``forget``, ``improve``, ``delete``, the prunes and every other
+``record_operation`` caller, and each data source sync
+(``integration_sync_progress``). It aggregates in the database, so a long
+window costs one grouped query.
 """
 
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, case, func, select
+from sqlalchemy import ColumnElement, Float, case, cast, func, select
 
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.modules.pipelines.models import OperationOutcome, PipelineRun
@@ -42,7 +44,19 @@ def duration_seconds(dialect_name: str) -> ColumnElement[float]:
             func.julianday(PipelineRun.ended_at),
         )
         return (ended - started) * 86400.0
-    return func.extract("epoch", PipelineRun.ended_at - PipelineRun.started_at)
+    # Postgres gives the epoch of an interval as numeric; the reports are JSON.
+    return cast(func.extract("epoch", PipelineRun.ended_at - PipelineRun.started_at), Float)
+
+
+def utc_day(dialect_name: str) -> ColumnElement:
+    """The UTC day a row's operation started on.
+
+    SQLite stores the UTC time as written. Postgres reads a timestamptz in the
+    session's time zone, which is not UTC on every database.
+    """
+    if dialect_name == "sqlite":
+        return func.date(PipelineRun.started_at)
+    return func.date(func.timezone("UTC", PipelineRun.started_at))
 
 
 def _count_outcome(outcome: OperationOutcome) -> ColumnElement[int]:
@@ -67,8 +81,9 @@ async def get_memory_usage(
     """
     visibility, _ = await visible_runs(user_id, dataset_id)
     db_engine = get_relational_engine()
-    duration = duration_seconds(db_engine.engine.dialect.name)
-    day = func.date(PipelineRun.started_at)
+    dialect_name = db_engine.engine.dialect.name
+    duration = duration_seconds(dialect_name)
+    day = utc_day(dialect_name)
     groups = (day, PipelineRun.operation_name, PipelineRun.user_id, PipelineRun.dataset_id)
 
     statement = (

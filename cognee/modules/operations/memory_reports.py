@@ -22,16 +22,22 @@ def report_window(
     ``until``; it defaults to ``DEFAULT_REPORT_WINDOW``. A moment with no
     offset is read as UTC.
     """
-    until = _in_utc(until) if until else datetime.now(timezone.utc)
+    until = in_utc(until) if until else datetime.now(timezone.utc)
     if since is None:
         since = DEFAULT_REPORT_WINDOW
     if isinstance(since, timedelta):
         return until - since, until
-    return _in_utc(since), until
+    return in_utc(since), until
 
 
-def _in_utc(moment: datetime) -> datetime:
+def in_utc(moment: datetime) -> datetime:
+    """A moment with no offset is UTC: SQLite returns the UTC times it stored without one."""
     return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
+
+
+def iso_utc(moment: datetime | None) -> str | None:
+    """The ISO text of a stored time, with its offset on every database."""
+    return in_utc(moment).isoformat() if moment else None
 
 
 async def memory_report(

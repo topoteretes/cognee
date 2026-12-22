@@ -22,6 +22,7 @@ from cognee.modules.integrations.sync_progress import SyncProgress, get_latest_s
 from cognee.modules.pipelines.models import OperationOutcome, PipelineRun, PipelineRunStatus
 from cognee.modules.users.methods.get_visible_user_ids import get_visible_user_ids
 
+from .memory_reports import in_utc, iso_utc
 from .recall_outcome import RECALL_OPERATION, SEARCH_OPERATION
 from .run_visibility import visible_runs
 
@@ -145,7 +146,7 @@ async def get_memory_health(
             "dataset_id": str(row.id),
             "name": row.name,
             **memory[str(row.id)].to_dict(),
-            "last_built_at": _iso(built_at.get(row.id)),
+            "last_built_at": iso_utc(built_at.get(row.id)),
         }
         for row in dataset_rows
     ]
@@ -165,7 +166,7 @@ async def get_memory_health(
                 "name": row.name,
                 "error_class": row.error_class,
                 "count": row.count,
-                "last_failed_at": _iso(row.last_failed_at),
+                "last_failed_at": iso_utc(row.last_failed_at),
             }
             for row in failed_run_rows
         ],
@@ -182,10 +183,10 @@ def _source(
     # Two records say when a connection synced: the stamp on its row, which only
     # the shared ingestion path writes, and its sync runs, which every connector
     # writes. The later of the stamp and a succeeded newest run is the last sync.
-    synced = [_in_utc(credential.last_synced_at)]
+    synced = [credential.last_synced_at]
     if latest_sync is not None and latest_sync.state == "succeeded":
-        synced.append(_in_utc(latest_sync.ended_at))
-    last_synced_at = max((moment for moment in synced if moment), default=None)
+        synced.append(latest_sync.ended_at)
+    last_synced_at = max((in_utc(moment) for moment in synced if moment), default=None)
     age = checked_at - last_synced_at if last_synced_at else None
 
     issues = []
@@ -203,7 +204,7 @@ def _source(
         "connection_id": str(credential.id),
         "provider": credential.provider,
         "account": credential.account_label,
-        "last_synced_at": _iso(last_synced_at),
+        "last_synced_at": iso_utc(last_synced_at),
         "seconds_since_sync": age.total_seconds() if age is not None else None,
         "sync_status": credential.sync_status,
         "latest_sync": latest_sync
@@ -211,21 +212,9 @@ def _source(
             "state": latest_sync.state,
             "phase": latest_sync.phase,
             "reason": latest_sync.reason,
-            "started_at": _iso(latest_sync.started_at),
-            "ended_at": _iso(latest_sync.ended_at),
+            "started_at": iso_utc(latest_sync.started_at),
+            "ended_at": iso_utc(latest_sync.ended_at),
             "dataset_id": str(latest_sync.dataset_id) if latest_sync.dataset_id else None,
         },
         "issues": issues,
     }
-
-
-def _in_utc(moment: datetime | None) -> datetime | None:
-    """SQLite returns the UTC times it stored without their offset."""
-    if moment is None or moment.tzinfo is not None:
-        return moment
-    return moment.replace(tzinfo=timezone.utc)
-
-
-def _iso(moment: datetime | None) -> str | None:
-    moment = _in_utc(moment)
-    return moment.isoformat() if moment else None

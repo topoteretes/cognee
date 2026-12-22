@@ -18,6 +18,7 @@ from cognee.modules.pipelines.models import OperationOutcome, PipelineRun
 from cognee.modules.search.models.Query import Query
 from cognee.modules.users.methods.get_visible_user_ids import get_visible_user_ids
 
+from .memory_reports import iso_utc
 from .memory_usage import top_level_operations
 from .recall_outcome import RECALL_OPERATION, RECALL_OUTCOME_KEY, SEARCH_OPERATION
 from .run_visibility import visible_runs
@@ -125,8 +126,8 @@ async def get_memory_coverage(
                 "question": row.question,
                 "asked": row.asked,
                 "missed": row.missed,
-                "last_asked_at": _iso(row.last_asked_at),
-                "last_missed_at": _iso(row.last_missed_at),
+                "last_asked_at": iso_utc(row.last_asked_at),
+                "last_missed_at": iso_utc(row.last_missed_at),
                 "answered_since": bool(
                     row.last_missed_at and row.last_hit_at and row.last_hit_at > row.last_missed_at
                 ),
@@ -134,7 +135,3 @@ async def get_memory_coverage(
             for row in question_rows
         ],
     }
-
-
-def _iso(moment: datetime | None) -> str | None:
-    return moment.isoformat() if moment else None

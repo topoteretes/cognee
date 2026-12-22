@@ -292,10 +292,11 @@ def get_activity_router() -> APIRouter:
     ):
         """Memory usage per day, operation, user and dataset.
 
-        Calls, failures, latency and tokens of every `remember`, `recall`,
-        `search`, `forget`, `improve`, `delete` and `prune` the caller may see
-        (its own and its agents', and those of datasets shared with it),
-        aggregated from their operation records.
+        Calls, failures, latency and tokens of every operation the caller may
+        see (its own and its agents', and those of datasets shared with it),
+        aggregated from their operation records: `remember`, `recall`,
+        `search`, `forget`, `improve`, `delete`, the prunes, and others that
+        write one, such as a data source sync (`integration_sync_progress`).
 
         ## Response
         `{"since", "until", "usage": [...]}`. Each entry of `usage`:

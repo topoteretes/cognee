@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 import pytest_asyncio
 from sqlalchemy import true
+from sqlalchemy.dialects import postgresql
 
 from cognee.infrastructure.databases.relational import Base
 from cognee.infrastructure.databases.relational.create_relational_engine import (
@@ -159,6 +160,17 @@ async def test_usage_counts_only_top_level_operation_records_inside_the_window(s
     assert [(s["operation"], s["calls"], s["tokens_in"]) for s in usage] == [("remember", 1, 50)]
 
 
+def test_on_postgres_the_day_is_read_in_utc_and_the_duration_is_a_float():
+    # A timestamptz is read in the session's time zone, and the epoch of an
+    # interval is numeric, which the MCP tool's JSON reply cannot carry.
+    def on_postgres(expression) -> str:
+        return str(expression.compile(dialect=postgresql.dialect()))
+
+    assert "timezone(" in on_postgres(memory_usage_mod.utc_day("postgresql"))
+    assert on_postgres(memory_usage_mod.duration_seconds("postgresql")).startswith("CAST(")
+    assert on_postgres(memory_usage_mod.duration_seconds("postgresql")).endswith("AS FLOAT)")
+
+
 async def test_coverage_reports_hit_rate_causes_and_unmeasured_calls(store):
     await store(
         *recall(hit=True),
@@ -224,8 +236,9 @@ async def test_coverage_lists_questions_that_missed_or_were_asked_again(store):
 
     billing = questions["who owns billing?"]
     assert (billing["asked"], billing["missed"], billing["answered_since"]) == (3, 2, True)
-    assert billing["last_asked_at"].startswith("2026-12-14T12:00")
-    assert billing["last_missed_at"].startswith("2026-12-14T10:00")
+    # With the offset, as health reports its times: SQLite returns none.
+    assert billing["last_asked_at"] == "2026-12-14T12:00:00+00:00"
+    assert billing["last_missed_at"] == "2026-12-14T10:00:00+00:00"
 
     retry = questions["what is the retry delay?"]
     assert (retry["asked"], retry["missed"], retry["answered_since"]) == (1, 1, False)
