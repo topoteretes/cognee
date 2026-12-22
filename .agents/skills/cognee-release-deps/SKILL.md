@@ -37,6 +37,13 @@ least 48 hours old. Stop on missing evidence. A new wheel for an older version
 still counts. Never edit hashes or timestamps. The separate Latest Libraries
 workflow deliberately exercises younger releases and cannot approve a lock.
 
+Compare `uv audit --locked --output-format json` on clean dev and on the
+candidate. It exits nonzero for findings. Distinguish those reports from
+lookup failures. Compare package names and advisory IDs, then check affected
+Python versions. Investigate new findings even if the total falls. If a fix
+requires a newer Python, keep the compatible version on the older interpreter
+and verify the newer branches still upgrade. Report remaining advisories.
+
 ## Test the candidate
 
 Run from the repository root. Use separate environments for each supported
@@ -61,6 +68,10 @@ uv run --no-sync ty check .
 uv run --no-sync ruff check .
 ```
 
+Install all extras and run `scripts/check_license_compatibility.py` on each
+supported Python where feasible. The Linux CI matrix does this with
+`uv sync --locked --all-extras --no-install-project` in separate environments.
+
 Run the unit suite with the extras used by the OS jobs in
 `.github/workflows/test_suites.yml` and the setup action. Match the mock
 provider and in-process database settings in
@@ -69,8 +80,7 @@ one process or isolate each shard on its own runner. Some tests share
 database paths even across worktrees. Exercise changed
 adapters and keyless end-to-end paths, including real SDK clients only in
 integration or end-to-end tests. Compare failures with the same command on
-unchanged dev. A dry run checks resolution only. The Linux license matrix
-installs all extras, and the release workflow covers the middle Python versions.
+unchanged dev. A dry run checks resolution only.
 
 For a regression, isolate the responsible update. Use
 `uv lock --upgrade-package 'name==verified-version'` to select the newest
