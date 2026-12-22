@@ -12,33 +12,18 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 
-from cognee.base_config import get_base_config
 from cognee.tasks.code_graph import enola_serve
-from cognee.tasks.code_graph.enola import EnolaNotInstalledError, find_enola_binary
+from cognee.tests.utils.enola import is_enola_installed
 
 storage_module = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
 
 
-def _is_enola_installed() -> bool:
-    try:
-        find_enola_binary()
-        return True
-    except EnolaNotInstalledError:
-        return False
-
-
-pytestmark = pytest.mark.skipif(not _is_enola_installed(), reason="enola binary is not installed")
+pytestmark = pytest.mark.skipif(not is_enola_installed(), reason="enola binary is not installed")
 
 
 @pytest_asyncio.fixture
-async def repos(monkeypatch, tmp_path):
-    """Create two repositories and point the system folder and the home folder into tmp_path."""
-    monkeypatch.setattr(get_base_config(), "system_root_directory", str(tmp_path / "system"))
-    # enola takes the home folder from HOME, and on Windows from USERPROFILE.
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
-    monkeypatch.setattr(storage_module.settings, "accept_local_file_path", True)
-
+async def repos(enola_serve_sandbox, tmp_path):
+    """Create two repositories."""
     # The module stores each checkout under its real path, and tmp_path can lie behind a symlink.
     first = tmp_path.resolve() / "first"
     (first / "billing").mkdir(parents=True)
@@ -57,7 +42,6 @@ async def repos(monkeypatch, tmp_path):
     (second / "shipping.py").write_text("def ship_parcel(weight):\n    return weight + 1\n")
 
     yield first, second
-    await enola_serve.stop()
 
 
 @pytest.fixture

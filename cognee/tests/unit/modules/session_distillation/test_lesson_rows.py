@@ -1,22 +1,25 @@
 """Tests of the lesson rows against a real relational database (SDK-2023): the
-selection of lesson rows by their metadata, and the row-locked metadata write behind
-the use count and the gate's verdict."""
+selection of lesson rows by their metadata and by the file of a stamp, and the
+row-locked metadata write behind the use count and the gate's verdict."""
 
 import asyncio
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import insert, select
+from sqlalchemy import event, insert, select
 
 from cognee.infrastructure.databases import relational as relational_module
 from cognee.infrastructure.databases.relational.sqlalchemy.SqlAlchemyAdapter import (
     SQLAlchemyAdapter,
 )
 from cognee.modules.data.models import Data
+from cognee.modules.session_distillation import lessons
 from cognee.modules.session_distillation.lessons import (
     increase_use_counts,
     lesson_rows,
+    read_lessons,
     update_lesson_metadata,
 )
 
@@ -32,7 +35,9 @@ async def engine(monkeypatch, tmp_path):
     return engine
 
 
-async def _insert(engine, dataset_id=DATASET, system_metadata=None, external_metadata=None):
+async def _insert(
+    engine, dataset_id=DATASET, system_metadata=None, external_metadata=None, node_set=None
+):
     row_id = uuid4()
     async with engine.get_async_session() as session:
         await session.execute(
@@ -43,6 +48,7 @@ async def _insert(engine, dataset_id=DATASET, system_metadata=None, external_met
                 owner_id=uuid4(),
                 system_metadata=system_metadata,
                 external_metadata=external_metadata,
+                node_set=node_set,
             )
         )
         await session.commit()
@@ -64,6 +70,104 @@ async def test_lesson_rows_are_the_datasets_rows_cognee_stored_as_lessons(engine
     await _insert(engine, OTHER_DATASET, system_metadata={"lesson_type": "pitfall"})
 
     assert [row.id for row in await lesson_rows(DATASET)] == [lesson]
+
+
+def _stamped(*stamps):
+    return {"lesson_type": "pitfall", "stamps": list(stamps)}
+
+
+@pytest.mark.asyncio
+async def test_the_database_selects_the_lessons_stamped_on_a_file(engine):
+    on_function = await _insert(
+        engine,
+        system_metadata=_stamped(
+            {"kind": "file", "file": "README.md"},
+            {"kind": "symbol", "id": "1", "name": "send_batch", "file": "src/queue.py"},
+        ),
+    )
+    on_file = await _insert(
+        engine, system_metadata=_stamped({"kind": "file", "file": "src/queue.py"})
+    )
+    await _insert(engine, system_metadata=_stamped({"kind": "file", "file": "src/worker.py"}))
+    # The whole path is compared, not its end, and a name is not a file.
+    await _insert(engine, system_metadata=_stamped({"kind": "file", "file": "queue.py"}))
+    await _insert(engine, system_metadata=_stamped({"kind": "symbol", "name": "src/queue.py"}))
+    await _insert(engine, system_metadata=_stamped())
+    await _insert(engine, system_metadata={"lesson_type": "pitfall"})
+    await _insert(engine, system_metadata=None)
+    # Only cognee's own metadata makes a row a lesson with stamps.
+    await _insert(engine, system_metadata={"stamps": [{"kind": "file", "file": "src/queue.py"}]})
+    await _insert(engine, external_metadata=_stamped({"kind": "file", "file": "src/queue.py"}))
+    await _insert(
+        engine, OTHER_DATASET, system_metadata=_stamped({"kind": "file", "file": "src/queue.py"})
+    )
+
+    assert {row.id for row in await lesson_rows(DATASET, "src/queue.py")} == {on_function, on_file}
+    assert [row.id for row in await lesson_rows(DATASET, "README.md")] == [on_function]
+    assert await lesson_rows(DATASET, "src/missing.py") == []
+    # A path is a value, never a pattern or a JSON path.
+    for odd in ("src/%.py", "$.file", "it's.py", ""):
+        assert await lesson_rows(DATASET, odd) == []
+    assert len(await lesson_rows(DATASET)) == 7
+
+
+@pytest.mark.asyncio
+async def test_a_file_request_is_one_query_that_loads_only_that_files_lessons(engine, monkeypatch):
+    """The plugin asks on the first read of each file in each context, so a file
+    request must not cost what the session-start request costs."""
+    project = ["repo:shop"]
+    dataset = SimpleNamespace(id=DATASET, owner_id=uuid4())
+    for number in range(40):
+        await _insert(
+            engine,
+            system_metadata=_stamped({"kind": "file", "file": f"src/file_{number}.py"}),
+            node_set=["session_learnings", *project],
+        )
+    for number in range(5):
+        await _insert(
+            engine,
+            system_metadata={
+                "summary_type": "session_summary",
+                "session_id": f"s-{number}",
+                "updated_at": "2026-12-01T10:00:00+00:00",
+                "project_node_sets": project,
+                "opened_items": [{"id": str(number), "text": "Do it", "git_branch": "main"}],
+                "closed_items": [],
+            },
+        )
+
+    async def fake_statement(row):
+        return "Use A."
+
+    monkeypatch.setattr(lessons, "read_statement", fake_statement)
+    statements = []
+    loaded = []
+
+    def count_statement(connection, cursor, statement, *rest):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    def count_row(instance, context):
+        loaded.append(instance.id)
+
+    event.listen(engine.engine.sync_engine, "before_cursor_execute", count_statement)
+    event.listen(Data, "load", count_row)
+    try:
+        for_file = await read_lessons(dataset, project, file="src/file_7.py")
+        file_work = (len(statements), len(loaded))
+        statements.clear()
+        loaded.clear()
+        for_start = await read_lessons(dataset, project)
+        start_work = (len(statements), len(loaded))
+    finally:
+        event.remove(engine.engine.sync_engine, "before_cursor_execute", count_statement)
+        event.remove(Data, "load", count_row)
+
+    assert len(for_file["lessons"]) == 1 and for_file["total_lessons"] == 1
+    assert file_work == (1, 1)
+    # The answer without a file reads every lesson and summary, and names the files.
+    assert start_work == (2, 45)
+    assert len(for_start["stamped_files"]) == 40 and len(for_start["todo_items"]) == 5
 
 
 @pytest.mark.asyncio
