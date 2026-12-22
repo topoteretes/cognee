@@ -1,4 +1,3 @@
-from cognee.infrastructure.engine.models.DataPoint import MetaData
 from cognee.low_level import DataPoint
 
 
@@ -21,7 +20,7 @@ class FunctionDefinition(DataPoint):
     end_point: tuple
     source_code: str
     file_path: str | None = None
-    metadata: MetaData = {"index_fields": ["source_code"]}
+    metadata: dict = {"index_fields": ["source_code"]}
 
 
 class ClassDefinition(DataPoint):
@@ -30,7 +29,7 @@ class ClassDefinition(DataPoint):
     end_point: tuple
     source_code: str
     file_path: str | None = None
-    metadata: MetaData = {"index_fields": ["source_code"]}
+    metadata: dict = {"index_fields": ["source_code"]}
 
 
 class CodeFile(DataPoint):
@@ -42,20 +41,20 @@ class CodeFile(DataPoint):
     depends_on: list["ImportStatement"] | None = []
     provides_function_definition: list["FunctionDefinition"] | None = []
     provides_class_definition: list["ClassDefinition"] | None = []
-    metadata: MetaData = {"index_fields": ["name"]}
+    metadata: dict = {"index_fields": ["name"]}
 
 
 class CodePart(DataPoint):
     file_path: str
     source_code: str | None = None
-    metadata: MetaData = {"index_fields": []}
+    metadata: dict = {"index_fields": []}
 
 
 class SourceCodeChunk(DataPoint):
     code_chunk_of: CodePart | None = None
     source_code: str | None = None
     previous_chunk: "SourceCodeChunk | None" = None
-    metadata: MetaData = {"index_fields": ["source_code"]}
+    metadata: dict = {"index_fields": ["source_code"]}
 
 
 CodeFile.model_rebuild()

@@ -5,7 +5,6 @@ from uuid import UUID
 
 from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
 from cognee.infrastructure.engine import DataPoint
-from cognee.infrastructure.engine.models.DataPoint import MetaData
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("session_embeddings")
@@ -19,7 +18,7 @@ class SessionQAVector(DataPoint):
     """Vector index row for one cached QA turn."""
 
     text: str
-    metadata: MetaData = {"index_fields": ["text"]}
+    metadata: dict = {"index_fields": ["text"]}
 
 
 def session_scope_tag(user_id: str, session_id: str) -> str:
