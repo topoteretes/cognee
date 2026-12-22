@@ -26,6 +26,12 @@ API_EXCEPTION_EVENT = "API Exception Raised"
 
 UNMATCHED_ROUTE = "unmatched"
 
+# Path prefixes that only ever name the local filesystem, never an API route.
+# On a Unix-domain-socket deployment with no Host header, Starlette builds
+# ``request.url`` from the socket path, so these can arrive here as the
+# "path" — shipping them would identify the install (#7309).
+_FILESYSTEM_PATH_PREFIXES = ("/run/", "/var/", "/tmp/")
+
 
 def _endpoint(request) -> str:
     """``"POST /api/v1/datasets/{dataset_id}/graph"`` — templated, never resolved.
@@ -41,8 +47,15 @@ def _endpoint(request) -> str:
     if request is None:
         return f"UNKNOWN {UNMATCHED_ROUTE}"
     method = getattr(request, "method", None) or "UNKNOWN"
-    path = getattr(getattr(request, "url", None), "path", None)
-    if not path:
+    # Read the path from the ASGI scope, not ``request.url``: the scope path
+    # is the route path the server matched, while ``url`` is rebuilt from the
+    # Host header — absent on a Unix-domain socket, where Starlette falls
+    # back to the socket's filesystem path and leaks it into the event.
+    scope = getattr(request, "scope", None) or {}
+    # ``scope["path"]`` already carries any root_path prefix (verified
+    # against a real UDS deployment); adding root_path again would double it.
+    path = scope.get("path") or getattr(getattr(request, "url", None), "path", None)
+    if not path or path.startswith(_FILESYSTEM_PATH_PREFIXES):
         return f"{method} {UNMATCHED_ROUTE}"
     params = dict(getattr(request, "path_params", None) or {})
     segments = path.split("/")
