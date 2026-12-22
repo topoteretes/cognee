@@ -1,9 +1,14 @@
 ---
 name: cognee-release-deps
-description: Review and widen the Cognee SDK's pyproject.toml dependency limits before a release, rebuild uv.lock, test new and older versions, and prepare a PR to dev. Use for dependency updates, upper-bound reviews and release rehearsals.
+description: Review and widen the Cognee SDK's pyproject.toml dependency limits before a release, rebuild uv.lock, test new and older versions, and open a draft PR against dev by default. Use for dependency updates, upper-bound reviews and release rehearsals.
 ---
 
 # Refresh Cognee release dependencies
+
+Invoking this skill alone requests the full refresh, including a draft PR
+against `dev` once local checks pass. Honor explicit overrides to the target
+branch or PR status. For a dry run, rehearsal, or review-only request, report
+the findings locally without pushing or opening a PR.
 
 Work from a clean branch of current `origin/dev` in a separate worktree. Follow
 `AGENTS.md` for the Linear key, architecture checks and sign-off. Check for an
@@ -118,7 +123,7 @@ one process or isolate each shard on its own runner. Some tests share
 database paths even across worktrees. Exercise changed
 adapters and keyless end-to-end paths, including real SDK clients only in
 integration or end-to-end tests. Compare failures with the same command on
-unchanged dev. A dry run checks resolution only.
+unchanged dev. `uv sync --dry-run` checks resolution only.
 
 For a lock-specific regression, isolate the responsible update. Use
 `uv lock --upgrade-package 'name==verified-version'` to select the newest
@@ -128,12 +133,13 @@ failures, raise minimums, or silently disable an extra to make the tests pass.
 
 ## Submit
 
-Skip empty or timestamp-only churn. For a rehearsal, report the diff and
-stop before publishing. When a PR is requested and the candidate passes local
-checks, push the signed-off branch and open one PR targeting `dev`. Include
+Skip empty or timestamp-only churn. After local checks pass, push the
+signed-off branch and open one draft PR with `gh pr create --draft --base dev`
+unless the user specified otherwise. Update an existing PR for the same
+refresh in place and preserve its status unless asked to change it. Include
 the old and new public ranges, selected versions by Python, deferred upgrades,
 lockfile changes, actual tests and any remaining CI coverage.
-Verify the PR base, head and CI results. Investigate failures before calling
+Verify the PR base, head, draft status and CI results. Investigate failures before calling
 it release-ready. A lock-only hold protects locked installs. Flag any
 incompatibility still possible for PyPI users separately. Leave merging and
 releasing to the maintainer.
