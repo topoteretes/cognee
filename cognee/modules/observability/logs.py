@@ -11,6 +11,7 @@ setup_tracing() / setup_metrics().
 import logging
 import os
 import sys
+from typing import Any
 
 try:
     from opentelemetry.instrumentation.logging.handler import LoggingHandler
@@ -37,6 +38,15 @@ _COGNEE_LOGGER_NAMES = [
     "cognee.tasks",
     "cognee.infrastructure",
 ]
+
+
+class _OTelBodyFormatter(logging.Formatter):
+    """Keep structlog events as typed OTel bodies when the handler would stringify them."""
+
+    def format(self, record: logging.LogRecord) -> Any:
+        if isinstance(record.msg, dict) and not record.args:
+            return record.msg
+        return record.getMessage()
 
 
 def setup_log_bridge(console_output: bool = False) -> object | None:
@@ -84,6 +94,7 @@ def setup_log_bridge(console_output: bool = False) -> object | None:
     _handler = LoggingHandler(
         level=logging.DEBUG, logger_provider=_log_provider, log_code_attributes=True
     )
+    _handler.setFormatter(_OTelBodyFormatter())
 
     for name in _COGNEE_LOGGER_NAMES:
         logger = logging.getLogger(name)
