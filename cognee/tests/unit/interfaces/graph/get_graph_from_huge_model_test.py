@@ -101,7 +101,7 @@ async def test_circular_reference_extraction():
 
     added_nodes = {}
     added_edges = {}
-    visited_properties = {}
+    visited_objects = {}
 
     start = time.perf_counter_ns()
 
@@ -111,7 +111,7 @@ async def test_circular_reference_extraction():
                 code_file,
                 added_nodes=added_nodes,
                 added_edges=added_edges,
-                visited_properties=visited_properties,
+                visited_objects=visited_objects,
             )
             for code_file in code_files
         ]
