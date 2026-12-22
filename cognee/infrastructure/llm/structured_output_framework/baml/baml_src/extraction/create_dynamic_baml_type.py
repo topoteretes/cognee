@@ -3,7 +3,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Union, get_args, get_origin
 
-from baml_py.baml_py import ClassBuilder  # ty:ignore[unresolved-import]
+from baml_py.baml_py import ClassBuilder  # ty:ignore[import-not-found]
 
 from cognee.shared.logging_utils import get_logger
 

@@ -37,6 +37,14 @@ def _display_email(email: str) -> str:
     return f"{slug}@{domain}"
 
 
+async def _can_write(user: User, dataset_id: UUID) -> bool:
+    """Whether ``user`` holds write permission on the dataset."""
+    try:
+        return await get_authorized_dataset(user, dataset_id, "write") is not None
+    except PermissionDeniedError:
+        return False
+
+
 class agents:
     """
     Agent management namespace for Cognee.
@@ -86,18 +94,19 @@ class agents:
     ) -> dict:
         """Create an agent user owned by ``user`` and return its new API key.
 
-        The agent receives read and write permission on each dataset in
-        ``datasets``, so a process using its API key works with those datasets
-        under the agent's own identity. Every dataset is resolved and checked
-        before the agent is created; a failed check leaves no agent, API key or
-        partial grant behind.
+        The agent gets the same access as ``user`` on each dataset in
+        ``datasets``: read, and write where ``user`` can write. A process using
+        its API key then works with those datasets under the agent's own
+        identity. Every dataset is resolved and checked before the agent is
+        created; a failed check leaves no agent, API key or partial grant behind.
 
         Args:
             name: Agent name. It is lowercased and spaces become hyphens; the
                 result names the agent's email and labels its API key.
             datasets: Dataset ids, or names of datasets owned by ``user``. A
                 dataset shared with ``user`` must be given by id. ``user``
-                needs read permission on each one.
+                needs read permission on each one; the agent gets write only
+                on the datasets ``user`` can write.
             user: Owner of the new agent. An agent cannot create agents.
 
         Returns:
@@ -115,7 +124,7 @@ class agents:
         # Resolve and authorize EVERY requested dataset before minting the agent.
         # Doing this first means a failed authorization never leaves an orphaned
         # agent user with a live API key (and no partial dataset grants).
-        authorized_dataset_ids: list[UUID] = []
+        grants: list[tuple[UUID, tuple[str, ...]]] = []
         for entry in datasets or []:
             # Resolve the entry to a dataset id (UUID).
             try:
@@ -131,14 +140,16 @@ class agents:
             authorized_dataset = await get_authorized_dataset(user, dataset_id, "read")
             if authorized_dataset is None:
                 raise PermissionDeniedError(f"Dataset {dataset_id} not accessible.")
-            authorized_dataset_ids.append(dataset_id)
+
+            # The agent mirrors the user's access: write only where the user writes.
+            permissions = ("read", "write") if await _can_write(user, dataset_id) else ("read",)
+            grants.append((dataset_id, permissions))
 
         agent_user, agent_api_key = await create_agent(name, user)
 
-        # Grant the new agent user read and write on each authorized dataset.
-        for dataset_id in authorized_dataset_ids:
-            await give_permission_on_dataset(agent_user, dataset_id, "read")
-            await give_permission_on_dataset(agent_user, dataset_id, "write")
+        for dataset_id, permissions in grants:
+            for permission in permissions:
+                await give_permission_on_dataset(agent_user, dataset_id, permission)
 
         return {
             "agent_id": str(agent_user.id),

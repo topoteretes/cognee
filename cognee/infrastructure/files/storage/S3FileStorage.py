@@ -10,7 +10,7 @@ from .RemoteFileStorage import RemoteFileStorage
 S3_MAX_POOL_CONNECTIONS = 32
 
 if TYPE_CHECKING:
-    import s3fs  # ty:ignore[unresolved-import]
+    import s3fs  # ty:ignore[import-not-found]
 
 
 class S3FileStorage(RemoteFileStorage):
@@ -21,7 +21,7 @@ class S3FileStorage(RemoteFileStorage):
 
     def _create_filesystem(self) -> "s3fs.S3FileSystem":
         try:
-            import s3fs  # ty:ignore[unresolved-import]
+            import s3fs  # ty:ignore[import-not-found]
         except ImportError:
             raise ImportError(
                 's3fs is required for S3FileStorage. Install it with: pip install cognee"[aws]"'

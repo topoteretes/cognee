@@ -62,7 +62,7 @@ make the streamed text a strict prefix of what the caller finally receives:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -296,7 +296,9 @@ def get_active_token_sink() -> TokenSink | None:
 
 
 @asynccontextmanager
-async def answer_scope(stage: str | None = None, *, can_stream: bool = True) -> AsyncIterator[None]:
+async def answer_scope(
+    stage: str | None = None, *, can_stream: bool = True
+) -> AsyncGenerator[None]:
     """Mark this task as the one completion a listening client may watch.
 
     A scope, not a verb: entering it usually promotes nothing. It yields without

@@ -15,7 +15,7 @@ is ever needed.
 """
 
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from uuid import UUID
 
@@ -33,7 +33,7 @@ def get_dataset_schema_lock(dataset_id: UUID) -> LoopAgnosticLock:
 
 
 @asynccontextmanager
-async def dataset_schema_lock(dataset_id: UUID) -> AsyncIterator[None]:
+async def dataset_schema_lock(dataset_id: UUID) -> AsyncGenerator[None]:
     """Hold the dataset's schema lock for the duration of the block."""
     async with get_dataset_schema_lock(dataset_id):
         yield
