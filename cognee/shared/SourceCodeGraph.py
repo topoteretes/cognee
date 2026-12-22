@@ -1,6 +1,7 @@
 from typing import Any, Literal
 
 from cognee.infrastructure.engine import DataPoint
+from cognee.infrastructure.engine.models.DataPoint import MetaData
 
 
 class Variable(DataPoint):
@@ -11,7 +12,7 @@ class Variable(DataPoint):
     default_value: str | None = None
     data_type: str
 
-    metadata: dict = {"index_fields": ["name"]}
+    metadata: MetaData = {"index_fields": ["name"]}
 
 
 class Operator(DataPoint):
@@ -19,7 +20,7 @@ class Operator(DataPoint):
     name: str
     description: str
     return_type: str
-    metadata: dict = {"index_fields": ["name"]}
+    metadata: MetaData = {"index_fields": ["name"]}
 
 
 class Class(DataPoint):
@@ -30,7 +31,7 @@ class Class(DataPoint):
     extended_from_class: "Class | None" = None
     has_methods: list["Function"]
 
-    metadata: dict = {"index_fields": ["name"]}
+    metadata: MetaData = {"index_fields": ["name"]}
 
 
 class ClassInstance(DataPoint):
@@ -41,7 +42,7 @@ class ClassInstance(DataPoint):
     instantiated_by: "Function"
     instantiation_arguments: list[Variable]
 
-    metadata: dict = {"index_fields": ["name"]}
+    metadata: MetaData = {"index_fields": ["name"]}
 
 
 class Function(DataPoint):
@@ -52,7 +53,7 @@ class Function(DataPoint):
     return_type: str
     is_static: bool | None = False
 
-    metadata: dict = {"index_fields": ["name"]}
+    metadata: MetaData = {"index_fields": ["name"]}
 
 
 class FunctionCall(DataPoint):
@@ -60,7 +61,7 @@ class FunctionCall(DataPoint):
     called_by: Function | Literal["main"]
     function_called: Function
     function_arguments: list[Any]
-    metadata: dict = {"index_fields": []}
+    metadata: MetaData = {"index_fields": []}
 
 
 class Expression(DataPoint):
@@ -69,7 +70,7 @@ class Expression(DataPoint):
     description: str
     expression: str
     members: list["Variable | Function | Operator | Expression"]
-    metadata: dict = {"index_fields": ["name"]}
+    metadata: MetaData = {"index_fields": ["name"]}
 
 
 class SourceCodeGraph(DataPoint):
@@ -78,7 +79,7 @@ class SourceCodeGraph(DataPoint):
     description: str
     language: str
     nodes: list[Class | ClassInstance | Function | FunctionCall | Variable | Operator | Expression]
-    metadata: dict = {"index_fields": ["name"]}
+    metadata: MetaData = {"index_fields": ["name"]}
 
 
 Class.model_rebuild()

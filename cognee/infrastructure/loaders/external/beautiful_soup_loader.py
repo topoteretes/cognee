@@ -297,7 +297,7 @@ class BeautifulSoupLoader(LoaderInterface):
 
         if rule.xpath:
             try:
-                from lxml import html as lxml_html  # ty:ignore[unresolved-import]
+                from lxml import html as lxml_html  # ty:ignore[import-not-found]
             except ImportError:
                 raise RuntimeError(
                     "XPath requested but lxml is not available. Install lxml or use CSS selectors."
@@ -331,9 +331,9 @@ class BeautifulSoupLoader(LoaderInterface):
                 if any(ancestor in extracted_elements for ancestor in (id(p) for p in el.parents)):
                     continue
                 if rule.attr:
-                    val = el.get(rule.attr)
+                    val = " ".join(el.get_attribute_list(rule.attr))
                     if val:
-                        pieces.append(val.strip())  # ty:ignore[unresolved-attribute]
+                        pieces.append(val.strip())
                         used_nodes.append(el)
                 else:
                     text = el.get_text(strip=True)
@@ -348,6 +348,6 @@ class BeautifulSoupLoader(LoaderInterface):
             if any(ancestor in extracted_elements for ancestor in (id(p) for p in el.parents)):
                 return "", []
             if rule.attr:
-                val = el.get(rule.attr)
-                return (val or "").strip(), [el]  # ty:ignore[unresolved-attribute]
+                val = " ".join(el.get_attribute_list(rule.attr))
+                return val.strip(), [el]
             return el.get_text(strip=True), [el]

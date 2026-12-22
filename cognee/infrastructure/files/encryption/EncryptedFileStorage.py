@@ -40,6 +40,10 @@ class EncryptedFileStorage(Storage):
     def storage_path(self) -> str:
         return self.inner.storage_path
 
+    @storage_path.setter
+    def storage_path(self, value: str) -> None:
+        self.inner.storage_path = value
+
     # -- writing ----------------------------------------------------------
 
     def _seal(self, source: BinaryIO) -> BinaryIO:

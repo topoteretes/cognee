@@ -10,11 +10,13 @@ setup_tracing() / setup_metrics().
 
 import logging
 import os
+import sys
 
 try:
-    from opentelemetry._logs import set_logger_provider
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-    from opentelemetry.sdk._logs.export import (
+    from opentelemetry.instrumentation.logging.handler import LoggingHandler
+    from opentelemetry.logs import set_logger_provider
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import (
         BatchLogRecordProcessor,
         SimpleLogRecordProcessor,
     )
@@ -71,13 +73,17 @@ def setup_log_bridge(console_output: bool = False) -> object | None:
         _try_add_otlp_log_exporter(_log_provider, otlp_endpoint, headers)
 
     if console_output:
-        from opentelemetry.sdk._logs.export import ConsoleLogExporter
+        from opentelemetry.sdk.logs.export import ConsoleLogRecordExporter
 
-        _log_provider.add_log_record_processor(SimpleLogRecordProcessor(ConsoleLogExporter()))
+        _log_provider.add_log_record_processor(
+            SimpleLogRecordProcessor(ConsoleLogRecordExporter(out=sys.stdout))
+        )
 
     set_logger_provider(_log_provider)
 
-    _handler = LoggingHandler(level=logging.DEBUG, logger_provider=_log_provider)
+    _handler = LoggingHandler(
+        level=logging.DEBUG, logger_provider=_log_provider, log_code_attributes=True
+    )
 
     for name in _COGNEE_LOGGER_NAMES:
         logger = logging.getLogger(name)
@@ -103,7 +109,7 @@ def _try_add_otlp_log_exporter(provider, endpoint: str, headers) -> None:
         return
 
     try:
-        from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+        from opentelemetry.exporter.otlp.proto.grpc.log_exporter import OTLPLogExporter
 
         # BatchLogRecordProcessor exports on a background thread. A Simple
         # processor here means one synchronous network round trip PER LOG
@@ -119,7 +125,7 @@ def _try_add_otlp_log_exporter(provider, endpoint: str, headers) -> None:
 
 def _add_http_log_exporter(provider, endpoint: str, headers) -> None:
     try:
-        from opentelemetry.exporter.otlp.proto.http._log_exporter import (
+        from opentelemetry.exporter.otlp.proto.http.log_exporter import (
             OTLPLogExporter as OTLPHttpLogExporter,
         )
 

@@ -22,11 +22,10 @@ CREDENTIAL_ERROR_CODES = {
 }
 
 
-class AzureBlobFileStorage(RemoteFileStorage):
+class AzureBlobFileStorage(RemoteFileStorage["adlfs.AzureBlobFileSystem"]):
     """File storage on Azure Blob Storage, through adlfs. A root is ``az://<container>/<prefix>``."""
 
     scheme = "az"
-    fs: "adlfs.AzureBlobFileSystem"
 
     def _create_filesystem(self) -> "adlfs.AzureBlobFileSystem":
         try:

@@ -317,6 +317,56 @@ def test_enable_tracing_wires_log_bridge():
     disable_tracing()
 
 
+def test_log_bridge_exports_records_with_trace_context():
+    """The supported OTel handler delivers logs, including their current span context."""
+    pytest.importorskip("opentelemetry.instrumentation.logging")
+    from opentelemetry import trace
+    from opentelemetry.sdk.logs.export import (
+        InMemoryLogRecordExporter,
+        SimpleLogRecordProcessor,
+    )
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from cognee.modules.observability.logs import setup_log_bridge, shutdown_log_bridge
+
+    provider = setup_log_bridge()
+    assert provider is not None
+    exporter = InMemoryLogRecordExporter()
+    provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+    tracer_provider = TracerProvider()
+    try:
+        with tracer_provider.get_tracer(__name__).start_as_current_span("log-test") as span:
+            logging.getLogger("cognee").warning("bridge delivery test", extra={"memory.test": True})
+            span_context = trace.get_current_span().get_span_context()
+
+        records = exporter.get_finished_logs()
+        assert len(records) == 1
+        record = records[0].log_record
+        assert record.body == "bridge delivery test"
+        assert record.attributes["memory.test"] is True
+        assert record.attributes["code.function.name"] == (
+            "test_log_bridge_exports_records_with_trace_context"
+        )
+        assert record.trace_id == span_context.trace_id == span.get_span_context().trace_id
+        assert record.span_id == span_context.span_id
+    finally:
+        shutdown_log_bridge()
+        tracer_provider.shutdown()
+
+
+def test_log_bridge_console_output(capsys):
+    pytest.importorskip("opentelemetry.instrumentation.logging")
+    from cognee.modules.observability.logs import setup_log_bridge, shutdown_log_bridge
+
+    try:
+        provider = setup_log_bridge(console_output=True)
+        assert provider is not None
+        logging.getLogger("cognee").warning("console bridge delivery test")
+        assert "console bridge delivery test" in capsys.readouterr().out
+    finally:
+        shutdown_log_bridge()
+
+
 # ---------------------------------------------------------------------------
 # Dynatrace / HTTP-only exporter detection tests
 # ---------------------------------------------------------------------------
