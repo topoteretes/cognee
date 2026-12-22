@@ -161,6 +161,32 @@ passing release in the lock alone. Recheck age, compatibility and the failed
 path. Record what failed and why the version was held back. Do not mask
 failures, raise minimums, or silently disable an extra to make the tests pass.
 
+## Check what CI will miss
+
+For each widened range and risky transitive change, identify the Cognee
+operation at risk. Record the newest eligible version a fresh wheel install
+can select, the locked version and the job or local command exercising that
+operation. Include extras, Python-specific selections and relevant service
+versions. Use installed package metadata and job logs as evidence. A green
+job can use an older image, skip the extra or mock the changed API.
+
+Where coverage is missing, run a focused integration or end-to-end test
+with the newest eligible version in an isolated environment. Apply the same
+48-hour rule. Reuse existing evidence for combinations already exercised.
+Check actual outputs for representative inputs, including optional paths
+that call the changed API. Two examples illustrate the gaps to look for.
+
+- With pgvector, distinguish the Python client from the PostgreSQL extension.
+  Write and read back vector and halfvec values through Cognee.
+- With DeepEval, score a known correct and incorrect answer through Cognee's
+  adapter. Exercise an optional judge with its required inputs. Inspect
+  scores, reasons and stored results for errors hidden as zero or null.
+
+Keep real clients out of unit tests. Use authorized services and synthetic
+data. If credentials or infrastructure are unavailable, report the unverified
+operation and version. Compare failures with dev before attributing them
+to an upgrade. Keep unrelated pre-existing defects separate.
+
 ## Submit
 
 Skip empty or timestamp-only churn. After local checks pass, push the
@@ -209,5 +235,7 @@ release or resolve dependencies outside the lock.
    Avoid unrelated edits, weakened assertions and repeated retries to get green.
    Label inconclusive failures as unresolved and explain what blocks diagnosis.
 
-Report the final SHA, checks passed, failures, missing coverage, fixes and
-remaining uncertainty. Leave merging and releasing to the maintainer.
+Before recommending a merge, reconcile the final CI logs with the coverage
+record. Run any missing targeted checks above on the final head. Report the
+SHA, checks passed, failures, uncovered combinations, fixes and remaining
+uncertainty. Leave merging and releasing to the maintainer.
