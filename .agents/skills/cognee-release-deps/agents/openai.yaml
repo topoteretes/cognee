@@ -1,0 +1,4 @@
+interface:
+  display_name: "Cognee Release Dependencies"
+  short_description: "Refresh and validate the Cognee SDK release lockfile"
+  default_prompt: "Use $cognee-release-deps to refresh the SDK lockfile and open a PR against dev after the checks pass."

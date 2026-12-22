@@ -34,6 +34,18 @@ concurrency:
 
 jobs:
 
+  sdk-lockfile:
+    name: Check SDK release dependency age
+    if: github.event_name == 'pull_request' || inputs.cognee_version == 'local'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10.2.0
+      - run: uv run --no-project --python 3.12 python scripts/check_dependency_age.py
+      - run: uv lock --check
+
   locomo-benchmark:
     name: LoCoMo release benchmark
     # Explicit release validation only: PR activity must not spend the model budget.
