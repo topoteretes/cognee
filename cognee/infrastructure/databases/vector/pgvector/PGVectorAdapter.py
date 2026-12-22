@@ -310,11 +310,8 @@ def _binary_distance(vector_column, query_vector: list[float], dimensions: int):
 
 
 def _vector_values(stored) -> list[float]:
-    """A stored vector as floats: pgvector returns a ``vector`` column as a numpy array
-    and a ``halfvec`` column as a ``HalfVector``."""
-    from pgvector.sqlalchemy import HalfVector
-
-    values = stored.to_list() if isinstance(stored, HalfVector) else stored
+    """Normalize pgvector 0.5 lists and older NumPy arrays or HalfVector objects."""
+    values = stored.to_list() if hasattr(stored, "to_list") else stored
     return [float(v) for v in values]
 
 
@@ -1496,8 +1493,6 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             return [
                 ScoredResult(
                     id=parse_id(result.id),
-                    # pgvector hands a vector column back as a numpy array and a halfvec
-                    # one as a HalfVector; callers get floats.
                     payload={**result.payload, "vector": _vector_values(result.vector)}
                     if include_vector
                     else result.payload,

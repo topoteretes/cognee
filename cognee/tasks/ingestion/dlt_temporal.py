@@ -23,8 +23,7 @@ dated 2024-03-01 and a document that says "1 March 2024" share one node.
 """
 
 import re
-
-from dlt.common.time import ensure_pendulum_datetime_utc
+from datetime import datetime, timezone
 
 from cognee.tasks.ingestion.dlt_row_data import DltRowData
 from cognee.tasks.ingestion.dlt_utils import column_selected
@@ -45,8 +44,8 @@ def timestamp_str_for_cell(value) -> str | None:
     (``2024-02-30``) is rejected there, not here. A time needs a full date.
 
     dlt already stores the timestamps it types in UTC; a zoned time reaches
-    this function only from a column dlt left as text, and is shifted to UTC
-    by dlt's own normalizer so the instant, not the wall-clock digits, is kept.
+    this function only from a column dlt left as text. Convert its offset
+    to UTC at the same second precision as the unzoned form.
     """
     if value is None:
         return None
@@ -58,7 +57,8 @@ def timestamp_str_for_cell(value) -> str | None:
     if time and len(date) != 10:
         return None
     if zone:
-        return ensure_pendulum_datetime_utc(text).strftime("%Y-%m-%d %H:%M:%S")
+        instant = datetime.strptime(f"{date} {time}{zone}", "%Y-%m-%d %H:%M:%S%z")
+        return instant.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     return f"{date} {time}" if time else date
 
 

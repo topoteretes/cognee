@@ -33,6 +33,7 @@ from cognee.infrastructure.databases.vector.pgvector.PGVectorAdapter import (
     _HNSW_EF_CONSTRUCTION,
     _HNSW_M,
     _binary_distance,
+    _vector_values,
     hnsw_index_name,
     hnsw_index_statement,
     parse_pgvector_version,
@@ -41,6 +42,15 @@ from cognee.modules.migrations.versions import pgvector_hnsw_indexes
 
 CURRENT = (0, 8, 0)
 BUILD_PARAMETERS = f" WITH (m = {_HNSW_M}, ef_construction = {_HNSW_EF_CONSTRUCTION})"
+
+
+@pytest.mark.parametrize("column_type", [Vector, HALFVEC])
+def test_stored_embedding_decodes_to_python_floats(column_type):
+    decode = column_type(3).result_processor(postgresql.dialect(), None)
+    values = _vector_values(decode("[0.5,-1,2]"))
+
+    assert values == [0.5, -1.0, 2.0]
+    assert all(type(value) is float for value in values)
 
 
 def test_new_indexes_get_eight_links_per_node():

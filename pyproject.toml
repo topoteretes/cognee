@@ -63,10 +63,8 @@ dependencies = [
     # (cognee/modules/integrations/crypto.py) — unconditionally imported via
     # client.py's Slack router registration, so this is a core dependency,
     # not an integration-specific extra.
-    # <51 (not <50): downstream consumers pin cryptography>=50.0.0 for
-    # PYSEC-2026-3552/3553/3554; our usage (Fernet, AESGCM) is stable across 50.x.
-    "cryptography>=43.0.0,<51",
-    "rdflib>=7.1.4,<7.2.0",
+    "cryptography>=43.0.0,<52",
+    "rdflib>=7.1.4,<8",
     "pypdf>=6.6.2,<8.0.0",
     "jinja2>=3.1.3,<4",
     # lancedb bundles its own Lance core and pylance must ship the same one:
@@ -92,7 +90,7 @@ dependencies = [
     # Local CPU embeddings (onnxruntime, ~65 MB): the embedder cognee runs on when no
     # LLM key and no EMBEDDING_* settings are configured, so a bare install can ingest.
     # 0.9.1 is the first release that admits Pillow 13 (3.11+; Pillow 13 dropped 3.10).
-    "fastembed>=0.9.1,<0.10",
+    "fastembed>=0.9.1,<0.11",
     # onnxruntime 1.23.2 is the last release with cp310 wheels (1.24-1.30 still claim
     # >=3.10 in metadata, so the resolver needs telling), and the last with a wheel
     # for macOS 13 (Darwin 22): from 1.24.1 the only macOS wheel is macosx_14_0_arm64,
@@ -106,7 +104,7 @@ dependencies = [
     # weights): 1.20-1.22 reject its quantized embedding table, older ones lack the op.
     "onnxruntime<=1.23.2 ; python_version < '3.11' or (python_version < '3.14' and sys_platform == 'darwin' and 'Darwin Kernel Version 22.' in platform_version)",
     "onnxruntime>=1.23",
-    "structlog>=25.2.0,<26",
+    "structlog>=25.2.0,<27",
     "pympler>=1.1,<2.0.0",
     "pylance>=12.0.0,<12.1.0",  # same Lance release line as lancedb, see above
     # ladybug 0.18.x+ publishes only macosx_15_0 wheels (its sdist needs C++20
@@ -146,7 +144,7 @@ dependencies = [
     # its snapshot contract and known answers are validated by test_code_graph_e2e.py.
     "enola-cli==0.5.9",
     # dlt powers database, CSV and Google Drive/Gmail ingestion.
-    "dlt[sqlalchemy]>=1.9.0,<1.31",
+    "dlt[sqlalchemy]>=1.9.0,<1.34",
     # dlt's filesystem read_csv reader requires pandas but does not declare it
     "pandas>=2.2.2,<4.0.0",
 ]
@@ -162,7 +160,7 @@ scraping = [
     # supported CPython (3.10-3.14), so one floor replaces the old per-version split.
     "lxml>=6.1.0,<7",
     "protego>=0.1",
-    "APScheduler>=3.10.0,<=3.11.0"
+    "APScheduler>=3.10.0,<3.12"
 ]
 
 # fastembed is a core dependency. The empty extra keeps `cognee[fastembed]` installable.
@@ -171,12 +169,12 @@ fastembed = []
 neo4j = ["neo4j>=5.28.0,<6"]
 postgres = [
     "psycopg2>=2.9.10,<3",
-    "pgvector>=0.3.5,<0.4",
+    "pgvector>=0.3.5,<0.6",
     "asyncpg>=0.30.0,<1.0.0",
 ]
 postgres-binary = [
     "psycopg2-binary>=2.9.10,<3.0.0",
-    "pgvector>=0.3.5,<0.4",
+    "pgvector>=0.3.5,<0.6",
     "asyncpg>=0.30.0,<1.0.0",
 ]
 turso = ["pyturso>=0.8.3,<0.9"]
@@ -195,7 +193,7 @@ anthropic = ["anthropic>=0.27"]
 # azure-identity: managed identity for Azure OpenAI. adlfs: Azure Blob Storage
 # (STORAGE_BACKEND=azure).
 azure = ["azure-identity>=1.15.0,<2", "adlfs>=2026.8.0,<2027"]
-deepeval = ["deepeval>=3.0.1,<4"]
+deepeval = ["deepeval>=3.0.1,<5"]
 groq = ["groq>=0.8.0,<1.0.0"]
 # The llama.cpp adapter lives on the legacy instructor path (STRUCTURED_OUTPUT_FRAMEWORK=instructor),
 # so the extra carries instructor with it.
@@ -275,15 +273,14 @@ redis = ["redis>=5.0.3,<6.0.0"]
 
 tracing = [
     "opentelemetry-api>=1.20.0,<2",
-    "opentelemetry-sdk>=1.20.0,<2",
+    # 1.46 removed the LoggingHandler used by our log bridge in observability/logs.py.
+    "opentelemetry-sdk>=1.20.0,<1.46",
     "opentelemetry-exporter-otlp-proto-grpc>=1.20.0,<2",
     "opentelemetry-exporter-otlp-proto-http>=1.20.0,<2",
 ]
 
-# OWL-RL reasoning over the loaded ontology (ONTOLOGY_REASONING=owl_rl). owlrl 7.6+
-# requires rdflib>=7.6, which the core rdflib pin above does not admit, so keep the
-# window on the last series that works with rdflib 7.1.x.
-ontology = ["owlrl>=7.1.4,<7.2"]
+# Keep OWL-RL reasoning (ONTOLOGY_REASONING=owl_rl) compatible with core rdflib.
+ontology = ["owlrl>=7.1.4,<8"]
 
 # Slim docling profile: converts office/OpenDocument/HTML/email/markdown/LaTeX documents
 # without torch or the ML layout models (~280MB installed vs multiple GB).
