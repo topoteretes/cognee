@@ -19,6 +19,9 @@ carries the exception type, the error's declared name, the status code and the
 TEMPLATED route — never the resolved path, whose ids identify data.
 """
 
+import posixpath
+from urllib.parse import unquote
+
 from cognee import __version__ as cognee_version
 from cognee.shared.utils import send_telemetry, telemetry_guard
 
@@ -29,8 +32,21 @@ UNMATCHED_ROUTE = "unmatched"
 # Path prefixes that only ever name the local filesystem, never an API route.
 # On a Unix-domain-socket deployment with no Host header, Starlette builds
 # ``request.url`` from the socket path, so these can arrive here as the
-# "path" — shipping them would identify the install (#7309).
-_FILESYSTEM_PATH_PREFIXES = ("/run/", "/var/", "/tmp/")
+# "path" — shipping them would identify the install (#7309). No cognee route
+# starts with one of these, so a hypothetical route that did would report as
+# unmatched rather than leak: accepted, and pinned by a test.
+_FILESYSTEM_PATH_ROOTS = ("/run", "/var", "/tmp")
+
+
+def _normalized_path(path: str) -> str:
+    """Collapse ``//`` and ``.`` segments so prefix checks cannot be dodged.
+
+    The ASGI scope path is not normalized: ``//run/evil`` and ``/./run/evil``
+    arrive verbatim (and ``/%2Frun%2Fevil`` decodes to the first), so a raw
+    ``startswith`` guard misses them. ``posixpath.normpath`` alone keeps a
+    leading ``//`` (POSIX reserves it), hence the explicit ``lstrip`` first.
+    """
+    return posixpath.normpath("/" + path.lstrip("/"))
 
 
 def _endpoint(request) -> str:
@@ -51,11 +67,26 @@ def _endpoint(request) -> str:
     # is the route path the server matched, while ``url`` is rebuilt from the
     # Host header — absent on a Unix-domain socket, where Starlette falls
     # back to the socket's filesystem path and leaks it into the event.
-    scope = getattr(request, "scope", None) or {}
+    scope = getattr(request, "scope", None)
     # ``scope["path"]`` already carries any root_path prefix (verified
     # against a real UDS deployment); adding root_path again would double it.
-    path = scope.get("path") or getattr(getattr(request, "url", None), "path", None)
-    if not path or path.startswith(_FILESYSTEM_PATH_PREFIXES):
+    # No fallback to ``request.url.path``: a real Starlette request always
+    # has a scope, and the URL path is exactly where the socket path leaks
+    # from, so a missing scope path reports unmatched instead.
+    raw_path = scope.get("path") if isinstance(scope, dict) else None
+    if not isinstance(raw_path, str) or not raw_path:
+        return f"{method} {UNMATCHED_ROUTE}"
+    path = _normalized_path(raw_path)
+    # Check the percent-decoded form too, so an encoded filesystem path
+    # cannot slip past the guard even if a server leaves it encoded. Match
+    # the bare root as well as anything under it (``/run`` and ``/run/.``,
+    # which normalizes to ``/run``), without catching routes like
+    # ``/runtime`` that merely share the spelling.
+    decoded_path = _normalized_path(unquote(raw_path))
+    if any(
+        decoded_path == root or decoded_path.startswith(root + "/")
+        for root in _FILESYSTEM_PATH_ROOTS
+    ):
         return f"{method} {UNMATCHED_ROUTE}"
     params = dict(getattr(request, "path_params", None) or {})
     segments = path.split("/")
