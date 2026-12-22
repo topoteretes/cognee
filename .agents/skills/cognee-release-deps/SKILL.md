@@ -1,6 +1,6 @@
 ---
 name: cognee-release-deps
-description: Review and widen the Cognee SDK's pyproject.toml dependency limits before a release, rebuild uv.lock, test new and older versions, and open a draft PR against dev by default. Use for dependency updates, upper-bound reviews and release rehearsals.
+description: Review and widen the Cognee SDK's pyproject.toml dependency limits in two passes, rebuild uv.lock, test new and older versions, and open a draft PR against dev by default. Use for dependency updates, upper-bound reviews and release rehearsals.
 ---
 
 # Refresh Cognee release dependencies
@@ -30,24 +30,48 @@ uv run --no-project --python 3.12 --exclude-newer '2 days' --with packaging \
 The report probes stable releases for the host platform without resolving
 transitive dependencies. The Release Test Workflow includes the Linux report
 in its job summary. Reported candidates alone do not fail the job. Review
-other OS markers, exact pins, duplicate
-requirements across extras and `tool.uv.constraint-dependencies` separately.
+other OS markers, exact pins, duplicates across extras and
+`tool.uv.constraint-dependencies` separately.
 Check comments, git history, upstream changes and Cognee call sites for each
 blocked upgrade. Group coupled packages such as RDFLib and OWL-RL.
 
-1. Widen the relevant upper bounds in `project.dependencies` and
-   `project.optional-dependencies` in small groups. Keep existing minimums,
-   exclusions, markers, extras, Python support and intentional pins. A major
-   release or a 0.x minor needs explicit API and behavior checks.
-2. Resolve each group with `uv lock --upgrade-package NAME` for each member,
-   check age, then test the feature with the extra installed. Verify the
-   actual version used. A resolver can silently select the old version.
-3. If the newest release fails, test earlier eligible releases down to the
-   previous range. Record the first failure and keep the highest passing line.
-   Defer migrations to a separate change. Only tighten a public range for a
-   reproduced incompatibility, in the affected extra where possible.
-4. Rerun the inventory. Explain every remaining blocker. If no widening is
-   safe, report the evidence before proposing any lock-only refresh.
+## Pass 1 — widen and record blockers
+
+Save the inventory and the versions selected on dev. Widen upper bounds in
+`project.dependencies` and `project.optional-dependencies` in small related
+groups. Preserve minimums, exclusions, markers, extras, Python support and
+intentional pins. Resolve with `uv lock --upgrade-package NAME` for each
+member, check age before installing, then exercise the affected feature.
+Verify which versions actually ran on each Python branch.
+
+For every blocked or unexpectedly old selection, record the desired version,
+the package imposing the constraint and the observed failure. Inspect the
+resolver explanation and `uv tree --locked --invert --package NAME` to find
+the parent. Keep proposed caps and lock holds provisional.
+
+## Pass 2 — retry against the changed dependency graph
+
+Re-resolve the complete graph with `uv lock --upgrade --resolution highest`
+and rerun the inventory. Revisit every blocker from pass 1, including
+transitive dependencies absent from the report. Try the newer parent and
+child together. Remove provisional holds one at a time and check for
+dependencies the new parent dropped. Confirm the expected versions actually
+resolve together and retest the affected paths after each change.
+
+- When a small change such as a public import or call signature works across
+  the supported range, implement it with a regression test. Exercise the old
+  and new releases, including the minimum where feasible.
+- A failing historical combination alone does not justify a new dependency
+  or ceiling for everyone. Before tightening a published range, reproduce the
+  failure on the final graph and try a consumer that already uses the newest
+  version. Keep tooling and CI restrictions in the lock when possible.
+- If support requires a migration or breaks older consumers, defer it. Test
+  earlier eligible releases and keep the highest passing line. Document the
+  exact failing combination, affected users and any remaining trade-off.
+
+If another change unblocks a previously tested group, revisit that group
+before finalizing. Stop when no tested change improves the result. Explain
+the remaining blockers, including any lock-only refresh.
 
 ## Rebuild the root lock after editing the ranges
 
@@ -84,9 +108,15 @@ Build a wheel with `uv build --wheel --exclude-newer '2 days'`. Install that
 wheel in a clean environment with the changed extras and
 `uv pip install --exclude-newer '2 days'`. Repeat in a separate environment
 with the previous direct versions from dev as constraints, including on
-Python 3.10. Run `uv pip check` and the same feature tests in both. Include
-pytest plugin startup with the CI extras. Verify the wheel's `Requires-Dist`
-metadata preserves older versions and admits the newly tested ones.
+Python 3.10. Run wheel probes outside the checkout with no inherited
+`PYTHONPATH`. Check `cognee.__file__` and the installed dependency versions
+to catch accidental imports from the checkout or another environment.
+Run `uv pip check` and the same feature tests in both. Verify the wheel's
+`Requires-Dist` metadata preserves older versions and admits the new ones.
+
+Exercise real plugin startup with the CI extras in a clean process. Block
+outbound connections and remove credentials. Check default initialization
+before applying test mocks or telemetry opt-outs that could hide failures.
 
 Run from the repository root. Use separate environments for each supported
 minor. Match the range in `requires-python` and the license matrix in
@@ -136,10 +166,11 @@ failures, raise minimums, or silently disable an extra to make the tests pass.
 Skip empty or timestamp-only churn. After local checks pass, push the
 signed-off branch and open one draft PR with `gh pr create --draft --base dev`
 unless the user specified otherwise. Update an existing PR for the same
-refresh in place and preserve its status unless asked to change it. Include
-the old and new public ranges, selected versions by Python, deferred upgrades,
-lockfile changes, actual tests and any remaining CI coverage.
-Verify the PR base, head, draft status and CI results. Investigate failures before calling
-it release-ready. A lock-only hold protects locked installs. Flag any
+refresh in place unless a fresh comparison was requested. Preserve its status
+unless asked to change it. Include the old and new public ranges, versions
+selected by Python, what the second pass unlocked, remaining holds and their
+scope, actual tests and outstanding CI coverage.
+Verify the PR base, head, draft status and CI results. Investigate failures
+before calling it release-ready. A lock-only hold protects locked installs. Flag any
 incompatibility still possible for PyPI users separately. Leave merging and
 releasing to the maintainer.
