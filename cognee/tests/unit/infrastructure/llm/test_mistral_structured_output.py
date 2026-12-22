@@ -8,6 +8,7 @@ instance, so every structured call on this path raised ``AttributeError``.
 import importlib
 import sys
 from types import ModuleType
+from unittest.mock import Mock
 
 import litellm
 import pytest
@@ -38,7 +39,7 @@ def _import_adapter_module(monkeypatch):
 @pytest.mark.parametrize("instructor_mode", [None, "mistral_tools", "mistral_structured_outputs"])
 async def test_structured_output_returns_the_parsed_model(monkeypatch, instructor_mode):
     adapter_module = _import_adapter_module(monkeypatch)
-    adapter_class = adapter_module.MistralAdapter
+    monkeypatch.setattr(adapter_module, "Mistral", Mock())
 
     async def fake_acompletion(**kwargs):
         if instructor_mode == "mistral_structured_outputs":
@@ -67,7 +68,7 @@ async def test_structured_output_returns_the_parsed_model(monkeypatch, instructo
         )
 
     monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
-    adapter = adapter_class(
+    adapter = adapter_module.MistralAdapter(
         api_key="test-key",
         model="mistral/mistral-large-latest",
         max_completion_tokens=1024,

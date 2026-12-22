@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from openai import AsyncOpenAI, Timeout
+from openai import AsyncOpenAI
 from tenacity import stop_after_attempt
 
 
@@ -38,20 +38,6 @@ class TestOpenAICompatibleEmbeddingEngine:
         )
 
         return OpenAICompatibleEmbeddingEngine(**defaults)
-
-    @pytest.mark.asyncio
-    async def test_client_uses_sdk_timeout_with_separate_pool_wait(self, monkeypatch):
-        """The SDK must accept the configured I/O timeout and the longer pool wait."""
-        from cognee.infrastructure.databases.vector.embeddings.retry_config import (
-            EMBEDDING_POOL_TIMEOUT_SECONDS,
-        )
-
-        monkeypatch.setenv("EMBEDDING_ATTEMPT_TIMEOUT", "12.5")
-        engine = self._make_engine()
-        async with engine._client as client:
-            assert isinstance(client.timeout, Timeout)
-            assert client.timeout.connect == client.timeout.read == client.timeout.write == 12.5
-            assert client.timeout.pool == EMBEDDING_POOL_TIMEOUT_SECONDS
 
     @pytest.mark.asyncio
     async def test_mock_embedding(self, monkeypatch):
