@@ -25,15 +25,6 @@ def sealed_bytes(path) -> bytes:
     return path.read_bytes()
 
 
-def test_storage_path_assignment_reaches_inner_storage(encryption_env, data_root, tmp_path):
-    storage = get_file_storage(str(data_root)).storage
-    other_root = str(tmp_path / "other")
-
-    storage.storage_path = other_root
-
-    assert storage.storage_path == storage.inner.storage_path == other_root
-
-
 @pytest.mark.asyncio
 async def test_store_seals_and_open_unseals(encryption_env, data_root):
     storage = get_file_storage(str(data_root))

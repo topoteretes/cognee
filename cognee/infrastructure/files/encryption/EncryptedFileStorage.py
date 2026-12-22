@@ -36,13 +36,10 @@ class EncryptedFileStorage(Storage):
         self.provider = provider
         self.chunk_size = chunk_size
 
+    # Preserve the read-only wrapper; a setter would add new runtime behavior.
     @property
-    def storage_path(self) -> str:
+    def storage_path(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.inner.storage_path
-
-    @storage_path.setter
-    def storage_path(self, value: str) -> None:
-        self.inner.storage_path = value
 
     # -- writing ----------------------------------------------------------
 
