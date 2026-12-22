@@ -19,6 +19,7 @@ from cognee.infrastructure.databases.exceptions import (
     EmbeddingContextWindowTooSmallError,
     EmbeddingEncodingError,
     EmbeddingException,
+    EmbeddingTimeoutError,
 )
 from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import (
     EmbeddingEngine,
@@ -457,7 +458,7 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                 "Verify that the endpoint is reachable and correct.",
                 str(self.endpoint),
             )
-            raise EmbeddingException(embedding_timeout_message(self.http_timeout)) from e
+            raise EmbeddingTimeoutError(embedding_timeout_message(self.http_timeout)) from e
 
         except httpx.ConnectError as e:
             logger.error(
