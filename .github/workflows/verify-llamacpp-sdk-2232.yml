@@ -1,0 +1,155 @@
+name: "PR 7368 | llama.cpp and Instructor inference"
+on:
+  push:
+    branches: ["ci/sdk-2232-llama-instructor-198df72d6"]
+permissions:
+  contents: read
+
+jobs:
+  inference:
+    name: "Real GGUF inference on Cognee 198df72d6"
+    runs-on: ubuntu-22.04
+    env:
+      TELEMETRY_DISABLED: "true"
+      RUNTIME__DLTHUB_TELEMETRY: "false"
+      ENV: test
+      HF_HUB_OFFLINE: "1"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      COGNEE_SKIP_CONNECTION_TEST: "true"
+      AUTO_RATE_LIMIT: "false"
+      MOCK_EMBEDDING: "false"
+      NO_PROXY: 127.0.0.1,localhost
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 198df72d6572d2febdc21cb9673f36a91a3fa02a
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          enable-cache: false
+      - name: Install locked llama.cpp and Instructor from the PR
+        run: |
+          test "$(git rev-parse HEAD)" = "198df72d6572d2febdc21cb9673f36a91a3fa02a"
+          uv sync --locked --python "$(command -v python)" --no-dev --extra llama-cpp
+          uv pip check
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Fetch Qwen and Nomic weights and verify their checksums
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --retry 3 --fail --silent --show-error --location 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf' -o qwen.gguf
+          echo '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db  qwen.gguf' | sha256sum --check
+          curl --retry 3 --fail --silent --show-error --location 'https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/0188c9bf409793f810680a5a431e7b899c46104c/nomic-embed-text-v1.5.Q8_0.gguf' -o nomic.gguf
+          echo '3e24342164b3d94991ba9692fdc0dd08e3fd7362e0aacc396a9a5c54a544c3b7  nomic.gguf' | sha256sum --check
+      - name: Prepare the model checks
+        id: prepare
+        working-directory: ${{ runner.temp }}
+        run: |
+          cat > check.py <<'PY'
+          """Exercise the PR's installed code with GGUF models, no cloud API keys."""
+          import asyncio
+          import math
+          import os
+          import sys
+          from importlib.metadata import version
+          from pathlib import Path
+
+          from pydantic import BaseModel
+
+          mode = sys.argv[1]
+          print("Testing", mode, {lib: version(lib) for lib in ("llama-cpp-python", "instructor", "openai", "litellm")}, flush=True)
+          base = "http://127.0.0.1:18764/v1"
+          os.environ.update(
+              STRUCTURED_OUTPUT_FRAMEWORK="instructor",
+              LLM_PROVIDER={"openai-bridge": "openai", "custom-bridge": "custom"}.get(mode, "llama_cpp"),
+              LLM_MODEL="openai/qwen" if mode.endswith("bridge") else "qwen",
+              LLM_API_KEY="local-inference",
+              LLM_ENDPOINT="" if mode == "local" else base,
+              LLAMA_CPP_N_CTX="2048",
+              LLAMA_CPP_N_GPU_LAYERS="0",
+              LLAMA_CPP_CHAT_FORMAT="chatml",
+              EMBEDDING_PROVIDER="openai_compatible",
+              EMBEDDING_MODEL="nomic",
+              EMBEDDING_ENDPOINT=base,
+              EMBEDDING_API_KEY="local-inference",
+              EMBEDDING_DIMENSIONS="768",
+              EMBEDDING_BATCH_SIZE="4",
+              LLM_ARGS='{"temperature":0,"max_tokens":128}',
+          )
+          if mode == "local":
+              os.environ["LLAMA_CPP_MODEL_PATH"] = str(Path("qwen.gguf").resolve())
+          if mode.endswith("bridge"):
+              os.environ["LLM_INSTRUCTOR_MODE"] = "json_mode"
+
+          class City(BaseModel):
+              city: str
+              country: str
+
+          async def main():
+              if mode == "embeddings":
+                  from cognee.infrastructure.databases.vector.embeddings.get_embedding_engine import get_embedding_engine
+                  engine = get_embedding_engine()
+                  assert type(engine).__name__ == "OpenAICompatibleEmbeddingEngine" and not engine.mock
+                  async with engine._client:
+                      results = await engine.embed_text(["search_document: Belgrade is in Serbia.", "search_document: The moon orbits Earth."])
+                      assert len(results) == 2
+                      assert all(len(v) == 768 and all(map(math.isfinite, v)) and any(v) for v in results)
+                      assert list(results[0]) != list(results[1])
+                      print("PASS", mode, type(engine).__name__, "two distinct finite vectors, 768 dimensions")
+                  return
+              from cognee.infrastructure.llm.LLMGateway import LLMGateway
+              from cognee.infrastructure.llm.config import get_llm_config, resolve_structured_output_framework
+              from cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.get_llm_client import get_llm_client
+              assert resolve_structured_output_framework(get_llm_config()) == "instructor"
+              adapter = get_llm_client()
+              if mode in ("local", "server"):
+                  assert type(adapter).__name__ == "LlamaCppAPIAdapter" and adapter.mode_type == mode
+              if mode != "local":
+                  assert adapter.endpoint == base, adapter.endpoint
+              print("Instructor adapter:", type(adapter).__name__, flush=True)
+              result = await LLMGateway.acreate_structured_output(
+                  text_input="The city is Paris and the country is France.",
+                  system_prompt="Extract the city and country verbatim. Reply with a JSON object.",
+                  response_model=City,
+              )
+              assert isinstance(result, City) and result.model_dump() == {"city": "Paris", "country": "France"}, result
+              if mode == "local":
+                  adapter.llama.close()
+              print("PASS", mode, type(adapter).__name__, result.model_dump(), flush=True)
+
+          asyncio.run(main())
+          PY
+          cat > serve.sh <<'SH'
+          set -eu
+          model="$1"
+          shift
+          if [ "$model" = nomic ]; then
+            server_args="--embedding true"
+          else
+            server_args="--chat_format chatml"
+          fi
+          python -m llama_cpp.server --host 127.0.0.1 --port 18764 --model "$model.gguf" --model_alias "$model" --n_gpu_layers 0 --n_ctx 2048 --verbose false $server_args &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+          until curl --silent --fail http://127.0.0.1:18764/v1/models > /dev/null; do
+            kill -0 "$pid" || exit 1
+            sleep 1
+          done
+          for mode in "$@"; do
+            python check.py "$mode"
+          done
+          SH
+      - name: Instructor with llama.cpp in process
+        working-directory: ${{ runner.temp }}
+        run: python check.py local
+      - name: Instructor via llama.cpp, OpenAI and custom HTTP adapters
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}
+        run: bash serve.sh qwen server openai-bridge custom-bridge
+      - name: OpenAI-compatible embeddings from Nomic on llama.cpp
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}
+        run: bash serve.sh nomic embeddings
