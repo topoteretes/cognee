@@ -1,4 +1,4 @@
 interface:
   display_name: "Cognee Release Dependencies"
   short_description: "Widen tested SDK dependency limits and refresh uv.lock"
-  default_prompt: "Use $cognee-release-deps to widen SDK dependency ranges, retry blocked upgrades in a second pass, rebuild uv.lock, test old and new versions, and open a draft PR against dev after checks pass."
+  default_prompt: "Use $cognee-release-deps to refresh SDK dependencies in two passes, test compatibility, open a draft PR against dev, monitor CI and fix dependency regressions."

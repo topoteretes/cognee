@@ -1,6 +1,6 @@
 ---
 name: cognee-release-deps
-description: Review and widen the Cognee SDK's pyproject.toml dependency limits in two passes, rebuild uv.lock, test new and older versions, and open a draft PR against dev by default. Use for dependency updates, upper-bound reviews and release rehearsals.
+description: Widen Cognee SDK dependency limits in two passes, rebuild uv.lock, test old and new versions, open a draft PR against dev and follow CI through dependency regression fixes. Use for dependency updates, upper-bound reviews and release rehearsals.
 ---
 
 # Refresh Cognee release dependencies
@@ -170,7 +170,44 @@ refresh in place unless a fresh comparison was requested. Preserve its status
 unless asked to change it. Include the old and new public ranges, versions
 selected by Python, what the second pass unlocked, remaining holds and their
 scope, actual tests and outstanding CI coverage.
-Verify the PR base, head, draft status and CI results. Investigate failures
-before calling it release-ready. A lock-only hold protects locked installs. Flag any
-incompatibility still possible for PyPI users separately. Leave merging and
-releasing to the maintainer.
+Flag any incompatibility still possible for PyPI users after a lock-only hold.
+
+## Follow CI through completion
+
+After publishing, verify the base, draft status and head SHA. Monitor all
+checks for that commit, including jobs created later by dependent workflows.
+
+```sh
+gh pr view "$pr" --json baseRefName,baseRefOid,headRefOid,isDraft
+gh pr checks "$pr" --watch --interval 60
+gh pr checks "$pr" --json workflow,name,bucket,state,link
+```
+
+Allow time for checks to register. Verify the latest workflow runs for the
+head SHA and confirm the PR still points to it. Missing, cancelled, skipped
+or approval-blocked coverage is not a pass. Report what did not run and why.
+Never mark a draft ready just to trigger checks.
+
+For each failure, group jobs by their first shared error. Inspect the failing
+step with `gh run view --job "$job_id" --log-failed`. Check which checkout,
+Python, OS, extras and actual package versions ran. A job may install an old
+release or resolve dependencies outside the lock.
+
+1. Reproduce the failing test on the candidate and the unchanged base with
+   matching settings. Compare recent base runs for the same failure. Repeat
+   an intermittent case on unchanged inputs when useful. A passing retry
+   alone cannot establish flakiness. Check for shared state and timing.
+2. Isolate suspected updates by changing one package or coupled group in a
+   disposable environment. Verify that reverting it clears the failure and
+   restoring it brings the failure back where reproducible.
+3. For a dependency regression, apply the smallest compatible fix or hold,
+   add a regression test where appropriate, and repeat the affected second-pass,
+   age, audit and compatibility checks. Push to the same branch and monitor
+   the new head from the start.
+4. For a pre-existing failure, suspected flake or infrastructure issue, record
+   evidence and job links. Use a targeted retry only when authorized and useful.
+   Avoid unrelated edits, weakened assertions and repeated retries to get green.
+   Label inconclusive failures as unresolved and explain what blocks diagnosis.
+
+Report the final SHA, checks passed, failures, missing coverage, fixes and
+remaining uncertainty. Leave merging and releasing to the maintainer.
