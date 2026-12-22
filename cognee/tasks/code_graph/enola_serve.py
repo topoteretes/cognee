@@ -320,16 +320,24 @@ async def _generate_snapshot(record: _Checkout) -> dict:
             # enola still answers from the old index, so its files, time and hashes stay.
             record.last_error = answer["text"]
             return answer
-        # enola answers from the new index since a moment before it returned. Builds
-        # of a checkout run one after another, so this is the id of the new index.
-        snapshot_id = await _read_snapshot_id(record)
         try:
+            # enola answers from the new index since a moment before it returned. Builds
+            # of a checkout run one after another, so this is the id of the new index.
+            snapshot_id = await _read_snapshot_id(record)
             # The file lists every file of the checkout, which is large for a large
             # repository, so it is read outside the event loop.
             file_hashes = await asyncio.to_thread(_read_file_hashes, record.path)
             last_error = None
-        except (OSError, ValueError, KeyError, EnolaUnavailableError) as error:
-            # enola already answers from the new index, so the old hashes would be wrong.
+        except (
+            aiohttp.ClientError,
+            OSError,
+            ValueError,
+            KeyError,
+            EnolaUnavailableError,
+        ) as error:
+            # enola already answers from the new index, so the old hashes and the old
+            # id would be wrong.
+            snapshot_id = None
             file_hashes = None
             last_error = f"cannot read the files of the new index: {error}"
             logger.warning("enola: %s", last_error)
@@ -452,7 +460,8 @@ async def call_tool_at(
     to another index than the one that answered. enola is therefore asked for the
     id of its index before and after the question. The hashes on record are given
     only when both ids are the id they were read for, so the question was answered
-    from an index with that id. The same id twice does not show this when enola
+    from an index with that id. When enola does not give an id, none are given.
+    The same id twice does not show this when enola
     changed its index twice in between, to another content and back. It changes
     once per build at most, so no hashes are given when two builds ran during the
     question.
@@ -471,6 +480,8 @@ async def call_tool_at(
     held = record.file_hashes
     if (
         held is not None
+        # An id enola did not give is no id: None on both sides is not a match.
+        and id_before is not None
         and id_before == id_after == record.snapshot_id
         and record.builds_started - builds_ended < 2
     ):

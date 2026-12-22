@@ -10,6 +10,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import aiohttp
 import pytest
 import pytest_asyncio
 
@@ -769,6 +770,78 @@ async def test_question_gives_no_hashes_when_those_of_the_index_cannot_be_read(r
     )
 
     assert "return make_invoice(amount)" in answer["text"]
+    assert answer["hashes"] is None
+
+
+@pytest.mark.asyncio
+async def test_answer_has_no_hashes_when_enola_gives_no_id_of_its_index(repos, monkeypatch):
+    """enola answers from the new index, the record still has the old hashes, and
+    enola gives no id at any time: no id on both sides is not the same index."""
+    first, _ = repos
+    invoice = first / "billing" / "invoice.py"
+    real_call_tool_in_session = enola_serve._call_tool_in_session
+
+    async def give_no_receipt(record, tool, arguments):
+        if tool == "snapshot_receipt":
+            return {"is_error": True, "text": "unknown tool"}
+        return await real_call_tool_in_session(record, tool, arguments)
+
+    monkeypatch.setattr(enola_serve, "_call_tool_in_session", give_no_receipt)
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    _add_function(invoice)
+    read_file_hashes = enola_serve._read_file_hashes
+    reading, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def hold_the_reading(path):
+        loop.call_soon_threadsafe(reading.set)
+        release.wait()
+        return read_file_hashes(path)
+
+    monkeypatch.setattr(enola_serve, "_read_file_hashes", hold_the_reading)
+    enola_serve.request_refresh(str(first))
+    try:
+        await reading.wait()
+        during = await enola_serve.call_tool(
+            str(first), "show_symbol", {"name": "added"}, ["billing/invoice.py"]
+        )
+    finally:
+        release.set()
+    await enola_serve._checkouts[first].refresh_task
+
+    assert "amount + 41" in during["text"]
+    assert during["hashes"] is None
+
+
+@pytest.mark.asyncio
+async def test_status_gives_no_old_hashes_when_the_id_of_the_new_index_cannot_be_read(
+    repos, monkeypatch
+):
+    """The build succeeded, so enola answers from the new index; the old hashes and
+    the old time must not stay on record when reading its id fails."""
+    first, _ = repos
+    invoice = first / "billing" / "invoice.py"
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    record = enola_serve._checkouts[first]
+    indexed_at = record.indexed_at
+    _add_function(invoice)
+
+    async def fail_to_read(record):
+        raise aiohttp.ClientConnectionError("connection reset")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(enola_serve, "_read_snapshot_id", fail_to_read)
+        enola_serve.request_refresh(str(first))
+        await record.refresh_task
+    state = enola_serve.index_state(str(first), ["billing/invoice.py"])
+    answer = await enola_serve.call_tool(
+        str(first), "show_symbol", {"name": "added"}, ["billing/invoice.py"]
+    )
+
+    assert "amount + 41" in answer["text"]
+    assert state["hashes"] == {"billing/invoice.py": None}
+    assert state["indexed_at"] > indexed_at
+    assert state["last_error"].startswith("cannot read the files of the new index")
     assert answer["hashes"] is None
 
 
