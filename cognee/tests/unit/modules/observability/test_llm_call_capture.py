@@ -398,7 +398,7 @@ def test_a_full_scrub_backlog_records_metadata_only(capture_env, monkeypatch):
         _capture()
     release.set()
 
-    blocker, scrubbed, *metadata_only = _records(directory)
+    _blocker, scrubbed, *metadata_only = _records(directory)
     assert scrubbed["content_scrubbed"] is True
     assert len(metadata_only) == 2
     assert all(record["content_included"] is False for record in metadata_only)
