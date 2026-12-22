@@ -218,13 +218,18 @@ Install the local English name detection model during setup with
 `python -m spacy download en_core_web_sm`. The writer uses Presidio and that model offline.
 Faker gives a detected name a consistent alias within a call, and other detected identifiers
 get placeholders. Each detected value is replaced wherever it appears in the call's prompt,
-input, and output, in any letter case, including ids such as `first_last` and a name's single
-words. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
+input, and output, in any letter case, including ids such as `first_last`. A name's single
+words are replaced only when capitalized or in capitals, and never when they are common or
+calendar words, so June Brown's alias leaves "June 2026" and "brown paper" alone; a lowercase
+lone surname can therefore remain. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
 and detected numeric identifiers become placeholder strings. The prompt hash and character
 counts describe the original content. If the model is missing or scrubbing fails, capture
 writes only metadata.
 
-Detection uses English names and a set of identifier patterns and can miss personal data.
+Detection uses English names and a set of identifier patterns (emails, phone numbers, credit
+cards, US social security numbers, URLs, IP addresses) and can miss personal data. Locations
+are not detected, so street addresses pass through, and neither are IBANs or national ids
+other than US social security numbers. Leak rates measured for the scrubber cover names only.
 
 #### Embedding request timeouts
 

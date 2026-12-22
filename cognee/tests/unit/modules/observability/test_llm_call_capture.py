@@ -396,7 +396,7 @@ def test_a_detected_name_is_replaced_wherever_it_appears_in_the_call():
 
     scrubbed = llm_calls.scrub_llm_call_content(
         "Extract people. Never mention SMITH.",
-        "John Smith met Jane Doe. Later smith called jane doe.",
+        "John Smith met Jane Doe. Later Smith called jane doe.",
         json.dumps(graph),
     )
 
@@ -410,5 +410,25 @@ def test_a_detected_name_is_replaced_wherever_it_appears_in_the_call():
     assert output["edges"][0]["source_node_id"] == output["nodes"][0]["id"]
     assert output["edges"][0]["target_node_id"] == output["nodes"][1]["id"]
     assert scrubbed["text_input"].startswith(f"{alias} met ")
-    assert f"Later {last.lower()} called " in scrubbed["text_input"]
+    assert f"Later {last} called " in scrubbed["text_input"]
     assert scrubbed["system_prompt"] == f"Extract people. Never mention {last.upper()}."
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+@pytest.mark.parametrize(
+    ("name", "rest"),
+    [
+        ("June Brown", " joined Acme in June 2026 and keeps a brown paper notebook."),
+        ("Will Smith", " said the team will mark the release. Will you ship it?"),
+    ],
+)
+def test_a_name_made_of_common_words_leaves_those_words_alone(name, rest):
+    system_prompt = "You will mark each edge with its relationship in June."
+    output = json.dumps({"nodes": [{"id": "june_2026", "name": "June 2026", "type": "Date"}]})
+
+    scrubbed = llm_calls.scrub_llm_call_content(system_prompt, name + rest, output)
+
+    assert scrubbed["system_prompt"] == system_prompt
+    assert scrubbed["output"] == output
+    assert scrubbed["text_input"].endswith(rest)
+    assert name not in scrubbed["text_input"]

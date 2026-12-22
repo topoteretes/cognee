@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import json
 import re
 from collections.abc import Callable, Iterator
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 _JSON_SCALAR = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
 _NAME_SEPARATORS = (" ", "_", "-", ".", "")
 _SPACY_MODEL = "en_core_web_sm"
+_CALENDAR_WORDS = {word.lower() for word in (*calendar.month_name[1:], *calendar.day_name) if word}
 _ENTITIES = (
     "PERSON",
     "EMAIL_ADDRESS",
@@ -27,7 +29,7 @@ _ENTITIES = (
 
 
 @cache
-def _get_scrubber() -> tuple[AnalyzerEngine, Faker]:
+def _get_scrubber() -> tuple[AnalyzerEngine, Faker, frozenset[str]]:
     import spacy
     from faker import Faker
     from presidio_analyzer import AnalyzerEngine, PatternRecognizer, RecognizerRegistry
@@ -40,6 +42,7 @@ def _get_scrubber() -> tuple[AnalyzerEngine, Faker]:
         UrlRecognizer,
         UsSsnRecognizer,
     )
+    from spacy.lang.en.stop_words import STOP_WORDS
 
     engine = SpacyNlpEngine(models=[{"lang_code": "en", "model_name": _SPACY_MODEL}])
     # Loading the installed model directly bypasses Presidio's automatic download.
@@ -61,7 +64,7 @@ def _get_scrubber() -> tuple[AnalyzerEngine, Faker]:
         ],
     )
     registry.add_nlp_recognizer(engine)
-    return AnalyzerEngine(nlp_engine=engine, registry=registry), Faker("en_US")
+    return AnalyzerEngine(nlp_engine=engine, registry=registry), Faker("en_US"), STOP_WORDS
 
 
 def _json_scalars(text: str) -> Iterator[str] | None:
@@ -96,12 +99,13 @@ def scrub_llm_call_content(
     Detection runs on all three fields first. Every occurrence of each detected value
     is then replaced in all of them, so a name found once is also replaced where the
     model missed it, such as in lowercase text, in graph ids like ``first_last``, or
-    as a lone surname. A person keeps one Faker alias across the call.
+    as a capitalized lone surname. A person keeps one Faker alias across the call.
     """
-    analyzer, faker = _get_scrubber()
+    analyzer, faker, common_words = _get_scrubber()
     fields = {"system_prompt": system_prompt, "text_input": text_input, "output": output}
 
     detected: dict[str, str] = {}
+    spellings: dict[str, str] = {}
     for text in fields.values():
         if text is None:
             continue
@@ -120,6 +124,7 @@ def scrub_llm_call_content(
                 found = value[finding.start : finding.end].strip()
                 if found:
                     detected.setdefault(found.lower(), finding.entity_type)
+                    spellings.setdefault(found.lower(), found)
 
     known_name_parts = {
         part.lower()
@@ -131,7 +136,11 @@ def scrub_llm_call_content(
     for found, entity in detected.items():
         if entity != "PERSON":
             placeholders[found] = f"[PII_{len(placeholders) + 1}]"
+    # Full names and joined ids match in any letter case.
     aliases: dict[str, str] = {}
+    # A lone name word matches only capitalized or in capitals, never as a common or calendar word,
+    # so June Brown's alias leaves "June 2026" and "brown paper" alone.
+    lone_words: dict[str, str] = {}
     # Longer names first, so a full name claims its parts before a lone surname does.
     for found, entity in sorted(detected.items(), key=lambda item: -len(item[0])):
         if entity != "PERSON" or found in aliases:
@@ -141,28 +150,36 @@ def scrub_llm_call_content(
             part.lower() in known_name_parts for part in _name_parts(alias)
         ):
             alias = faker.name()
-        aliases[found] = alias
         parts, alias_parts = _name_parts(found), _name_parts(alias)
         if len(parts) > 1:
+            aliases[found] = alias
             for separator in _NAME_SEPARATORS:
                 aliases.setdefault(separator.join(parts).lower(), separator.join(alias_parts))
-        for index, part in enumerate(parts):
-            if len(part) > 1:
-                aliases.setdefault(part.lower(), alias_parts[min(index, len(alias_parts) - 1)])
+        spelled_parts = _name_parts(spellings[found])
+        for index, part in enumerate(spelled_parts):
+            if len(part) < 2 or part.lower() in common_words | _CALENDAR_WORDS:
+                continue
+            alias_part = alias_parts[min(index, len(alias_parts) - 1)]
+            lone_words.setdefault(part[0].upper() + part[1:], alias_part)
+            lone_words.setdefault(part.upper(), alias_part.upper())
+            if len(spelled_parts) == 1:
+                # A name detected on its own is replaced as spelled, too.
+                lone_words.setdefault(part, _apply_case(part, alias_part))
 
-    if not placeholders and not aliases:
+    if not placeholders and not aliases and not lone_words:
         return fields
 
+    alternatives = [(value, f"(?i:{re.escape(value)})") for value in {**aliases, **placeholders}]
+    alternatives += [(word, re.escape(word)) for word in lone_words]
     pattern = re.compile(
         r"(?<![^\W_])(?:"
-        + "|".join(
-            re.escape(value) for value in sorted({**aliases, **placeholders}, key=len, reverse=True)
-        )
-        + r")(?![^\W_])",
-        re.IGNORECASE,
+        + "|".join(regex for value, regex in sorted(alternatives, key=lambda item: -len(item[0])))
+        + r")(?![^\W_])"
     )
 
     def substitute(match: re.Match[str]) -> str:
+        if match.group() in lone_words:
+            return lone_words[match.group()]
         key = match.group().lower()
         if key in placeholders:
             return placeholders[key]

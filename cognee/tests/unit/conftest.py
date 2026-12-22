@@ -146,7 +146,10 @@ def presidio_spacy_model(monkeypatch):
 
     model = spacy.blank("en")
     model.add_pipe("entity_ruler").add_patterns(
-        [{"label": "PERSON", "pattern": name} for name in ("John Smith", "Jane Doe")]
+        [
+            {"label": "PERSON", "pattern": name}
+            for name in ("John Smith", "Jane Doe", "June Brown", "Will Smith")
+        ]
     )
     monkeypatch.setattr(spacy, "load", lambda _: model)
     _get_scrubber.cache_clear()
