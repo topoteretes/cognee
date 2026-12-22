@@ -196,8 +196,6 @@ anthropic = ["anthropic>=0.27"]
 # (STORAGE_BACKEND=azure).
 azure = ["azure-identity>=1.15.0,<2", "adlfs>=2026.8.0,<2027"]
 deepeval = ["deepeval>=3.0.1,<4"]
-# Instructor needs Click >=8.3.3, which requires a newer DeepEval with PostHog 5 or 7.
-posthog = ["posthog>=3.5.0,<8"]
 groq = ["groq>=0.8.0,<1.0.0"]
 # The llama.cpp adapter lives on the legacy instructor path (STRUCTURED_OUTPUT_FRAMEWORK=instructor),
 # so the extra carries instructor with it.

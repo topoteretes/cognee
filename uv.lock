@@ -1543,9 +1543,6 @@ postgres-binary = [
     { name = "pgvector" },
     { name = "psycopg2-binary" },
 ]
-posthog = [
-    { name = "posthog" },
-]
 rapidocr = [
     { name = "rapidocr-onnxruntime" },
 ]
@@ -1684,7 +1681,6 @@ requires-dist = [
     { name = "pgvector", marker = "extra == 'postgres-binary'", specifier = ">=0.3.5,<0.4" },
     { name = "playwright", marker = "extra == 'scraping'", specifier = ">=1.48.0" },
     { name = "plotly", marker = "extra == 'evals'", specifier = ">=6.0.0,<7" },
-    { name = "posthog", marker = "extra == 'posthog'", specifier = ">=3.5.0,<8" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4.0.1,<5" },
     { name = "protego", marker = "extra == 'scraping'", specifier = ">=0.1" },
     { name = "protobuf", marker = "extra == 'gliner'", specifier = ">=5.29.6" },
@@ -1730,7 +1726,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.34.0,<1.0.0" },
     { name = "websockets", specifier = ">=15.0.1,<16.0.0" },
 ]
-provides-extras = ["api", "scraping", "fastembed", "neo4j", "postgres", "postgres-binary", "turso", "notebook", "langchain", "llama-index", "huggingface", "ollama", "mistral", "anthropic", "azure", "deepeval", "posthog", "groq", "llama-cpp", "docs", "codegraph", "evals", "aws", "dlt", "evernote", "gmail", "google-drive", "google-calendar", "baml", "instructor", "dev", "debug", "redis", "tracing", "ontology", "docling", "docling-full", "gliner", "gliner-remote-grpc", "gliner-remote-amqp", "remote-worker-amqp", "rapidocr"]
+provides-extras = ["api", "scraping", "fastembed", "neo4j", "postgres", "postgres-binary", "turso", "notebook", "langchain", "llama-index", "huggingface", "ollama", "mistral", "anthropic", "azure", "deepeval", "groq", "llama-cpp", "docs", "codegraph", "evals", "aws", "dlt", "evernote", "gmail", "google-drive", "google-calendar", "baml", "instructor", "dev", "debug", "redis", "tracing", "ontology", "docling", "docling-full", "gliner", "gliner-remote-grpc", "gliner-remote-amqp", "remote-worker-amqp", "rapidocr"]
 
 [package.metadata.requires-dev]
 dev = [
