@@ -145,9 +145,9 @@ async def _start_process(path: Path) -> _Process:
     _write_shared_file(token_file, _TOKEN)
     # enola reads this file from its working directory. Without the setting it
     # writes a revision of its architecture history to ~/.enola/graphs/ each
-    # time an index changes, also with --output-root. It must not gain an
-    # `ignore:` list: in enola 0.5.4 one replaces the built-in list, so a single
-    # entry brings .git, .venv and the tests into every index
+    # time an index changes, also with --output-root. It names no folder to
+    # leave out: enola leaves out the untracked files that a checkout's
+    # .gitignore files name, which is how the plugin keeps its check scripts out
     # (docs/memory-internals.md, Code Files, "Check scripts").
     _write_shared_file(folder / "mcp-arch.yaml", "history:\n  enabled: false\n")
 
