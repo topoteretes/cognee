@@ -12,6 +12,7 @@ This covers three layers of evidence:
 | PyPI sdist + wheel | **PEP 740 digital attestations** via PyPI Trusted Publishing | PyPI project page ("Provenance" / "Attestations") |
 | PyPI sdist + wheel | **SLSA build provenance** (`actions/attest-build-provenance`) | GitHub repo → *Attestations* tab |
 | Docker images | **in-toto provenance + SBOM** (buildx `provenance`/`sbom`) | Pushed alongside the image manifest |
+| Docker images | **SLSA build provenance** (`actions/attest-build-provenance`, `push-to-registry`) | GitHub repo → *Attestations* tab, and pushed to Docker Hub as a referrer of the image digest |
 
 The relevant workflows are `.github/workflows/release.yml` (tagged library releases),
 `.github/workflows/dev_canary_release.yml` (weekly dev canaries), and
@@ -119,6 +120,22 @@ gh attestation verify ./cognee-<version>-py3-none-any.whl --repo topoteretes/cog
 
 A successful verification confirms the artifact's SHA-256 digest was produced by
 a workflow in `topoteretes/cognee`.
+
+### Docker image (SLSA, GitHub-hosted)
+
+The release images (`cognee/cognee`, `cognee/cognee-ui`, `cognee/cognee-mcp`)
+published by `release.yml` carry a signed SLSA build-provenance attestation,
+so their authenticity can be verified the same way as the PyPI artifacts:
+
+```bash
+gh attestation verify oci://index.docker.io/cognee/cognee:<tag> --owner topoteretes
+```
+
+Substitute `cognee-ui` or `cognee-mcp` for the other release images. Images
+published by the canary and Docker Hub workflows are not covered yet. The
+attestation step runs after the image push, so if it fails the release job
+fails (fail-closed) even though the image is already published; re-running
+the job is then required to attach the attestation.
 
 ### Docker image (in-toto provenance + SBOM)
 
