@@ -105,9 +105,8 @@ def _disable_session_turn_gating():
     """Disable session-turn gating (auto_feedback) so retrieval answers directly.
 
     These tests exercise pure retrieval. The session-turn analysis runs on every non-only_context
-    search when caching + auto_feedback are enabled (both default True) and can intercept
-    multi-turn queries with a clarifying acknowledgement instead of an answer, making the
-    retrieval assertions non-deterministic. That layer has its own dedicated tests
+    search when caching + auto_feedback are enabled (both default True) and can rewrite
+    multi-turn queries before retrieval, making the retrieval assertions non-deterministic. That layer has its own dedicated tests
     (e.g. test_session_context_turn_flow.py), so it is turned off here.
     """
     prev = os.environ.get("AUTO_FEEDBACK")

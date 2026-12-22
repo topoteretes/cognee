@@ -105,7 +105,7 @@ class CogneeTestClient:
                     raise AssertionError(f"{HIDDEN_TOOL} should not be advertised")
 
                 direct = await session.call_tool(HIDDEN_TOOL, arguments={})
-                if direct.isError:
+                if direct.is_error:
                     raise AssertionError(f"Direct call failed: {self._content_text(direct)}")
 
                 found = await session.call_tool(
@@ -158,7 +158,7 @@ class CogneeTestClient:
                 raise AssertionError(f"Unexpected remember response: {remember_text}")
             if session_id not in recall_text:
                 raise AssertionError(f"Unexpected recall response: {recall_text}")
-            if "Specify 'dataset' name or set 'everything' to true" not in forget_validation_text:
+            if "Specify 'dataset_id' from list_datasets" not in forget_validation_text:
                 raise AssertionError(
                     f"Unexpected forget validation response: {forget_validation_text}"
                 )
@@ -194,6 +194,13 @@ class CogneeTestClient:
                     )
         raise AssertionError(f"No forget ids for the hit containing {needle!r}: {recall_text}")
 
+    async def _create_dataset(self, session, name: str) -> str:
+        result = await session.call_tool("create_dataset", arguments={"name": name})
+        metadata = result.content[0].meta or {}
+        if "cognee/dataset" not in metadata:
+            raise AssertionError(f"create_dataset failed: {self._content_text(result)}")
+        return metadata["cognee/dataset"]["dataset_id"]
+
     async def test_forget_one_memory(self, search_type: str | None):
         """Recall one item with references, forget it by id, and keep the other."""
         mode = search_type or "default"
@@ -204,22 +211,23 @@ class CogneeTestClient:
         dataset = f"mcp_forget_{tag}"
         secret = f"The vault recovery phrase for {tag} is amber-falcon-42."
         keep = f"The {tag} team has lunch together every Friday."
-        # The check after forget lists chunks, so it sees every stored item.
-        chunks_args = {
-            "query": f"vault recovery phrase {tag}",
-            "datasets": dataset,
-            "search_type": "CHUNKS",
-            "top_k": 5,
-        }
 
         try:
             async with self.mcp_server_session() as session:
+                dataset_id = await self._create_dataset(session, dataset)
+                # The check after forget lists chunks, so it sees every stored item.
+                chunks_args = {
+                    "query": f"vault recovery phrase {tag}",
+                    "dataset_ids": dataset_id,
+                    "search_type": "CHUNKS",
+                    "top_k": 5,
+                }
                 for text in (secret, keep):
                     result = await session.call_tool(
                         "remember",
                         arguments={
                             "data": text,
-                            "dataset_name": dataset,
+                            "dataset_id": dataset_id,
                             "self_improvement": False,
                         },
                     )
@@ -228,7 +236,7 @@ class CogneeTestClient:
 
                 recall_args = {
                     "query": f"What is the vault recovery phrase for {tag}?",
-                    "datasets": dataset,
+                    "dataset_ids": dataset_id,
                     "include_references": True,
                 }
                 if search_type:
@@ -248,7 +256,7 @@ class CogneeTestClient:
                     raise AssertionError(f"Unexpected forget response: {forgotten}")
 
                 after = self._content_text(await session.call_tool("recall", arguments=chunks_args))
-                await session.call_tool("forget", arguments={"dataset": dataset})
+                await session.call_tool("forget", arguments={"dataset_id": dataset_id})
 
             if "amber-falcon-42" in after:
                 raise AssertionError(f"Forgotten memory still recalled: {after}")
@@ -271,6 +279,110 @@ class CogneeTestClient:
             }
             print(f"FAIL forget one memory ({mode} recall): {e}")
 
+    async def test_session_loop(self):
+        """Run the Claude Code plugin's session loop over the real protocol.
+
+        create_session, two turns (the second follows the session's dataset with
+        no dataset_id), get_session / add_feedback / list_sessions through the
+        call_tool proxy (they are not pinned), then forget the session and the
+        dataset this test created.
+        """
+        print("\nTesting the session loop...")
+        dataset = f"mcp_smoke_sessions_{uuid4().hex[:8]}"
+
+        def meta(result) -> dict:
+            return (result.content[0].meta or {}).get("cognee/session", {})
+
+        async def hidden(session, name: str, arguments: dict):
+            return await session.call_tool("call_tool", {"name": name, "arguments": arguments})
+
+        try:
+            async with self.mcp_server_session() as session:
+                dataset_id = await self._create_dataset(session, dataset)
+                session_id = meta(await session.call_tool("create_session", arguments={}))[
+                    "session_id"
+                ]
+                first = await session.call_tool(
+                    "remember_turn",
+                    arguments={
+                        "session_id": session_id,
+                        "question": "Which database does the smoke project use?",
+                        "answer": "Postgres.",
+                        "dataset_id": dataset_id,
+                    },
+                )
+                second = await session.call_tool(
+                    "remember_turn",
+                    arguments={
+                        "session_id": session_id,
+                        "question": "And which cache?",
+                        "answer": "Redis.",
+                    },
+                )
+                qa_id = meta(first).get("qa_id")
+                if not qa_id:
+                    raise AssertionError(f"No qa_id stored: {self._content_text(first)}")
+                if meta(second).get("dataset_id") != dataset_id:
+                    raise AssertionError(
+                        f"The second turn left the session's dataset: {self._content_text(second)}"
+                    )
+
+                read = self._content_text(
+                    await hidden(session, "get_session", {"session_id": session_id})
+                )
+                if qa_id not in read or "And which cache?" not in read:
+                    raise AssertionError(f"get_session misses the turns: {read}")
+
+                rated = self._content_text(
+                    await hidden(
+                        session,
+                        "add_feedback",
+                        {
+                            "session_id": session_id,
+                            "qa_id": qa_id,
+                            "score": 5,
+                            "comment": "correct",
+                        },
+                    )
+                )
+                if "Saved feedback 5/5" not in rated:
+                    raise AssertionError(f"Unexpected add_feedback response: {rated}")
+                reread = self._content_text(
+                    await hidden(session, "get_session", {"session_id": session_id})
+                )
+                if "feedback 5/5" not in reread:
+                    raise AssertionError(f"The rating is not on the turn: {reread}")
+
+                listed = self._content_text(
+                    await hidden(session, "list_sessions", {"time_range": "24h"})
+                )
+                if session_id not in listed:
+                    raise AssertionError(f"list_sessions misses the session: {listed}")
+
+                deleted = self._content_text(
+                    await session.call_tool("forget", arguments={"session_id": session_id})
+                )
+                gone = self._content_text(
+                    await hidden(session, "get_session", {"session_id": session_id})
+                )
+                await session.call_tool("forget", arguments={"dataset_id": dataset_id})
+            if "deleted" not in deleted or not gone.startswith("No session"):
+                raise AssertionError(f"Session not deleted: {deleted} / {gone}")
+
+            self.test_results["session_loop"] = {
+                "status": "PASS",
+                "message": "create, store, follow the dataset, read, rate, list and delete",
+            }
+            print("PASS session loop")
+        except Exception as e:
+            logger.debug("Ignoring exception in CogneeTestClient.test_session_loop", exc_info=True)
+            self.test_results["session_loop"] = {
+                "status": "FAIL",
+                "error": str(e),
+                "message": "Session loop failed",
+            }
+            print(f"FAIL session loop: {e}")
+
     async def run_all_tests(self):
         """Run the MCP smoke test suite."""
         print("Starting Cognee MCP memory tool smoke tests")
@@ -279,6 +391,7 @@ class CogneeTestClient:
         await self.test_tool_discovery()
         await self.test_hidden_tool_is_still_callable()
         await self.test_memory_tools()
+        await self.test_session_loop()
         # Default recall cites the forget ids in an LLM-written answer; without
         # an LLM it returns the prompt instead, which cites nothing.
         if llm_available():

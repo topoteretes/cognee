@@ -20,6 +20,7 @@ from contextlib import ExitStack
 from unittest.mock import patch
 
 import pytest
+import pytest_asyncio
 
 from cognee.tests.utils.keyless_gate_targets import KEYLESS_GATE_PATCH_TARGETS
 
@@ -111,6 +112,30 @@ def _no_background_task_outlives_its_test():
         _BACKGROUND_TASKS.difference_update(leaked)
         names = ", ".join(sorted(task.get_coro().__qualname__ for task in leaked))
         pytest.fail(f"Test left registered background task(s) unfinished: {names}")
+
+
+@pytest_asyncio.fixture
+async def enola_serve_sandbox(monkeypatch, tmp_path):
+    """Let a test run real ``enola serve`` processes without leaving anything behind.
+
+    The system folder and the home folder point into ``tmp_path``, the server
+    reads local paths, and every process is stopped after the test.
+    """
+    import importlib
+
+    from cognee.base_config import get_base_config
+    from cognee.tasks.code_graph import enola_serve
+
+    storage_module = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
+
+    monkeypatch.setattr(get_base_config(), "system_root_directory", str(tmp_path / "system"))
+    # enola takes the home folder from HOME, and on Windows from USERPROFILE.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setattr(storage_module.settings, "accept_local_file_path", True)
+
+    yield
+    await enola_serve.stop()
 
 
 @pytest.fixture

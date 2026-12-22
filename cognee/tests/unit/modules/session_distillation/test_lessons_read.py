@@ -46,18 +46,31 @@ def _lesson(statement, project=PROJECT, **metadata):
 
 
 def _patch_rows(monkeypatch, rows, summaries=()):
-    async def fake_rows(dataset_id):
-        return list(rows)
+    """Fake the row reads. Returns the reads made: ``"lessons"`` or ``"summaries"``
+    with what was asked for."""
+    reads = []
+
+    async def fake_rows(dataset_id, file=None):
+        reads.append(("lessons", file))
+        # The database selects the lessons of one file (``test_lesson_rows``).
+        return [
+            row
+            for row in rows
+            if file is None
+            or any(stamp.get("file") == file for stamp in row.system_metadata.get("stamps") or [])
+        ]
 
     async def fake_statement(row):
         return row.statement
 
     async def fake_summaries(dataset_id):
+        reads.append(("summaries", None))
         return [SimpleNamespace(system_metadata=summary) for summary in summaries]
 
     monkeypatch.setattr(lessons, "lesson_rows", fake_rows)
     monkeypatch.setattr(lessons, "read_statement", fake_statement)
     monkeypatch.setattr(lessons, "summary_rows", fake_summaries)
+    return reads
 
 
 def _patch_updates(monkeypatch, rows):
@@ -256,6 +269,79 @@ async def test_lessons_can_be_read_for_one_file_and_limited(monkeypatch):
     assert [lesson["statement"] for lesson in answer["lessons"]] == ["Use D.", "Use C."]
     # SDK-2027: the start of a session shows the project's count next to the ten lessons.
     assert answer["total_lessons"] == 4
+
+
+@pytest.mark.asyncio
+async def test_the_answer_names_the_files_that_have_a_stamped_lesson(monkeypatch):
+    """A client with this list asks for the lessons of no other file."""
+    stamps_of_two_files = [
+        {"kind": "symbol", "id": "1", "name": "send_batch", "file": "src/queue.py"},
+        {"kind": "file", "file": "README.md"},
+        # A name enola found several times is stamped without a file.
+        {"kind": "symbol", "name": "retry"},
+    ]
+    rows = [
+        _lesson("Use A.", use_count=3, stamps=stamps_of_two_files),
+        _lesson("Use B.", stamps=[{"kind": "file", "file": "README.md"}]),
+        _lesson("Use C."),
+        _lesson("Use D.", gate_status=GATE_FAILED, stamps=[{"kind": "file", "file": "old.py"}]),
+        _lesson("Use E.", project=OTHER_PROJECT, stamps=[{"kind": "file", "file": "docs.py"}]),
+    ]
+    _patch_rows(monkeypatch, rows)
+
+    async def no_distances(dataset, query):
+        return {}
+
+    monkeypatch.setattr(lessons, "lesson_distances", no_distances)
+
+    own_files = ["README.md", "src/queue.py"]
+    assert (await read_lessons(DATASET, PROJECT))["stamped_files"] == own_files
+    # The list is of the whole project: no limit, query or distance narrows it.
+    for options in (
+        {"limit": 1},
+        {"query": "q"},
+        {"query": "q", "projects": "others"},
+        {"query": "q", "max_distance": 0.1},
+    ):
+        answer = await read_lessons(DATASET, PROJECT, **options)
+        assert answer["stamped_files"] == own_files, options
+    with_failed = await read_lessons(DATASET, PROJECT, include_failed=True)
+    assert with_failed["stamped_files"] == ["README.md", "old.py", "src/queue.py"]
+    assert (await read_lessons(DATASET, OTHER_PROJECT))["stamped_files"] == ["docs.py"]
+    assert (await read_lessons(DATASET, []))["stamped_files"] == []
+
+    # Every named file, and no other, returns a lesson when asked for.
+    for file in (*own_files, "old.py", "docs.py", "src/worker.py"):
+        answer = await read_lessons(DATASET, PROJECT, file=file)
+        assert bool(answer["lessons"]) == (file in own_files), file
+
+
+@pytest.mark.asyncio
+async def test_a_file_request_reads_only_the_lessons_of_that_file(monkeypatch):
+    """The first read of each file asks, so the request reads no other lesson and no
+    to-do summary, and does not name the stamped files."""
+    summary = {
+        "summary_type": "session_summary",
+        "session_id": "s-1",
+        "updated_at": "2026-12-01T10:00:00+00:00",
+        "project_node_sets": PROJECT,
+        "opened_items": [{"id": "a", "text": "Add a retry test", "git_branch": "main"}],
+        "closed_items": [],
+    }
+    rows = [_lesson("Use A.", stamps=[{"kind": "file", "file": "queue.py"}]), _lesson("Use B.")]
+    reads = _patch_rows(monkeypatch, rows, summaries=[summary])
+
+    answer = await read_lessons(DATASET, PROJECT, file="queue.py")
+
+    assert reads == [("lessons", "queue.py")]
+    assert [lesson["statement"] for lesson in answer["lessons"]] == ["Use A."]
+    assert answer["total_lessons"] == 1
+    assert "stamped_files" not in answer and answer["todo_items"] == []
+
+    reads.clear()
+    answer = await read_lessons(DATASET, PROJECT)
+    assert reads == [("lessons", None), ("summaries", None)]
+    assert answer["stamped_files"] == ["queue.py"] and len(answer["todo_items"]) == 1
 
 
 @pytest.mark.asyncio

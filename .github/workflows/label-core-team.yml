@@ -1,8 +1,13 @@
 name: Label PRs from core team
 
+# Turned off for PRs (SDK-2208): every run since 8 Dec 2026 ended in
+# startup_failure, which left a red check on each PR. Nothing reads the label;
+# test_suites.yml reads .github/core-team.txt itself. Restore the trigger below
+# once the startup failure is fixed.
+#   pull_request_target:
+#     types: [opened, reopened, synchronize, ready_for_review, edited]
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, edited]
+  workflow_dispatch:
 
 # pull_request_target runs in the context of the base branch with a token that
 # can write to the repository, so nothing is checked out or executed from the
@@ -16,7 +21,8 @@ permissions:
 
 jobs:
   label-core-team:
-    if: ${{ !github.event.pull_request.draft }}
+    # A manual run has no pull request to label, so it does nothing.
+    if: ${{ github.event_name == 'pull_request_target' && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

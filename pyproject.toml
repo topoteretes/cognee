@@ -1,7 +1,7 @@
 [project]
 name = "cognee"
 
-version = "1.6.13"
+version = "1.6.17"
 description = "Cognee - is a library for enriching LLM context with a semantic layer for better understanding and reasoning."
 authors = [
     { name = "Vasilije Markovic" },
@@ -144,7 +144,7 @@ dependencies = [
     "datamodel-code-generator>=0.56.0",
     # Enola powers the built-in deterministic code-graph route. Keep this pinned:
     # its snapshot contract and known answers are validated by test_code_graph_e2e.py.
-    "enola-cli==0.5.4",
+    "enola-cli==0.5.9",
     # dlt powers database, CSV and Google Drive/Gmail ingestion.
     "dlt[sqlalchemy]>=1.9.0,<1.31",
     # dlt's filesystem read_csv reader requires pandas but does not declare it
@@ -258,9 +258,9 @@ dev = [
     "instructor>=1.9.1,<1.15.3",
     # The Azure Blob Storage unit tests and type checks import adlfs and azure-core.
     "cognee[azure]",
-    "pytest>=7.4.0,<8",
+    "pytest>=8.2,<9",
     "pytest-cov>=6.1.1,<7.0.0",
-    "pytest-asyncio>=0.21.1,<0.22",
+    "pytest-asyncio>=0.26,<0.27",
     "pytest-timeout>=2.3.1,<3",
     "pytest-split>=0.11.0,<0.12",
     "coverage>=7.3.2,<8",
@@ -303,9 +303,14 @@ docling-full = ["docling>=2.116,<3", "transformers>=4.55"]
 # Recommended for GLiNER users (torch from PyPI: the CUDA build on Linux). Without it, the
 # first GLiNER cognify installs this same list itself (gliner_demo/install.py reads it from
 # cognee's metadata), taking torch from the PyTorch CPU index. torch is listed explicitly
-# for that (gliner2[local] requires the same range). protobuf + sentencepiece are needed
+# for that (gliner2[local] itself allows torch<3). protobuf + sentencepiece are needed
 # by the DeBERTa tokenizer fallback.
-gliner = ["gliner2[local]>=2.0.0,<3", "torch>=2.1,<3", "protobuf>=5.29.6", "sentencepiece>=0.2.0"]
+# torch<2.16: torch 2.16 removed torch.jit.script, which transformers 4.x still calls when
+# it imports DeBERTa-v2, the encoder of the GLiNER model, so the model fails to load
+# ("Could not find DebertaV2Model"). Core holds transformers at 4.x through its
+# huggingface-hub and tokenizers ranges; raise this bound together with a move to
+# transformers 5.
+gliner = ["gliner2[local]>=2.0.0,<3", "torch>=2.1,<2.16", "protobuf>=5.29.6", "sentencepiece>=0.2.0"]
 # Remote GLiNER worker transports (COGNEE_GLINER_TRANSPORT, gliner_demo/remote). HTTP needs
 # no extra (httpx is a core dependency); neither needs torch or gliner2.
 gliner-remote-grpc = ["grpcio>=1.60,<2", "protobuf>=5.29.6"]
@@ -482,8 +487,8 @@ exclude = ["cognee/infrastructure/llm/structured_output_framework/baml/baml_clie
 [dependency-groups]
 dev = [
     "httpx>=0.28.1",
-    "pytest>=7.4.4",
-    "pytest-asyncio>=0.21.2",
+    "pytest>=8.2",
+    "pytest-asyncio>=0.26",
     "pytest-timeout>=2.3.1",
     "pytest-split>=0.11.0,<0.12",
     "ruff>=0.13.1",

@@ -25,13 +25,14 @@ evidence rows yet; conflict review also writes ``conflict_*`` links and Entity
 descriptions without evidence. ``evidence_kind`` is the hook for adding it.
 """
 
-from .cleanup import delete_edge_evidence
+from .cleanup import delete_documents_evidence, delete_edge_evidence
 from .config import ProvenanceConfig, get_provenance_config
 from .models import ProvenanceEdgeEvidence
 
 __all__ = [
     "ProvenanceConfig",
     "ProvenanceEdgeEvidence",
+    "delete_documents_evidence",
     "delete_edge_evidence",
     "get_provenance_config",
 ]

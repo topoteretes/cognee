@@ -11,7 +11,6 @@ import json
 import subprocess
 import sys
 from copy import deepcopy
-from functools import partial
 
 import dlt
 import fake_onenote
@@ -28,8 +27,8 @@ from fake_onenote import (
     structures,
     sync,
 )
+from fake_sleep import patch_sleep
 
-from cognee.tasks.ingestion import dlt_utils
 from cognee.tasks.ingestion.connectors import onenote_source
 from cognee.tasks.ingestion.connectors.onenote import OneNoteError
 
@@ -48,15 +47,6 @@ def pipeline(tmp_path):
         dataset_name="notes",
         pipelines_dir=str(tmp_path / "state"),
     )
-
-
-@pytest.fixture
-def retry_delays(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    delays: list[float] = []
-    monkeypatch.setattr(
-        dlt_utils, "with_retries", partial(dlt_utils.with_retries, sleep=delays.append)
-    )
-    return delays
 
 
 def test_initial_selection_html_and_unchanged_replay(pipeline):
@@ -990,10 +980,12 @@ def test_page_listed_nowhere_but_resolving_in_the_same_notebook_stops_the_run(pi
     ("status", "code"), [(403, "40003"), (500, "5000"), (404, "20102"), (404, "unknown")]
 )
 @pytest.mark.parametrize("container_path", ["sections/s-a/pages", "notebooks/a/sections"])
-@pytest.mark.usefixtures("retry_delays")
 def test_container_listing_errors_other_than_20113_are_never_no_children(
-    pipeline, first_sync, status, code, container_path
+    pipeline, monkeypatch, first_sync, status, code, container_path
 ):
+    from cognee.tasks.ingestion.connectors import onenote
+
+    patch_sleep(monkeypatch, lambda _: None)
     graph = Graph()
     if not first_sync:
         (table,) = sync(pipeline, graph)
@@ -1039,8 +1031,9 @@ def _chain(error):
 
 
 @pytest.mark.parametrize("stage", ["request", "retry", "publication"])
-@pytest.mark.usefixtures("retry_delays")
-def test_check_active_failure_reaches_the_host_unchanged(pipeline, stage):
+def test_check_active_failure_reaches_the_host_unchanged(pipeline, monkeypatch, stage):
+    from cognee.tasks.ingestion.connectors import onenote
+
     graph = Graph()
     (table,) = sync(pipeline, graph)
     before = rows(pipeline, table)
@@ -1049,6 +1042,7 @@ def test_check_active_failure_reaches_the_host_unchanged(pipeline, stage):
     cancelled = MyCancelled("connection revoked")
     attempts = []
     original = graph.handle
+    patch_sleep(monkeypatch, lambda _: None)
 
     def handler(request):
         attempts.append(request)
@@ -1240,8 +1234,10 @@ def test_page_without_a_web_link_syncs_with_an_empty_url(pipeline):
         assert cursor.fetchall() == [("",)]
 
 
-@pytest.mark.usefixtures("retry_delays")
-def test_rate_limit_and_budget_stop_the_run_with_their_own_counts(pipeline):
+def test_rate_limit_and_budget_stop_the_run_with_their_own_counts(pipeline, monkeypatch):
+    from cognee.tasks.ingestion.connectors import onenote
+
+    patch_sleep(monkeypatch, lambda _: None)
     graph = Graph()
     original = graph.handle
     graph.handle = lambda request: httpx.Response(429, json={"error": {"code": "10001"}})
@@ -1254,7 +1250,11 @@ def test_rate_limit_and_budget_stop_the_run_with_their_own_counts(pipeline):
     assert graph.last_stats["failed_rate_limit"] == 0
 
 
-def test_retry_after_beyond_the_wait_budget_counts_as_a_rate_limit(pipeline, retry_delays):
+def test_retry_after_beyond_the_wait_budget_counts_as_a_rate_limit(pipeline, monkeypatch):
+    from cognee.tasks.ingestion.connectors import onenote
+
+    delays = []
+    patch_sleep(monkeypatch, delays.append)
     graph = Graph()
     graph.handle = lambda request: httpx.Response(
         429, headers={"Retry-After": "999"}, json={"error": {"code": "10001"}}
@@ -1263,7 +1263,7 @@ def test_retry_after_beyond_the_wait_budget_counts_as_a_rate_limit(pipeline, ret
     assert graph.last_stats["failed"] == 1
     assert graph.last_stats["failed_rate_limit"] == 1
     assert graph.last_stats["failed_budget"] == 0
-    assert retry_delays == []
+    assert delays == []
 
 
 def test_an_unchanged_page_is_counted_as_skipped(pipeline):
@@ -1458,23 +1458,31 @@ def test_next_link_pagination_is_followed_and_keeps_the_ordering(pipeline):
 
 
 def test_a_server_error_exhausts_five_attempts_without_counting_as_a_rate_limit(
-    pipeline, retry_delays
+    pipeline, monkeypatch
 ):
+    from cognee.tasks.ingestion.connectors import onenote
+
+    delays = []
+    patch_sleep(monkeypatch, delays.append)
     graph = Graph()
     graph.script("notebooks", *[(500, {})] * 5)
     sync(pipeline, graph)
     assert graph.last_stats["failed"] == 1
     assert graph.last_stats["failed_rate_limit"] == 0
     assert graph.last_stats["requests"] == 5
-    assert retry_delays == [1, 2, 4, 8]
+    assert delays == [1, 2, 4, 8]
 
 
-def test_a_throttled_request_waits_for_retry_after_and_the_run_completes(pipeline, retry_delays):
+def test_a_throttled_request_waits_for_retry_after_and_the_run_completes(pipeline, monkeypatch):
+    from cognee.tasks.ingestion.connectors import onenote
+
+    delays = []
+    patch_sleep(monkeypatch, delays.append)
     graph = Graph()
     graph.script("notebooks", (429, {"Retry-After": "3"}), (503, {"Retry-After": "1"}))
     (table,) = sync(pipeline, graph)
     assert (graph.last_stats["complete"], graph.last_stats["failed"]) == (1, 0)
-    assert retry_delays == [3, 1]
+    assert delays == [3, 1]
     assert len(rows(pipeline, table)) == 1
 
 
@@ -1646,12 +1654,16 @@ def test_a_page_that_is_listed_again_leaves_the_unresolved_queue(pipeline):
     assert graph.last_stats["unresolved"] == 0
 
 
-def test_the_retry_wait_budget_is_one_budget_for_the_whole_sync(pipeline, retry_delays):
+def test_the_retry_wait_budget_is_one_budget_for_the_whole_sync(pipeline, monkeypatch):
+    from cognee.tasks.ingestion.connectors import onenote
+
+    delays = []
+    patch_sleep(monkeypatch, delays.append)
     graph = Graph()
     graph.script("notebooks", (429, {"Retry-After": "40"}))
     graph.script("notebooks/a/sections", (429, {"Retry-After": "40"}))
     (table,) = sync(pipeline, graph)
-    assert retry_delays == [40]
+    assert delays == [40]
     assert graph.last_stats["failed_rate_limit"] == 1
     assert (graph.last_stats["failed"], graph.last_stats["complete"]) == (1, 0)
     assert rows(pipeline, table) == []
