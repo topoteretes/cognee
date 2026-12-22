@@ -1,6 +1,6 @@
 ---
 name: cognee-release-deps
-description: Refresh the root Cognee Python SDK lockfile before a release, test compatible upgrades across supported Python versions, and prepare a PR to dev. Use for release dependency sweeps and lockfile rehearsals.
+description: Review and widen the Cognee SDK's pyproject.toml dependency limits before a release, rebuild uv.lock, test new and older versions, and prepare a PR to dev. Use for dependency updates, upper-bound reviews and release rehearsals.
 ---
 
 # Refresh Cognee release dependencies
@@ -10,19 +10,48 @@ Work from a clean branch of current `origin/dev` in a separate worktree. Follow
 existing refresh PR first. Scope the refresh to the root SDK. The MCP server,
 connectors and integrations have their own locks and release schedules.
 
-## Rebuild
+## Review the public dependency ranges first
 
-Keep `pyproject.toml` unchanged. Respect Python markers, extras, security
-exclusions and upper bounds. A newer lock must still allow consumers to
-install older compatible versions. Use the repository's PyPI settings in a
-clean environment without secrets, resolver overrides or a local `.env`.
+Start with the root `pyproject.toml`. Use the repository's PyPI settings in
+a clean environment without secrets, resolver overrides or a local `.env`.
+Read `requires-python` and pass every supported minor to the inventory.
+
+```sh
+uv run --no-project --python 3.12 --exclude-newer '2 days' --with packaging \
+  python .agents/skills/cognee-release-deps/scripts/list_bound_updates.py \
+  3.10 3.11 3.12 3.13 3.14
+```
+
+The report probes stable releases for the host platform without resolving
+transitive dependencies. The Release Test Workflow includes the Linux report
+in its job summary. Reported candidates alone do not fail the job. Review
+other OS markers, exact pins, duplicate
+requirements across extras and `tool.uv.constraint-dependencies` separately.
+Check comments, git history, upstream changes and Cognee call sites for each
+blocked upgrade. Group coupled packages such as RDFLib and OWL-RL.
+
+1. Widen the relevant upper bounds in `project.dependencies` and
+   `project.optional-dependencies` in small groups. Keep existing minimums,
+   exclusions, markers, extras, Python support and intentional pins. A major
+   release or a 0.x minor needs explicit API and behavior checks.
+2. Resolve each group with `uv lock --upgrade-package NAME` for each member,
+   check age, then test the feature with the extra installed. Verify the
+   actual version used. A resolver can silently select the old version.
+3. If the newest release fails, test earlier eligible releases down to the
+   previous range. Record the first failure and keep the highest passing line.
+   Defer migrations to a separate change. Only tighten a public range for a
+   reproduced incompatibility, in the affected extra where possible.
+4. Rerun the inventory. Explain every remaining blocker. If no widening is
+   safe, report the evidence before proposing any lock-only refresh.
+
+## Rebuild the root lock after editing the ranges
 
 ```sh
 set -e
 uv lock --upgrade --resolution highest
 uv run --no-project --python 3.12 python scripts/check_dependency_age.py
 uv lock --check
-git diff --exit-code origin/dev -- pyproject.toml
+git diff origin/dev -- pyproject.toml
 ```
 
 `--upgrade` re-resolves the full graph. Review the resolver output and the diff
@@ -44,7 +73,15 @@ Python versions. Investigate new findings even if the total falls. If a fix
 requires a newer Python, keep the compatible version on the older interpreter
 and verify the newer branches still upgrade. Report remaining advisories.
 
-## Test the candidate
+## Test installed packages and the lock
+
+Build a wheel with `uv build --wheel --exclude-newer '2 days'`. Install that
+wheel in a clean environment with the changed extras and
+`uv pip install --exclude-newer '2 days'`. Repeat in a separate environment
+with the previous direct versions from dev as constraints, including on
+Python 3.10. Run `uv pip check` and the same feature tests in both. Include
+pytest plugin startup with the CI extras. Verify the wheel's `Requires-Dist`
+metadata preserves older versions and admits the newly tested ones.
 
 Run from the repository root. Use separate environments for each supported
 minor. Match the range in `requires-python` and the license matrix in
@@ -60,6 +97,7 @@ for version in 3.10 3.11 3.12 3.13 3.14; do
     uv sync --locked --python "$version" --all-extras --dry-run
     "$UV_PROJECT_ENVIRONMENT/bin/python" -m pytest -q \
       cognee/tests/unit/ci/test_dependency_age.py \
+      cognee/tests/unit/ci/test_dependency_bounds.py \
       cognee/tests/integration/infrastructure/llm/test_openai_compatible_client_timeout.py
   )
 done
@@ -82,7 +120,7 @@ adapters and keyless end-to-end paths, including real SDK clients only in
 integration or end-to-end tests. Compare failures with the same command on
 unchanged dev. A dry run checks resolution only.
 
-For a regression, isolate the responsible update. Use
+For a lock-specific regression, isolate the responsible update. Use
 `uv lock --upgrade-package 'name==verified-version'` to select the newest
 passing release in the lock alone. Recheck age, compatibility and the failed
 path. Record what failed and why the version was held back. Do not mask
@@ -93,7 +131,8 @@ failures, raise minimums, or silently disable an extra to make the tests pass.
 Skip empty or timestamp-only churn. For a rehearsal, report the diff and
 stop before publishing. When a PR is requested and the candidate passes local
 checks, push the signed-off branch and open one PR targeting `dev`. Include
-the dependency changes, holds, actual tests and any remaining CI coverage.
+the old and new public ranges, selected versions by Python, deferred upgrades,
+lockfile changes, actual tests and any remaining CI coverage.
 Verify the PR base, head and CI results. Investigate failures before calling
 it release-ready. A lock-only hold protects locked installs. Flag any
 incompatibility still possible for PyPI users separately. Leave merging and

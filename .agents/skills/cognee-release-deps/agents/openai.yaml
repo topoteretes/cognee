@@ -1,4 +1,4 @@
 interface:
   display_name: "Cognee Release Dependencies"
-  short_description: "Refresh and validate the Cognee SDK release lockfile"
-  default_prompt: "Use $cognee-release-deps to refresh the SDK lockfile and open a PR against dev after the checks pass."
+  short_description: "Widen tested SDK dependency limits and refresh uv.lock"
+  default_prompt: "Use $cognee-release-deps to widen compatible upper bounds in pyproject.toml, rebuild uv.lock, test older and newer dependencies, and open a PR against dev after checks pass."

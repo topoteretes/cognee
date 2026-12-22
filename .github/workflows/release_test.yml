@@ -34,8 +34,8 @@ concurrency:
 
 jobs:
 
-  sdk-lockfile:
-    name: Check SDK release dependency age
+  sdk-dependencies:
+    name: Review SDK dependency limits and check lockfile age
     if: github.event_name == 'pull_request' || inputs.cognee_version == 'local'
     runs-on: ubuntu-22.04
     steps:
@@ -45,6 +45,18 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10.2.0
       - run: uv run --no-project --python 3.12 python scripts/check_dependency_age.py
       - run: uv lock --check
+      - name: Report releases outside pyproject.toml limits
+        run: |
+          uv run --no-project --python 3.12 --exclude-newer '2 days' --with packaging \
+            python .agents/skills/cognee-release-deps/scripts/list_bound_updates.py \
+            3.10 3.11 3.12 3.13 3.14 > "$RUNNER_TEMP/sdk-bounds.txt"
+          {
+            echo '### SDK dependency limits'
+            echo 'Review these candidates with the cognee-release-deps skill before widening a range.'
+            echo 'These are direct dependency probes on Linux. Compatibility still requires testing.'
+            echo
+            sed 's/^/    /' "$RUNNER_TEMP/sdk-bounds.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   locomo-benchmark:
     name: LoCoMo release benchmark
