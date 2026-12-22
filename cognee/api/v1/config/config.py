@@ -562,9 +562,9 @@ class config:
             embedding_rate_limit_interval, embedding_encoding_format,
             huggingface_tokenizer. embedding_max_concurrent_requests of 0 means no
             cap; a negative value raises ValueError. The older
-            embedding_max_concurrent_data_points counts data points in flight and is
-            translated into a request cap of that many data points, unless
-            embedding_max_concurrent_requests is set, now or earlier.
+            embedding_max_concurrent_data_points sets a budget for texts in flight,
+            even when explicitly set to 150. An explicit embedding_max_concurrent_requests
+            takes precedence regardless of the order in which they are set.
 
         Example
         -------
@@ -586,7 +586,15 @@ class config:
         normalized_config = dict(config_dict)
         if "embedding_dimensions" in normalized_config:
             config.set_embedding_dimensions(normalized_config.pop("embedding_dimensions"))
-        config._update_config(get_embedding_config(), normalized_config)
+        embedding_config = get_embedding_config()
+        data_points_key = "embedding_max_concurrent_data_points"
+        if data_points_key in normalized_config:
+            # Normal assignment records an explicit 150 in model_fields_set. The
+            # generic updater bypasses Pydantic's field tracking.
+            embedding_config.embedding_max_concurrent_data_points = _coerce_int(
+                normalized_config.pop(data_points_key), data_points_key
+            )
+        config._update_config(embedding_config, normalized_config)
 
     @staticmethod
     def set_vector_db_provider(vector_db_provider: str):

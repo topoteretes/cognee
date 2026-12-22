@@ -206,9 +206,8 @@ class EmbeddingConfig(BaseSettings):
     # shared by every caller; 0 means no cap. Holds only an explicit value: unset,
     # effective_max_concurrent_requests works the default out per request.
     embedding_max_concurrent_requests: int | None = Field(default=None, ge=0)
-    # The old per-storage-step bound on data points in flight, still set by existing
-    # deployments; a value other than its default sets the request cap to that many
-    # data points in requests (cap_from_max_concurrent_data_points).
+    # Keep the legacy default for callers that read the field. Only an explicitly
+    # configured value, including 150, sets a request cap.
     embedding_max_concurrent_data_points: int = Field(
         default=LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS, ge=1
     )
@@ -349,18 +348,18 @@ def resolve_embedding_defaults(config, llm_config) -> tuple[str | None, str | No
 def effective_max_concurrent_requests(config, llm_config) -> int:
     """The embedding request cap in force now; 0 means no cap.
 
-    An explicit EMBEDDING_MAX_CONCURRENT_REQUESTS wins. Next, an
-    EMBEDDING_MAX_CONCURRENT_DATA_POINTS a deployment changed sets the cap as data
-    points in flight, divided by the request size. Otherwise the default comes from
+    An explicit EMBEDDING_MAX_CONCURRENT_REQUESTS wins. Otherwise, divide an explicit
+    EMBEDDING_MAX_CONCURRENT_DATA_POINTS by the request size. If neither is set, use
     the provider and model the engine runs with (the keyless fastembed default
     included). Worked out per request, so a provider switched through the
     configuration API gets its own default.
     """
     if config.embedding_max_concurrent_requests is not None:
         return config.embedding_max_concurrent_requests
-    data_points = config.embedding_max_concurrent_data_points
-    if data_points != LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS:
-        return cap_from_max_concurrent_data_points(data_points, _request_size(config))
+    if "embedding_max_concurrent_data_points" in config.model_fields_set:
+        return cap_from_max_concurrent_data_points(
+            config.embedding_max_concurrent_data_points, _request_size(config)
+        )
     provider, model = resolve_embedding_names(config, llm_config)
     return default_max_concurrent_requests(provider, model)
 
