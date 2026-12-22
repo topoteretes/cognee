@@ -22,9 +22,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
   [topoteretes/cognee](https://github.com/topoteretes/cognee); earlier history is in
   `integrations/hermes-agent` of topoteretes/cognee-integrations. The PyPI package name,
   the entry points and `cognee-hermes-install` are unchanged.
-- **Local mode installs cognee 1.6.17** (was 1.6.6, SDK-2152). A runtime installed for 1.6.6
+- **Local mode installs cognee 1.6.18** (was 1.6.6, SDK-2152). A runtime installed for 1.6.6
   keeps local mode off until `hermes cognee install-runtime` upgrades it, and
-  `hermes cognee status` shows it as outdated. Embedded mode now needs cognee 1.6.17 or newer
+  `hermes cognee status` shows it as outdated. Embedded mode now needs cognee 1.6.18 or newer
   in Hermes's own environment. Without an LLM key, cognee now embeds with
   `perplexity-ai/pplx-embed-v1-0.6b` (about 710 MB, downloaded on first use) instead of
   bge-small (67 MB), and re-embeds the datasets bge-small built once, when the server starts
@@ -33,7 +33,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
   database with the Claude Code, Codex, Cursor, Antigravity and OpenClaw plugins. Once cognee
   1.6.17 has migrated it, an older cognee cannot start on it (Alembic reports
   `Can't locate revision`).
-- **Long texts are split into smaller chunks.** With `chunk_size` unset, cognee 1.6.17 splits
+- **Long texts are split into smaller chunks.** With `chunk_size` unset, cognee splits since 1.6.17
   what `cognee_remember` stores at 2048 tokens (4096 before), so a text longer than that can
   take more LLM calls. Set `chunk_size` (`COGNEE_CHUNK_SIZE`) to 4096 for the earlier size.
 - **`hermes cognee index-repo` needs two server settings from cognee 1.6.13 on.** Left unset, cognee
