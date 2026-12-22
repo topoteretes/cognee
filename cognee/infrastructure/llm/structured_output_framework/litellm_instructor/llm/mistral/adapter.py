@@ -79,9 +79,16 @@ class MistralAdapter(GenericAPIAdapter):
 
         self.instructor_mode = instructor_mode if instructor_mode else self.default_instructor_mode
 
+        # LiteLLM returns OpenAI-shaped responses. Translate Mistral's legacy modes
+        # to the corresponding modes registered for that response format.
+        mode = instructor.Mode(self.instructor_mode)
+        mode = {
+            instructor.Mode.MISTRAL_TOOLS: instructor.Mode.TOOLS,
+            instructor.Mode.MISTRAL_STRUCTURED_OUTPUTS: instructor.Mode.JSON_SCHEMA,
+        }.get(mode, mode)
         self.aclient = instructor.from_litellm(
             litellm.acompletion,
-            mode=instructor.Mode(self.instructor_mode),
+            mode=mode,
             api_key=get_llm_config().llm_api_key,
         )
         self.mistral_client = Mistral(api_key=self.api_key)

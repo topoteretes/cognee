@@ -9,7 +9,6 @@ import importlib
 import sys
 from types import ModuleType
 
-import instructor
 import litellm
 import pytest
 from pydantic import BaseModel
@@ -24,8 +23,7 @@ class Person(BaseModel):
 
 
 def _import_adapter_module(monkeypatch):
-    # The mistral extra is not installed in every test environment, and the adapter
-    # only needs the Mistral client class at import time.
+    # The Mistral SDK client is only used for transcription in this adapter.
     try:
         importlib.import_module("mistralai")
     except ImportError:
@@ -37,11 +35,17 @@ def _import_adapter_module(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_structured_output_returns_the_parsed_model(monkeypatch):
+@pytest.mark.parametrize("instructor_mode", [None, "mistral_tools", "mistral_structured_outputs"])
+async def test_structured_output_returns_the_parsed_model(monkeypatch, instructor_mode):
     adapter_module = _import_adapter_module(monkeypatch)
     adapter_class = adapter_module.MistralAdapter
 
     async def fake_acompletion(**kwargs):
+        if instructor_mode == "mistral_structured_outputs":
+            assert kwargs["response_format"]["type"] == "json_schema"
+            return litellm.ModelResponse(
+                choices=[{"message": {"role": "assistant", "content": '{"name": "Ada"}'}}]
+            )
         # What a Mistral tool call comes back as through litellm.
         return litellm.ModelResponse(
             choices=[
@@ -62,11 +66,12 @@ async def test_structured_output_returns_the_parsed_model(monkeypatch):
             ]
         )
 
-    adapter = object.__new__(adapter_class)
-    adapter.model = "mistral/mistral-large-latest"
-    adapter.llm_args = {}
-    adapter.aclient = instructor.from_litellm(
-        fake_acompletion, mode=instructor.Mode(adapter_class.default_instructor_mode)
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    adapter = adapter_class(
+        api_key="test-key",
+        model="mistral/mistral-large-latest",
+        max_completion_tokens=1024,
+        instructor_mode=instructor_mode,
     )
 
     result = await adapter.acreate_structured_output(
