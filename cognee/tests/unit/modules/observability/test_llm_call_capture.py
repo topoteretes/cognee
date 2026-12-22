@@ -345,21 +345,64 @@ def test_metadata_only_capture_skips_the_scrubber(capture_env, monkeypatch):
 
 
 @pytest.mark.usefixtures("presidio_spacy_model")
-def test_serialization_failure_does_not_discard_later_records(capture_env):
+def test_a_scrub_failure_does_not_discard_later_records(capture_env, monkeypatch):
     directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
+    real_scrub = llm_calls.scrub_llm_call_content
+    calls = []
 
-    class BrokenOutput:
-        def __str__(self):
+    def scrub_failing_first(*args):
+        calls.append(args)
+        if len(calls) == 1:
             raise RuntimeError("casey.sample@example.com")
+        return real_scrub(*args)
 
-    _capture(output=BrokenOutput())
+    monkeypatch.setattr(llm_calls, "scrub_llm_call_content", scrub_failing_first)
+    _capture()
     _capture()
 
-    assert flush_llm_call_capture() is False
-    [path] = directory.glob("llm_calls-*.jsonl")
-    [line] = path.read_text().splitlines()
-    assert json.loads(line)["content_scrubbed"] is True
-    assert "casey.sample" not in line
+    first, second = _records(directory)
+    assert first["content_included"] is False and first["text_input"] is None
+    assert second["content_scrubbed"] is True
+    assert "casey.sample" not in json.dumps([first, second])
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_output_is_recorded_as_it_was_when_the_call_returned(capture_env):
+    from pydantic import BaseModel
+
+    class Answer(BaseModel):
+        text: str
+
+    directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
+    answer = Answer(text="polonium")
+    release = threading.Event()
+    llm_calls._get_writer(str(directory)).put_deferred(lambda: release.wait(5) and "{}")
+
+    _capture(output=answer)
+    answer.text = "changed by the caller"
+    release.set()
+
+    [_, record] = _records(directory)
+    assert json.loads(record["output"]) == {"text": "polonium"}
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_a_full_scrub_backlog_records_metadata_only(capture_env, monkeypatch):
+    monkeypatch.setattr(writer_module, "MAX_DEFERRED_RECORDS", 2)
+    directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
+    release = threading.Event()
+    writer = llm_calls._get_writer(str(directory))
+    assert writer.put_deferred(lambda: release.wait(5) and "{}")
+
+    for _ in range(3):
+        _capture()
+    release.set()
+
+    blocker, scrubbed, *metadata_only = _records(directory)
+    assert scrubbed["content_scrubbed"] is True
+    assert len(metadata_only) == 2
+    assert all(record["content_included"] is False for record in metadata_only)
+    assert all(record["text_input"] is None for record in metadata_only)
 
 
 @pytest.mark.usefixtures("presidio_spacy_model")

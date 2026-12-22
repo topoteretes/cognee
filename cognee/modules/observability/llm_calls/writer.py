@@ -18,6 +18,8 @@ from cognee.shared.logging_utils import get_logger
 logger = get_logger("llm_call_capture")
 
 _STOP = object()
+# Records waiting to be scrubbed on the writer thread; each holds its call's full content.
+MAX_DEFERRED_RECORDS = 1000
 
 
 class JsonlWriter:
@@ -31,6 +33,8 @@ class JsonlWriter:
         self._failed = False
         self._render_failed = False
         self._discarded = 0
+        self._deferred_slots = threading.BoundedSemaphore(MAX_DEFERRED_RECORDS)
+        self._deferred_rejected = 0
         self._thread = threading.Thread(
             target=self._run, name="cognee-llm-call-capture", daemon=True
         )
@@ -42,6 +46,30 @@ class JsonlWriter:
             self._discarded += 1
             return
         self._queue.put(item)
+
+    def put_deferred(self, render: Callable[[], str]) -> bool:
+        """Queue a record rendered on the writer thread.
+
+        False, with nothing queued, while ``MAX_DEFERRED_RECORDS`` are already waiting.
+        """
+        if not self._deferred_slots.acquire(blocking=False):
+            if self._deferred_rejected == 0:
+                logger.warning(
+                    "LLM call capture has %d records waiting to be scrubbed, "
+                    "recording metadata only until they are written",
+                    MAX_DEFERRED_RECORDS,
+                )
+            self._deferred_rejected += 1
+            return False
+
+        def render_and_release() -> str:
+            try:
+                return render()
+            finally:
+                self._deferred_slots.release()
+
+        self.put(render_and_release)
+        return True
 
     def flush(self, timeout: float = 5.0) -> bool:
         """Wait until every line put so far is on disk.
@@ -63,6 +91,12 @@ class JsonlWriter:
         if self._discarded:
             logger.warning(
                 "LLM call capture discarded %d records after a write error", self._discarded
+            )
+        if self._deferred_rejected:
+            logger.warning(
+                "LLM call capture recorded %d calls as metadata only because the scrub "
+                "backlog was full",
+                self._deferred_rejected,
             )
 
     def _run(self) -> None:

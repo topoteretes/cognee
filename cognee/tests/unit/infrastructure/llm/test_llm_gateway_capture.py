@@ -117,7 +117,7 @@ async def test_a_captured_knowledge_graph_keeps_no_name_in_its_ids(gateway):
     graph = KnowledgeGraph(
         nodes=[
             Node(id="john_smith", name="John Smith", type="Person", description="An engineer."),
-            Node(id="jane_doe", name="Jane Doe", type="Person", description="smith's manager."),
+            Node(id="jane_doe", name="Jane Doe", type="Person", description="Smith's manager."),
         ],
         edges=[
             Edge(

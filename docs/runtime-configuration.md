@@ -224,7 +224,9 @@ calendar words, so June Brown's alias leaves "June 2026" and "brown paper" alone
 lone surname can therefore remain. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
 and detected numeric identifiers become placeholder strings. The prompt hash and character
 counts describe the original content. If the model is missing or scrubbing fails, capture
-writes only metadata.
+writes only metadata. Scrubbing runs on the writer thread and takes up to about two seconds
+for a large extraction call; while 1000 calls wait to be scrubbed, new calls are recorded as
+metadata only and their count is logged at exit.
 
 Detection uses English names and a set of identifier patterns (emails, phone numbers, credit
 cards, US social security numbers, URLs, IP addresses) and can miss personal data. Locations

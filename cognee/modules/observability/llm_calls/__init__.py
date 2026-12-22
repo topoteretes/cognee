@@ -134,11 +134,9 @@ def capture_llm_call(
         caller = current_caller.get()
         run_id = get_parent_run_id()
         chunk_id = current_chunk_id.get()
-        include_content = config.include_content
-        scrub_content = include_content and config.scrub_content
+        output_text = _as_text(output)
 
-        def render_record() -> str:
-            output_text = _as_text(output)
+        def render_record(include_content: bool, scrub_content: bool) -> str:
             record = build_llm_call_record(
                 include_content=include_content and not scrub_content,
                 system_prompt=system_prompt,
@@ -171,8 +169,13 @@ def capture_llm_call(
                     )
             return _record_json(record)
 
-        item = render_record if scrub_content else render_record()
-        _get_writer(config.directory).put(item)
+        writer = _get_writer(config.directory)
+        if config.include_content and config.scrub_content:
+            # Scrubbing is slow, so it runs on the writer thread; a full backlog gets metadata only.
+            if not writer.put_deferred(lambda: render_record(True, True)):
+                writer.put(render_record(False, False))
+        else:
+            writer.put(render_record(config.include_content, False))
     except Exception as error:
         logger.warning(
             "LLM call capture failed, the call itself is unaffected",
