@@ -293,18 +293,24 @@ def _pidfile(port: int) -> Path:
     return _pidfile_dir() / f"{int(port)}.pid"
 
 
-def write_server_pidfile(pid: int, port: int, python: str) -> None:
+def write_server_pidfile(
+    pid: int, port: int, python: str, coding_memory: Optional[bool] = None
+) -> None:
     """Record a server ``server_bootstrap._spawn`` started; best-effort.
 
     ``install-runtime`` stops servers by these files only (see
     :func:`plugin_servers`), never by searching the process list.
+    ``coding_memory`` records whether it was started in coding mode
+    (DISTILLATION_MODE=coding). The other plugins never read this file: the
+    spawn also records the server in the shared pidfile they read
+    (``server_bootstrap.write_shared_server_record``).
     """
     try:
+        record = {"pid": int(pid), "port": int(port), "python": str(python)}
+        if coding_memory is not None:
+            record["coding_memory"] = bool(coding_memory)
         _pidfile_dir().mkdir(parents=True, exist_ok=True)
-        _pidfile(port).write_text(
-            json.dumps({"pid": int(pid), "port": int(port), "python": str(python)}),
-            encoding="utf-8",
-        )
+        _pidfile(port).write_text(json.dumps(record), encoding="utf-8")
     except (OSError, TypeError, ValueError):
         pass
 

@@ -560,6 +560,7 @@ configured dataset, recall is pinned to the new one.
 | `recap_tool` | `COGNEE_RECAP_TOOL` | `true` |
 | `update_check` | `COGNEE_UPDATE_CHECK` | `true` (CLI-only PyPI check) |
 | `update_check_interval` | `COGNEE_UPDATE_CHECK_INTERVAL` | `3600` (seconds) |
+| none (environment only) | `COGNEE_CODING_MEMORY` (`true`, `1`, `yes` or `on`: a local server this plugin starts runs in coding mode, the mode Claude Code and Codex coding memory use; see [Server settings and `.env` files](#server-settings-and-env-files)) | unset: off |
 
 > **Storage is shared, and a server is per port.** The roots above are the ones
 > every cognee agent plugin pins, so the store is the same no matter which plugin
@@ -811,6 +812,29 @@ The plugin never opens a `.env` file itself. **`~/.cognee/.env`, the file the
 Claude Code, Codex and OpenClaw plugins share, is not read by this plugin:** if
 your keys live only there, run `hermes memory setup cognee` once, or put them in
 Hermes' `.env`.
+
+**Coding mode.** All cognee plugins on a machine use one local server, and it
+keeps the mode of the session that started it. The Claude Code plugin starts it
+in coding mode by default (`DISTILLATION_MODE=coding`, `AUTO_FEEDBACK=false`),
+the Codex, Cursor and Antigravity plugins when `COGNEE_CODING_MEMORY=true`. In
+coding mode the server adds new lessons only when a session ends, and with
+`AUTO_FEEDBACK=false` it does not learn from feedback on answers, so Hermes's
+memory learns less while it runs. This plugin starts the server in coding mode
+only when `COGNEE_CODING_MEMORY` is `true` (or `1`, `yes`, `on`) in Hermes's
+environment; unset or any other value starts it in normal mode. With `true` the
+server also gets `ACCEPT_LOCAL_FILE_PATH=true`: every client that can log in to
+it can then have it read any file you can read. A server setting you set
+yourself, such as `AUTO_FEEDBACK`, still wins. The plugin records the mode
+(`coding_memory`) in its own pidfile and in
+`~/.cognee-plugin/server-<port>.pid`, where the other plugins look it up. When a
+Hermes session starts against a local server that another plugin started in
+coding mode, and Hermes did not ask for coding mode, Hermes logs a warning once
+that says so and how to change it. Hermes never reads `~/.cognee/.env`, so
+`COGNEE_CODING_MEMORY` set only there reaches the other plugins (Claude Code,
+Codex, Cursor, Antigravity) and not Hermes: for Hermes in coding mode, set it in
+Hermes's own environment too. The plugin never restarts or stops that server: it
+asks `/health` for the server's mode (cognee servers that report `modes`), and
+otherwise reads the pidfile stamp.
 
 ## Code graph: index a repository
 
