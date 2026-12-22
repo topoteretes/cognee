@@ -316,6 +316,29 @@ async def ensure_pg_database_exists(
         await engine.dispose()
 
 
+async def _database_accepts_connection(
+    db_name: str, host: str, port: int | str, username: str, password: str
+) -> bool:
+    """Whether ``db_name`` exists and this role can connect to it.
+
+    Any failure (the database is missing, or the role may not connect) answers
+    False, and the caller falls back to the maintenance database as before.
+    """
+    engine = create_async_engine(
+        _build_db_url(_validate_database_identifier(db_name), host, port, username, password),
+        connect_args=_admin_connect_args(),
+    )
+    try:
+        connection = await engine.connect()
+    except (DBAPIError, OSError):
+        return False
+    else:
+        await connection.close()
+        return True
+    finally:
+        await engine.dispose()
+
+
 async def create_pg_database_if_not_exists(
     db_name: str,
     host: str,
@@ -332,9 +355,16 @@ async def create_pg_database_if_not_exists(
     callers create the database once; Postgres releases the lock if the
     connection drops.
 
+    A database that already exists is found through its own connection first,
+    so a role that owns its database but has no CONNECT on the maintenance
+    database (as least-privilege setups such as CloudNativePG's grant) needs
+    nothing more.
+
     Returns:
         True if the database was created, False if it already existed.
     """
+    if await _database_accepts_connection(db_name, host, port, username, password):
+        return False
     engine = create_async_engine(
         _build_maintenance_url(host, port, username, password),
         connect_args=_admin_connect_args(),

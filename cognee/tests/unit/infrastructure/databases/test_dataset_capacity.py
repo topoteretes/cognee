@@ -23,6 +23,50 @@ registry = importlib.import_module(
 pipeline = importlib.import_module("cognee.modules.pipelines.operations.pipeline")
 
 
+def _missing_tenant_or(maintenance_engine):
+    """An engine factory where the database ``tenant`` does not exist yet."""
+    missing = MagicMock(
+        connect=AsyncMock(side_effect=OperationalError("connect", {}, Exception("3D000"))),
+        dispose=AsyncMock(),
+    )
+    return lambda url, **k: missing if url.database == "tenant" else maintenance_engine
+
+
+@pytest.mark.asyncio
+async def test_an_existing_database_is_found_without_the_maintenance_database(monkeypatch):
+    """A role that owns its database but may not CONNECT to 'postgres' (#7354)."""
+    own = AsyncMock()
+    own_engine = MagicMock(connect=AsyncMock(return_value=own), dispose=AsyncMock())
+    urls = []
+
+    def factory(url, **k):
+        urls.append(url.database)
+        if url.database == "postgres":
+            raise AssertionError("the maintenance database was used")
+        return own_engine
+
+    monkeypatch.setattr(admin, "create_async_engine", factory)
+    created = await admin.create_pg_database_if_not_exists("tenant", "host", 5432, "user", "secret")
+    assert created is False
+    assert urls == ["tenant"]
+    own.close.assert_awaited_once()
+    own_engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_missing_database_is_created_through_the_maintenance_database(monkeypatch):
+    connection = AsyncMock()
+    connection.execution_options.return_value = connection
+    connection.execute.return_value = MagicMock(scalar=lambda: None)
+    engine = MagicMock(connect=AsyncMock(return_value=connection), dispose=AsyncMock())
+    monkeypatch.setattr(admin, "create_async_engine", _missing_tenant_or(engine))
+    created = await admin.create_pg_database_if_not_exists("tenant", "host", 5432, "user", "secret")
+    assert created is True
+    assert any(
+        isinstance(c.args[0], admin.CreateDatabase) for c in connection.execute.call_args_list
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "message,expected",
@@ -46,7 +90,7 @@ async def test_create_maps_only_the_observed_provider_limit(monkeypatch, message
 
     connection.execute.side_effect = execute
     engine = MagicMock(connect=AsyncMock(return_value=connection), dispose=AsyncMock())
-    monkeypatch.setattr(admin, "create_async_engine", lambda *a, **k: engine)
+    monkeypatch.setattr(admin, "create_async_engine", _missing_tenant_or(engine))
     with pytest.raises(expected) as raised:
         await admin.create_pg_database_if_not_exists("tenant", "host", 5432, "user", "secret")
     if expected is DatasetDatabaseLimitError:
