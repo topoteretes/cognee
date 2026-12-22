@@ -83,6 +83,7 @@ class AnthropicAdapter(GenericAPIAdapter):
                 base_url=endpoint or None,
                 http_client=anthropic.DefaultAsyncHttpxClient(http2=False),
             ).messages.create,
+            provider=instructor.Provider.ANTHROPIC,
             mode=instructor.Mode(self.instructor_mode),
         )
 
