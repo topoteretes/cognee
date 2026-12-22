@@ -121,6 +121,9 @@ jobs:
           print(f"\n{rows} of {len(installed) - 1} installed packages differ from uv.lock.")
           EOF
 
+      - name: Check OpenAI-compatible embeddings against a local server
+        run: .venv/bin/python ./cognee/tests/e2e/keyless/test_openai_compatible_embeddings.py
+
       - name: Restore the local models
         # GLiNER (~750 MB) and pplx-embed (~710 MB); the key names the models the
         # flow downloads, so a model change gets a fresh cache.
