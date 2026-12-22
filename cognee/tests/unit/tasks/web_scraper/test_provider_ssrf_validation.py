@@ -1,7 +1,8 @@
 """Provider-backed scraper paths drop non-public URLs before dispatch.
 
-Like the default crawler, a blocked URL is skipped with a warning instead of
-failing the whole batch. The tests below use the real validator with IP
+A blocked URL in a batch is skipped with a warning and the rest are sent. A
+batch in which every URL is blocked raises, so a refused request is not
+returned as an empty result. The tests below use the real validator with IP
 literals, which are checked without a DNS lookup, so they run offline.
 """
 
@@ -78,10 +79,12 @@ async def test_tavily_skips_private_url_and_sends_the_rest(monkeypatch, bad_url)
 
 
 @pytest.mark.asyncio
-async def test_tavily_all_blocked_returns_empty_without_importing_client(monkeypatch):
+async def test_tavily_all_blocked_raises_without_importing_client(monkeypatch):
+    """The error is the first blocked URL's; reaching the import would raise another."""
     _block_tavily_import(monkeypatch)
 
-    assert await fetching.fetch_with_tavily(PRIVATE_URLS) == {}
+    with pytest.raises(SSRFProtectionError, match=r"127\.0\.0\.1"):
+        await fetching.fetch_with_tavily(PRIVATE_URLS)
 
 
 @pytest.mark.asyncio
@@ -96,11 +99,12 @@ async def test_keenable_skips_private_url_and_fetches_the_rest(monkeypatch, bad_
 
 
 @pytest.mark.asyncio
-async def test_keenable_all_blocked_returns_empty_without_creating_client(monkeypatch):
+async def test_keenable_all_blocked_raises_without_creating_client(monkeypatch):
     client = Mock()
     monkeypatch.setattr(fetching.httpx, "AsyncClient", client)
 
-    assert await fetching.fetch_with_keenable(PRIVATE_URLS) == {}
+    with pytest.raises(SSRFProtectionError, match=r"127\.0\.0\.1"):
+        await fetching.fetch_with_keenable(PRIVATE_URLS)
     client.assert_not_called()
 
 
@@ -114,6 +118,19 @@ async def test_fetch_page_content_skips_private_url_for_keenable(monkeypatch):
     )
 
     assert result == {PUBLIC_URL: f"content of {PUBLIC_URL}"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["tavily", "keenable"])
+async def test_fetch_page_content_raises_for_a_single_blocked_url(monkeypatch, tool):
+    """One refused URL is an error for the caller, not an empty result."""
+    client = Mock()
+    monkeypatch.setattr(fetching.httpx, "AsyncClient", client)
+    _block_tavily_import(monkeypatch)
+
+    with pytest.raises(SSRFProtectionError, match="non-public"):
+        await fetching.fetch_page_content("http://127.0.0.1/", preferred_tool=tool)
+    client.assert_not_called()
 
 
 @pytest.mark.asyncio

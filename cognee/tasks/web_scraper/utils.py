@@ -27,13 +27,16 @@ async def _filter_outbound_urls(url_list: list[str]) -> list[str]:
     """Pre-flight SSRF check for provider-backed fetches; returns the URLs that may be sent.
 
     Tavily and Keenable resolve and fetch URLs on their own side, so this does not
-    pin DNS resolution; it drops URLs that are obviously non-public before they are
-    handed to a third party. Like the default crawler, a blocked URL is skipped with
-    a warning instead of failing the whole batch. Duplicate URLs are checked (and
-    returned) once, and lookups run concurrently.
+    pin DNS resolution; it keeps a URL that fails ``validate_outbound_url`` from
+    being handed to a third party: a scheme other than http(s), no host, a host
+    this machine cannot resolve, or a non-public address. A blocked URL in a batch
+    is skipped with a warning and the rest are returned. Duplicate URLs are checked
+    (and returned) once, and lookups run concurrently.
 
     Raises:
-        SSRFProtectionError: if outbound HTTP requests are disabled altogether.
+        SSRFProtectionError: if outbound HTTP requests are disabled, or if every
+            URL is blocked (the first one's error), so a refused request is not
+            returned to the caller as an empty result.
     """
     require_http_requests_allowed()
     unique_urls = list(dict.fromkeys(url_list))
@@ -42,13 +45,17 @@ async def _filter_outbound_urls(url_list: list[str]) -> list[str]:
     )
 
     allowed_urls = []
+    blocked = []
     for position, (url, outcome) in enumerate(zip(unique_urls, outcomes), start=1):
         if isinstance(outcome, SSRFProtectionError):
             logger.warning("Skipping URL %d of %d: %s", position, len(unique_urls), outcome)
+            blocked.append(outcome)
         elif isinstance(outcome, BaseException):
             raise outcome
         else:
             allowed_urls.append(url)
+    if blocked and not allowed_urls:
+        raise blocked[0]
     return allowed_urls
 
 
@@ -163,7 +170,8 @@ async def fetch_with_tavily(
             URLs that fail SSRF validation are skipped with a warning.
 
     Raises:
-        SSRFProtectionError: If outbound HTTP requests are disabled.
+        SSRFProtectionError: If outbound HTTP requests are disabled, or every URL
+            fails SSRF validation.
         ImportError: If tavily-python is not installed.
         Exception: If the Tavily API request fails.
     """
@@ -171,9 +179,6 @@ async def fetch_with_tavily(
     url_list = [urls] if isinstance(urls, str) else urls
 
     url_list = await _filter_outbound_urls(url_list)
-    if not url_list:
-        logger.warning("No URLs left to send to Tavily after SSRF validation")
-        return {}
 
     try:
         from tavily import AsyncTavilyClient
@@ -236,18 +241,15 @@ async def fetch_with_keenable(
             with a warning.
 
     Raises:
-        SSRFProtectionError: If outbound HTTP requests are disabled.
+        SSRFProtectionError: If outbound HTTP requests are disabled, or every URL
+            fails SSRF validation (Keenable is not contacted).
         Exception: If every URL that passed SSRF validation fails to fetch
-            (e.g., invalid API key). A batch in which every URL is blocked by
-            SSRF validation returns ``{}`` without contacting Keenable.
+            (e.g., invalid API key).
     """
     keenable_config = keenable_config or KeenableConfig()
     url_list = [urls] if isinstance(urls, str) else urls
 
     url_list = await _filter_outbound_urls(url_list)
-    if not url_list:
-        logger.warning("No URLs left to send to Keenable after SSRF validation")
-        return {}
 
     headers = {}
     if keenable_config.api_key:
