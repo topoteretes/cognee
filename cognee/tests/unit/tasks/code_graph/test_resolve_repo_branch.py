@@ -30,8 +30,11 @@ async def test_only_a_usable_branch_name_reaches_git_and_a_local_path_takes_none
         resolve_module.check_branch_name(branch)
 
     monkeypatch.setattr(resolve_module, "_run_git", AsyncMock())
-    with pytest.raises(resolve_module.CodeRepositoryError, match="only supported for remote"):
+    with pytest.raises(
+        resolve_module.CodeRepositoryError, match="only supported for remote"
+    ) as error:
         await resolve_module.resolve_repo_source(str(tmp_path), branch="dev")
+    assert error.value.status_code == 400
     resolve_module._run_git.assert_not_awaited()
 
 

@@ -34,6 +34,25 @@ def _resolve_existing_local_path(item: str) -> Path | None:
         return None
 
 
+def local_directory_specs(data) -> list[str]:
+    """The items of ``data`` (plain or in a DataItem) that name a local directory.
+
+    Looked up as detection does: with the server-path gate closed the disk is
+    never asked. Git remotes are skipped before any lookup.
+    """
+    from cognee.tasks.code_graph.code_repo import split_repository_spec
+    from cognee.tasks.code_graph.resolve_repo import is_remote_repo
+
+    found = []
+    for item in data if isinstance(data, list) else [data]:
+        spec, _attributes = split_repository_spec(item)
+        if isinstance(spec, (str, Path)) and not is_remote_repo(str(spec)):
+            path = _resolve_existing_local_path(str(spec))
+            if path is not None and path.is_dir():
+                found.append(str(spec))
+    return found
+
+
 async def _resolve_detected_repository(
     spec: str,
     attributes: dict,

@@ -562,8 +562,9 @@ class config:
             embedding_rate_limit_interval, embedding_encoding_format,
             huggingface_tokenizer. embedding_max_concurrent_requests of 0 means no
             cap; a negative value raises ValueError. The older
-            embedding_max_concurrent_data_points is translated into a request cap
-            unless embedding_max_concurrent_requests is set, now or earlier.
+            embedding_max_concurrent_data_points counts data points in flight and is
+            translated into a request cap of that many data points, unless
+            embedding_max_concurrent_requests is set, now or earlier.
 
         Example
         -------

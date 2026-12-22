@@ -523,11 +523,12 @@ class datasets:
         ``distance``; ``projects`` (``all``, ``own`` or ``others``),
         ``only_unstamped_from_other_projects`` and ``max_distance`` narrow a query.
         ``file`` keeps the lessons with a stamp on that file and ``limit`` returns at
-        most that many. ``checkout`` is the folder of the project's checkout on this
-        machine: when enola can read it, each lesson of the project says whether the
-        code it names changed. Requires read access and always runs locally; a
-        dataset that does not exist or that the user may not read raises
-        ``PermissionDeniedError``. The answer is described on
+        most that many. Without ``file`` the answer names the files that have a
+        stamped lesson (``stamped_files``). ``checkout`` is the folder of the
+        project's checkout on this machine: when enola can read it, each lesson of
+        the project says whether the code it names changed. Requires read access and
+        always runs locally; a dataset that does not exist or that the user may not
+        read raises ``PermissionDeniedError``. The answer is described on
         ``cognee.modules.session_distillation.lessons.read_lessons``.
         """
         from cognee.modules.session_distillation.lessons import read_lessons
