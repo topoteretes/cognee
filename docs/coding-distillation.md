@@ -229,9 +229,17 @@ writer.
 `improve(checkout=...)` names the folder of the project's checkout on the machine that
 runs the stages. When enola can read it (`cognee.tasks.code_graph.enola_serve`; a server
 reads a caller's path only with `ACCEPT_LOCAL_FILE_PATH=true`), the run is held to the
-quality gate in `cognee/modules/session_distillation/lesson_gate.py`. Without a checkout,
-or when enola cannot read it, everything in this section is off and the run is as
-described above. A caller's checkout inside cognee's own storage folders is refused.
+quality gate in `cognee/modules/session_distillation/lesson_gate.py`. Without a checkout
+everything in this section is off and the run is as described above. A caller's checkout
+inside cognee's own storage folders is refused.
+
+A run that was given a checkout stores only lessons the gate checked. When the gate cannot
+open for that checkout (the server refuses the path, or enola cannot read it), the run
+distils no session: `distill_sessions` completes with `reason: "enola_unavailable"` and no
+lessons, and `judge_stored_lessons` is skipped with the same reason. The sessions' entries
+stay undistilled, so a later run whose gate opens distils them. The session summaries (the
+to-do items) are published either way. Before SDK-2228 such a run stored its lessons
+`unjudged`, and nothing judged them afterwards.
 
 Opening the gate reads the whole checkout (its Markdown files and the words of its code,
 configuration and script files), so one `improve()` run opens it once, for every session
