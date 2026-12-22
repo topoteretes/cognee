@@ -175,7 +175,7 @@ async def add_data_points(
 
     added_nodes = {}
     added_edges = {}
-    visited_properties = {}
+    visited_objects = {}
 
     results = await asyncio.gather(
         *[
@@ -183,7 +183,7 @@ async def add_data_points(
                 data_point,
                 added_nodes=added_nodes,
                 added_edges=added_edges,
-                visited_properties=visited_properties,
+                visited_objects=visited_objects,
             )
             for data_point in data_points
         ]
