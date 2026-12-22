@@ -45,6 +45,24 @@ class agents:
     inspecting, and deleting agents, as well as registering and listing
     agent connections. Permission scoping is enforced per acting user.
 
+    The namespace covers two related concepts:
+
+    - An **agent** is a child user of the acting user, with its own API key.
+      An external agent process that authenticates with that key gets its own
+      identity and only the dataset access granted to it, instead of sharing
+      its owner's credentials.
+    - An **agent connection** is a named record of an agent session that a
+      user registers. It is stored in the registering user's configuration and
+      records the client type, memory mode, session id and datasets.
+      ``list_connections`` shows what each agent is connected to, and with a
+      ``session_id``, ``get_connection`` also returns the recent activity of
+      that session. When ``COGNEE_AGENT_MODE=true``, registered connections
+      also keep the server alive: after the first registration, it shuts down
+      once no connections remain.
+
+    A user sees the connections that the user and its child agents
+    registered. Every method uses the default user when ``user`` is omitted.
+
     Example:
         ```python
         import cognee
@@ -66,6 +84,31 @@ class agents:
         datasets: list[str | UUID] | None = None,
         user: User | None = None,
     ) -> dict:
+        """Create an agent user owned by ``user`` and return its new API key.
+
+        The agent receives read and write permission on each dataset in
+        ``datasets``, so a process using its API key works with those datasets
+        under the agent's own identity. Every dataset is resolved and checked
+        before the agent is created; a failed check leaves no agent, API key or
+        partial grant behind.
+
+        Args:
+            name: Agent name. It is lowercased and spaces become hyphens; the
+                result names the agent's email and labels its API key.
+            datasets: Dataset ids, or names of datasets owned by ``user``. A
+                dataset shared with ``user`` must be given by id. ``user``
+                needs read permission on each one.
+            user: Owner of the new agent. An agent cannot create agents.
+
+        Returns:
+            ``agent_id``, ``agent_email`` (display form ``{name}@cognee.agent``)
+            and ``agent_api_key``. ``list`` and ``get`` do not return the API key.
+
+        Raises:
+            ValueError: A dataset name matches no dataset of ``user``.
+            PermissionDeniedError: ``user`` cannot read a requested dataset,
+                or ``user`` is itself an agent.
+        """
         if user is None:
             user = await get_default_user()
 
@@ -105,6 +148,12 @@ class agents:
 
     @staticmethod
     async def list(user: User | None = None) -> list[dict]:
+        """List the agents owned by ``user``.
+
+        Returns:
+            One dict per agent with ``agent_id``, ``agent_email`` and
+            ``api_key_label``. API keys themselves are not returned.
+        """
         if user is None:
             user = await get_default_user()
 
@@ -121,6 +170,13 @@ class agents:
 
     @staticmethod
     async def get(agent_id: str | UUID, user: User | None = None) -> dict:
+        """Return one agent owned by ``user``, in the same form as ``list``.
+
+        Raises:
+            ValueError: The id is not a valid UUID.
+            EntityNotFoundError: No user has this id.
+            PermissionDeniedError: The agent belongs to another user.
+        """
         if user is None:
             user = await get_default_user()
 
@@ -141,6 +197,13 @@ class agents:
 
     @staticmethod
     async def delete(agent_id: str | UUID, user: User | None = None) -> None:
+        """Delete an agent owned by ``user``, together with its agent connections.
+
+        Raises:
+            ValueError: The id is not a valid UUID.
+            EntityNotFoundError: No user has this id.
+            PermissionDeniedError: The agent belongs to another user.
+        """
         if user is None:
             user = await get_default_user()
 
@@ -166,6 +229,42 @@ class agents:
         origin_function: str | None = None,
         metadata: dict | None = None,
     ) -> dict:
+        """Register an active agent connection for ``user``.
+
+        The connection id is derived from ``agent_session_name`` and the user
+        id. Registering the same name again updates that connection; in the
+        same process, the new ``metadata`` is merged into the earlier one.
+        With ``session_id``, an existing session record is attributed to this
+        connection unless another connection already claimed it. This
+        attribution is best-effort and never fails the registration.
+
+        Args:
+            agent_session_name: Name of the connection, unique per user. Pass
+                it to ``unregister`` and ``get_connection`` later.
+            type: Client type, such as ``"sdk"``, ``"api"``, ``"mcp"``,
+                ``"claude_code"`` or ``"codex"``. The value is free-form; a
+                client that matches none of these passes its own lowercase name.
+            memory_mode: How the agent uses memory: ``"session"`` (session
+                memory or traces only), ``"cognee"`` (the knowledge graph),
+                ``"hybrid"`` (both), ``"none"`` or ``"unknown"``.
+            session_id: Session that this connection's activity is stored in.
+                ``get_connection`` reads recent questions, answers and traces
+                from it.
+            dataset_ids: Datasets the agent uses, recorded with role
+                ``read_write``. ``user`` needs read permission on each one.
+            dataset_names: Names of datasets owned by ``user``; same permission
+                check as ``dataset_ids``.
+            source: Where the registration came from.
+            origin_function: Name of the function or tool that registered it.
+            metadata: Free-form data stored with the connection.
+
+        Returns:
+            The registered connection as a JSON-compatible dict.
+
+        Raises:
+            PermissionDeniedError: A listed dataset is not readable by ``user``
+                or cannot be found.
+        """
         if user is None:
             user = await get_default_user()
 
@@ -187,6 +286,16 @@ class agents:
 
     @staticmethod
     async def unregister(agent_session_name: str, user: User | None = None) -> int:
+        """Mark the connection that ``user`` registered under this name as inactive.
+
+        The connection record is kept, so ``get_connection`` with
+        ``agent_session_name`` still finds it. In agent mode, once the last
+        registered connection is unregistered, the server shuts down at the
+        next 60-second check.
+
+        Returns:
+            How many of ``user``'s connections remain active in this process.
+        """
         if user is None:
             user = await get_default_user()
 
@@ -205,6 +314,30 @@ class agents:
         limit: int = 50,
         offset: int = 0,
     ) -> dict:
+        """List the agent connections of ``user`` and of the agents it owns.
+
+        Connections registered in this process are merged with the ones stored
+        in user configuration, newest activity first. Connections of other
+        users stay hidden even when they use a dataset shared with ``user``.
+
+        Args:
+            agent_id: Keep only connections registered by this user id, for
+                example one agent created with ``create``.
+            range_key: Accepted for API compatibility; it does not currently
+                filter the result.
+            status_filter: Keep only connections with this status:
+                ``"active"``, ``"inactive"`` or ``"unknown"``.
+            include_sources: Also return the datasets ``user`` can read, each
+                with the ids of the listed connections that use it.
+            active_only: Leave out inactive stored connections. Set it to
+                ``False`` to include unregistered connections.
+            limit: Page size.
+            offset: Number of connections to skip.
+
+        Returns:
+            ``agents``, ``memory_sources``, ``total`` (before paging),
+            ``limit``, ``offset`` and ``has_more``, as a JSON-compatible dict.
+        """
         if user is None:
             user = await get_default_user()
 
@@ -230,6 +363,24 @@ class agents:
         user: User | None = None,
         agent_session_name: str | None = None,
     ) -> dict | None:
+        """Return one connection of ``agent_id`` with its recent session activity.
+
+        Args:
+            agent_id: User id that registered the connection, such as an agent
+                created with ``create``. Connections of users other than
+                ``user`` and its agents are not visible.
+            agent_session_name: Connection to return, including an inactive
+                one. Without it, the most recently active of the active
+                connections is used.
+
+        Returns:
+            ``agent``, ``memory_sources`` (the datasets ``user`` can read),
+            ``recent_sessions``, and up to 20 recent ``recent_qas`` and
+            ``recent_traces`` from the connection's session, as a
+            JSON-compatible dict. The session lists stay empty when the
+            connection has no ``session_id`` or the session cannot be read.
+            ``None`` when no matching connection exists.
+        """
         if user is None:
             user = await get_default_user()
 

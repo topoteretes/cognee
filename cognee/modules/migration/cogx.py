@@ -3,10 +3,27 @@
 COGX is the hub format for memory migration: importers translate external
 providers (Mem0, Zep/Graphiti, Letta, ...) into COGX records, a single loader
 ingests COGX into Cognee, and a single dumper exports Cognee datasets into a
-COGX archive that emitters can translate onward into other formats.
+COGX archive. Every source therefore shares one ingestion path: passing a
+source to ``cognee.remember`` routes its records through the loader. In
+``re-derive`` mode, text records and text digests of facts and of entities
+with descriptions go through ``add + cognify``, except for a COGX 1.0
+bundle, whose memories are cognified directly. In ``preserve`` and
+``hybrid`` modes, entities and facts are stored directly as
+graph nodes and edges without LLM calls. ``hybrid`` also cognifies the text
+records.
+
+``cognee.export(dataset, format="cogx")`` writes a COGX 1.0 bundle whose
+graph extension is written with this module's writer; ``open_archive_source``
+reads it back with ``OMPSource`` (and old 0.x archives with
+``COGXArchiveSource``), which gives backup/restore and Cognee-to-Cognee
+migration. The other export formats (pydantic, JSON, GraphML,
+Cypher) are built from the graph directly, not from COGX.
 
 An archive is a directory containing ``manifest.json`` plus one JSONL file per
 record kind. Records are Pydantic models discriminated by their ``kind`` field.
+``permissions.json``, written only on ``export(include_permissions=True)``,
+holds the dataset's owner and grants with their credentials (password
+hashes), so an archive that contains it must be handled as a secret.
 """
 
 import hashlib
@@ -384,8 +401,10 @@ class COGXRawNode(BaseModel):
     """A graph node persisted verbatim (full fidelity) when no typed mapping exists.
 
     ``properties`` is the raw node property dict, including its ``id`` and
-    ``type``. On import these are rehydrated back into DataPoint instances so
-    facts referencing them stay resolvable.
+    ``type``. On ``preserve``/``hybrid`` import these are rehydrated back into
+    DataPoint instances with their original ids, so facts referencing them stay
+    resolvable. ``re-derive`` imports drop them because they carry no standalone
+    text.
     """
 
     kind: Literal["raw_node"] = "raw_node"
@@ -566,6 +585,12 @@ class COGXArchiveWriter:
     The destination is treated as owned by the writer: any record files or
     manifest left by a previous export session are removed at init so a
     re-export never appends duplicates next to a stale manifest.
+
+    :meth:`write` stamps each typed record with its integrity ``checksum``;
+    raw nodes are written without one. Used as a context manager, the writer
+    writes ``manifest.json`` (including counts, notes and coverage) only when
+    the block exits without an exception, so an archive from a failed export
+    has no manifest.
     """
 
     def __init__(self, directory: str | Path, source_system: str = "cognee"):
@@ -682,7 +707,9 @@ def read_archive(directory: str | Path) -> Iterator[COGXRecord]:
 
     Raw graph nodes (``nodes.jsonl``) are yielded as :class:`COGXRawNode`
     records after the typed record files, so importers can restore them with
-    full fidelity.
+    full fidelity. Missing record files are skipped. Raises FileNotFoundError
+    when ``directory`` is not a directory. The manifest's COGX version is not
+    checked here; :func:`read_manifest` does that.
     """
     directory = Path(directory)
     if not directory.is_dir():
