@@ -260,7 +260,9 @@ async def add(
                            Pass extraction rules through ``preferred_loaders`` (above);
                            Tavily is configured by ``TAVILY_API_KEY``.
         branch: Deprecated: pass ``codegraph_config={"branch": ...}``. Still accepted, with a
-                ``FutureWarning``, and acts exactly as that key; passing both raises.
+                ``FutureWarning``, and acts exactly as that key, except that in-process
+                a local directory in ``data`` is read from its current checkout with a
+                warning, as before, instead of raising; passing both raises.
         reserved_run: An add run recorded as started before this call
                 (``reserve_pipeline_run``), which this call's run continues instead of
                 starting its own, under the same run id and ownership lock. ``remember()``
@@ -371,6 +373,13 @@ async def add(
     repo_branch = codegraph_config.get("branch")
 
     client = get_remote_client()
+    if repo_branch is not None:
+        from cognee.tasks.code_graph.code_repo import refuse_branch_for_local_directories
+
+        # A local directory is read from its checkout, so the branch cannot apply.
+        # Only the deprecated argument, in-process, keeps doing that, with a warning:
+        # connected, the client refused any branch until now.
+        refuse_branch_for_local_directories(data, warn_only=branch is not None and client is None)
     if client is not None:
         if reserved_run is not None:
             raise ValueError(

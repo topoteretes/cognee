@@ -215,24 +215,29 @@ def test_a_branch_in_the_config_reaches_the_sdk_call(client, route):
     assert call.kwargs["codegraph_config"] == config
 
 
-def test_a_branch_for_a_local_path_is_a_400(client, monkeypatch, tmp_path):
+@pytest.mark.parametrize("with_remote", [False, True], ids=["local", "remote-and-local"])
+def test_a_branch_for_a_local_path_is_a_400(client, monkeypatch, tmp_path, with_remote):
+    """The real route and remember(): refused before the first add, remote spec included.
+
+    The route passes raise_on_error=False, which isolates per-repository failures.
+    """
     code_repo = importlib.import_module("cognee.tasks.code_graph.code_repo")
     # A local server opens the server-path gate; the branch check comes after it.
     monkeypatch.setattr(code_repo, "require_access_for_declared_repositories", lambda specs: None)
-
-    async def remember(data, **kwargs):  # remember() runs this check before the first add
-        code_repo.check_declared_repositories(data, branch=kwargs["codegraph_config"]["branch"])
+    add = AsyncMock()
+    monkeypatch.setattr(add_pkg, "add", add)
 
     @client.app.exception_handler(CogneeApiError)  # as the app's global handler does
     async def handler(_request, exc):
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
 
     config = {"treat_as_repository": True, "branch": "dev"}
-    with patch.object(remember_pkg, "remember", side_effect=remember):
-        response = client.post("/api/v1/remember", data=_form(config, raw_data=[str(tmp_path)]))
+    specs = [REPO, str(tmp_path)] if with_remote else [str(tmp_path)]
+    response = client.post("/api/v1/remember", data=_form(config, raw_data=specs))
 
     assert response.status_code == 400, response.text
     assert "only supported for remote repositories" in response.json()["detail"]
+    add.assert_not_awaited()  # nothing stored or cloned, the remote spec included
 
 
 def test_remember_keeps_normal_ingestion_for_a_config_that_declares_nothing(client):

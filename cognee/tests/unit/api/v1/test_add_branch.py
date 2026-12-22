@@ -2,9 +2,11 @@
 
 The branch reaches the clone from two places: run_tasks, which resolves repository URLs
 before any task list runs, and the add task itself. remember() passes it on to add()
-inside codegraph_config, and a connected SDK forwards it the same way. The deprecated
-branch argument still works, with a FutureWarning. A session_id refuses a branch: the
-session path never reaches add().
+inside codegraph_config, and a connected SDK forwards it the same way. A local directory
+refuses a branch: it is read from its checkout. The deprecated branch argument still
+works, with a FutureWarning; remember() hands it to add() as itself, and in-process it
+only warns for a local directory, as before. A session_id refuses a branch: the session
+path never reaches add().
 """
 
 import importlib
@@ -15,6 +17,7 @@ from uuid import uuid4
 import pytest
 
 from cognee.api.v1.serve import state as serve_state
+from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError
 
 add_module = importlib.import_module("cognee.api.v1.add.add")
 remember_module = importlib.import_module("cognee.api.v1.remember.remember")
@@ -81,6 +84,22 @@ async def test_the_deprecated_branch_argument_still_clones_the_branch(executor):
 
 
 @pytest.mark.asyncio
+async def test_a_branch_for_a_local_directory_is_refused_unless_given_the_old_way(
+    executor, tmp_path
+):
+    """Detection reads a local directory from its checkout: the branch cannot apply."""
+    with pytest.raises(CodeRepositoryError, match="local directory") as refused:
+        await add_module.add([_REPO, str(tmp_path)], codegraph_config={"branch": "dev"})
+    assert refused.value.status_code == 400
+    assert executor.await_count == 0  # nothing stored, the URL included
+
+    # The deprecated argument kept ingesting the checkout; it still does, with a warning.
+    with pytest.warns(FutureWarning), pytest.warns(UserWarning, match="current checkout"):
+        await add_module.add(str(tmp_path), branch="dev")
+    assert executor.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_remember_passes_the_branch_to_add_and_not_to_cognify(stub_run_reservation):
     import cognee
 
@@ -103,14 +122,42 @@ async def test_remember_passes_the_branch_to_add_and_not_to_cognify(stub_run_res
         await cognee.remember(
             _REPO, dataset_name="code", codegraph_config={"branch": "dev"}, self_improvement=False
         )
-        with pytest.warns(FutureWarning, match="branch argument is deprecated"):
-            await cognee.remember(_REPO, dataset_name="code", branch="dev", self_improvement=False)
+        # The deprecated argument goes to add() as itself, which warns and converts it:
+        # add() treats a local directory differently for it.
+        await cognee.remember(_REPO, dataset_name="code", branch="dev", self_improvement=False)
 
-    assert add.await_count == 2
-    for call in add.await_args_list:
-        assert call.kwargs["codegraph_config"] == {"branch": "dev"}
-        assert "branch" not in call.kwargs
+    with_key, with_argument = add.await_args_list
+    assert with_key.kwargs["codegraph_config"] == {"branch": "dev"}
+    assert "branch" not in with_key.kwargs
+    assert with_argument.kwargs["branch"] == "dev"
+    assert not with_argument.kwargs.get("codegraph_config")
     assert "branch" not in cognify.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_remember_treats_a_local_directory_as_add_does(
+    executor, stub_run_reservation, tmp_path
+):
+    import cognee
+
+    user = MagicMock(id=uuid4())
+    datasets = AsyncMock(return_value=(user, [MagicMock(id=uuid4())]))
+    with (
+        patch("cognee.shared.utils.send_telemetry"),
+        patch("cognee.modules.users.methods.get_default_user", AsyncMock(return_value=user)),
+        patch.object(remember_module, "resolve_authorized_user_datasets", datasets),
+        patch("cognee.api.v1.cognify.cognify", AsyncMock(return_value={})),
+    ):
+        with pytest.raises(CodeRepositoryError, match="local directory"):
+            await cognee.remember(
+                str(tmp_path), codegraph_config={"branch": "dev"}, self_improvement=False
+            )
+        assert executor.await_count == 0
+
+        # The deprecated argument ingests the checkout, as it did before, with a warning.
+        with pytest.warns(FutureWarning), pytest.warns(UserWarning, match="current checkout"):
+            await cognee.remember(str(tmp_path), branch="dev", self_improvement=False)
+        assert executor.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -125,10 +172,7 @@ async def test_a_branch_with_a_session_id_is_refused(monkeypatch):
 
     with pytest.raises(ValueError, match="branch is not supported when session_id"):
         await remember_module.remember(_REPO, session_id="s1", codegraph_config={"branch": "dev"})
-    with (
-        pytest.warns(FutureWarning),
-        pytest.raises(ValueError, match="branch is not supported when session_id"),
-    ):
+    with pytest.raises(ValueError, match="branch is not supported when session_id"):
         await remember_module.remember(_REPO, session_id="s1", branch="dev")
 
 
@@ -144,6 +188,22 @@ async def test_a_connected_add_forwards_the_branch_in_codegraph_config(monkeypat
     assert client.add.await_count == 2
     for call in client.add.await_args_list:
         assert call.kwargs["codegraph_config"] == {"branch": "dev"}
+
+
+@pytest.mark.asyncio
+async def test_a_connected_add_refuses_a_branch_for_a_local_directory(monkeypatch, tmp_path):
+    """Uploaded, the path would be a text document; the old spelling has no excuse here."""
+    client = Mock(add=AsyncMock(return_value={}))
+    monkeypatch.setattr(serve_state, "get_remote_client", lambda: client)
+
+    with pytest.raises(CodeRepositoryError, match="local directory"):
+        await add_module.add(str(tmp_path), codegraph_config={"branch": "dev"})
+    with pytest.warns(FutureWarning), pytest.raises(CodeRepositoryError):
+        await add_module.add(str(tmp_path), branch="dev")
+    assert client.add.await_count == 0  # nothing uploaded
+
+    await add_module.add([_REPO, "a note"], codegraph_config={"branch": "dev"})
+    assert client.add.await_args.args[0] == [_REPO, "a note"]
 
 
 @pytest.mark.asyncio

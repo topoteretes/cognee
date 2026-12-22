@@ -227,7 +227,8 @@ class RememberKwargs(TypedDict, total=False):
     # same name. index_vectors also has its cogx-archive meaning.
     index_vectors: bool
     repo_credentials: str
-    # Deprecated alias of codegraph_config["branch"] (FutureWarning); never forwarded.
+    # Deprecated alias of codegraph_config["branch"] (FutureWarning). Forwarded to
+    # add() as itself on the plain path; the key everywhere else.
     branch: str
     skills_text: str
     skill_name: str
@@ -272,6 +273,9 @@ _ADD_ONLY = frozenset(
         "write_disposition",
         "query",
         "max_rows_per_table",
+        # The deprecated alias, forwarded as itself on the plain path only: add()
+        # treats a local directory differently for it. Goes with the alias.
+        "branch",
     }
 )
 _COGNIFY_ONLY = frozenset(
@@ -1620,7 +1624,9 @@ async def remember(
             ``cognify()``, or both, and an option outside that routing raises
             ``TypeError``. ``branch`` is deprecated: pass
             ``codegraph_config={"branch": ...}``. It still works, with a
-            ``FutureWarning``, and acts exactly as that key; passing both raises.
+            ``FutureWarning``, and acts exactly as that key, except that in-process
+            a local directory not declared as a repository is read from its current
+            checkout with a warning, as before; passing both raises.
 
     Returns:
         RememberResult, DryRunEstimate, PresortReport, or dict: a promise-like
@@ -1668,12 +1674,6 @@ async def remember(
         raise ValueError(
             "codegraph_config is supported only for permanent ingestion: not with dry_run, "
             "memory entries or MemorySource imports."
-        )
-    if "branch" in kwargs:
-        # The deprecated argument becomes codegraph_config["branch"]; past here nothing
-        # reads it. After the check above, so those calls ignore it as they always did.
-        kwargs["codegraph_config"] = apply_branch_argument(
-            kwargs.get("codegraph_config"), kwargs.pop("branch")
         )
     # A graph_model schema is checked here, before add() stores anything: in background
     # mode add() and cognify() run after this call returns. cognify() still receives the
@@ -1941,10 +1941,9 @@ async def remember(
     if session_id is not None and kwargs.get("summary_method") is not None:
         raise ValueError("summary_method is not supported when session_id is provided.")
     codegraph_config = kwargs.get("codegraph_config")
-    if (
-        session_id is not None
-        and isinstance(codegraph_config, dict)
-        and codegraph_config.get("branch") is not None
+    if session_id is not None and (
+        kwargs.get("branch") is not None
+        or (isinstance(codegraph_config, dict) and codegraph_config.get("branch") is not None)
     ):
         # The session path never calls add(), so the branch would be dropped silently.
         raise ValueError("branch is not supported when session_id is provided.")
@@ -2062,6 +2061,14 @@ async def _remember_inner(
     codegraph_config = validate_codegraph_config(kwargs.pop("codegraph_config", None))
 
     client = get_remote_client()
+    # The deprecated branch argument becomes the key on the paths that never hand
+    # plain data to add(). The plain path forwards it to add() as itself (_ADD_ONLY).
+    if "branch" in kwargs and (
+        client is not None
+        or kwargs.get("content_type") == "code"
+        or codegraph_config.get("treat_as_repository")
+    ):
+        codegraph_config = apply_branch_argument(codegraph_config, kwargs.pop("branch"))
     if client is not None:
         if kwargs.get("extractor") is not None:
             # client.remember() whitelists its form fields and would silently
@@ -2231,6 +2238,7 @@ async def _remember_inner(
         )
     if declared_repositories:
         from cognee.tasks.code_graph.code_repo import (
+            refuse_branch_for_local_specs,
             require_access_for_declared_repositories,
             split_repository_spec,
         )
@@ -2249,6 +2257,9 @@ async def _remember_inner(
 
         # Before the dataset is resolved below, so a refused local path creates none.
         require_access_for_declared_repositories(bare_specs)
+        # Here, not only in _remember_repositories: that check is skipped when
+        # failures are isolated (the HTTP route, background runs).
+        refuse_branch_for_local_specs(bare_specs, codegraph_config.get("branch"))
 
         # Before any clone starts, and before run_in_background hands the clones to a
         # task: a refusal there would reach only the log, not the caller. ssh remotes

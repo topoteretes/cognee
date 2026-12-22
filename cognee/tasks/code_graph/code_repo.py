@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -548,6 +549,47 @@ def require_access_for_declared_repositories(data) -> None:
         require_server_path_access()
 
 
+def refuse_branch_for_local_specs(specs: list, branch: str | None) -> None:
+    """Raise when a branch is given and any declared repository spec is local.
+
+    Reads only the strings, never the disk, so ``remember()`` runs it before the
+    dataset exists or a background run starts, whether or not failures are
+    isolated. ``resolve_repo_source`` rejects it too, but only once its loop
+    reaches that spec.
+    """
+    if branch is None:
+        return
+    local_spec = next((spec for spec in specs if not is_remote_repo(spec)), None)
+    if local_spec is not None:
+        raise CodeRepositoryError(
+            message=f"branch is only supported for remote repositories, but '{local_spec}' "
+            "is a local path. Check the branch out in that directory instead.",
+            status_code=400,  # a caller mistake, not a failure
+        )
+
+
+def refuse_branch_for_local_directories(data, *, warn_only: bool) -> None:
+    """Raise (or, with ``warn_only``, warn) when ``data`` names a local directory.
+
+    For an ``add()`` with a branch: detection reads a local project from its
+    current checkout, and the branch cannot apply to it. Deferred import:
+    resolve_data_directories imports this module.
+    """
+    from cognee.tasks.ingestion.resolve_data_directories import local_directory_specs
+
+    local = local_directory_specs(data)
+    if not local:
+        return
+    message = (
+        f"branch is only supported for repository URLs, but '{local[0]}' is a local "
+        "directory, read from its current checkout. Check the branch out there instead."
+    )
+    if warn_only:
+        warnings.warn(message, UserWarning, stacklevel=3)
+        return
+    raise CodeRepositoryError(message=message, status_code=400)  # a caller mistake
+
+
 def check_declared_repositories(data, branch: str | None = None) -> list[tuple]:
     """Check every declared repository spec before anything is cloned or stored.
 
@@ -585,16 +627,7 @@ def check_declared_repositories(data, branch: str | None = None) -> list[tuple]:
             f"codegraph_config treat_as_repository: '{redact_repo_spec(not_a_repository)}' is "
             "not a repository path or git URL. Drop treat_as_repository to ingest it normally."
         )
-    # Before anything is cloned: resolve_repo_source rejects a branch for a
-    # local path too, but only once the loop reaches it.
-    if branch is not None:
-        local_spec = next((item for item in items if not is_remote_repo(item)), None)
-        if local_spec is not None:
-            raise CodeRepositoryError(
-                message=f"branch is only supported for remote repositories, but '{local_spec}' "
-                "is a local path. Check the branch out in that directory instead.",
-                status_code=400,  # a caller mistake, not a failure
-            )
+    refuse_branch_for_local_specs(items, branch)
     return wrapped
 
 
