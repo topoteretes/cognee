@@ -350,7 +350,7 @@ async def test_a_rebuilt_root_relinks_every_surviving_bucket(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_node_with_current_text_but_no_vector_is_embedded_again(monkeypatch, caplog):
-    """CLO-1863: the graph node is written before its text is embedded, so a run
+    """SDK-2241: the graph node is written before its text is embedded, so a run
     stopped in between leaves a node whose text the next build computes again
     but which has no vector. Compared by text alone it was never rewritten, and
     the routing mirror, which copies its vector, failed on every later run."""
@@ -399,38 +399,91 @@ async def test_a_node_with_current_text_but_no_vector_is_embedded_again(monkeypa
     assert "2 node(s) have no vector in GlobalContextSummary_text" in caplog.text
 
 
+class _VectorStoreThatMustNotBeRead:
+    """A store that fails a read of the index collection, as one does before its first write."""
+
+    async def retrieve(self, collection_name, data_point_ids, **kwargs):
+        raise AssertionError(f"{collection_name} was read before anything was written to it")
+
+
 @pytest.mark.asyncio
 async def test_a_first_build_does_not_read_the_vector_collection(monkeypatch):
     """Nothing is stored yet, so nothing can be missing its vector: the collection
     does not exist before the first write, and not every store answers a read of it."""
     content = two_document_content()  # no stored summaries
-    asked = []
+    persisted = []
 
     async def fake_engine():
-        return SimpleNamespace(graph="graph", vector="vector")
+        return SimpleNamespace(graph="graph", vector=_VectorStoreThatMustNotBeRead())
 
-    async def record_ids(vector_engine, ids):
-        asked.append(list(ids))
-        return set()
+    async def fake_persist(summaries, ctx):
+        persisted.extend(summaries)
 
     async def noop(*args, **kwargs):
         return None
 
     monkeypatch.setattr(build_document_index_module, "get_unified_engine", fake_engine)
-    monkeypatch.setattr(build_document_index_module, "embedded_context_ids", record_ids)
+    monkeypatch.setattr(build_document_index_module, "persist_context_summaries", fake_persist)
+    for name in (
+        "delete_context_index_nodes",
+        "safe_delete_context_vectors",
+        "persist_context_index_edges",
+        "sync_dataset_routes",
+    ):
+        monkeypatch.setattr(build_document_index_module, name, noop)
+
+    # The real embedded_context_ids runs: with no stored summary it asks the store nothing.
+    changed = await build_document_index_module.build_document_index(content)
+
+    assert len(changed) == len(persisted) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_repair_links_every_bucket_again(monkeypatch):
+    """The edges are written after the vectors, so the run that left a node without a
+    vector wrote no edge either: an unchanged bucket that has its vector is linked too."""
+    alpha, beta, root = build_context_summaries(two_document_content())
+    content = two_document_content(
+        existing_summary_texts={
+            str(alpha.id): alpha.text,  # current text and its vector
+            str(beta.id): beta.text,  # current text and its vector
+            str(root.id): root.text,  # current text, no vector
+        }
+    )
+    edges = []
+
+    async def fake_engine():
+        return SimpleNamespace(graph="graph", vector="vector")
+
+    async def root_not_embedded(vector_engine, ids):
+        return set(ids) - {str(root.id)}
+
+    async def noop(*args, **kwargs):
+        return None
+
+    async def fake_edges(edges_by_relationship, engine, ctx=None):
+        edges.append(edges_by_relationship)
+
+    monkeypatch.setattr(build_document_index_module, "get_unified_engine", fake_engine)
+    monkeypatch.setattr(build_document_index_module, "embedded_context_ids", root_not_embedded)
+    monkeypatch.setattr(build_document_index_module, "persist_context_index_edges", fake_edges)
     for name in (
         "delete_context_index_nodes",
         "safe_delete_context_vectors",
         "persist_context_summaries",
-        "persist_context_index_edges",
         "sync_dataset_routes",
     ):
         monkeypatch.setattr(build_document_index_module, name, noop)
 
     changed = await build_document_index_module.build_document_index(content)
 
-    assert len(changed) == 3
-    assert asked == [[]]
+    assert [summary.id for summary in changed] == [root.id]
+    assert edges == [
+        {
+            "summarized_in": [(str(alpha.id), str(root.id)), (str(beta.id), str(root.id))],
+            "summarizes": [(str(alpha.id), "d1"), (str(beta.id), "d2")],
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -484,8 +537,8 @@ class _InMemoryVectorStore:
 async def test_a_run_stopped_between_node_write_and_embedding_heals_on_the_next_run(
     monkeypatch,
 ):
-    """CLO-1863 end to end, through the real routing sync: the first run is killed
-    after the graph write (an OOM kill, a failed embedding call) and leaves
+    """SDK-2241 end to end, through the real routing sync: the first run is stopped
+    after the graph write (a killed process, a failed embedding call) and leaves
     index nodes without vectors. The next run embeds them and completes instead
     of raising "index row(s) ... have no vector" forever."""
     from cognee.modules.search.dataset_routing import DATASET_ROUTE_COLLECTION, dataset_route_ids

@@ -51,7 +51,7 @@ async def rebuild_document_index_root(dataset_id: UUID | str, user) -> GlobalCon
     failure here, an embedding provider that cannot be reached first of all, is
     a warning and leaves the root absent until the next ``improve()``, as before:
     a root node the failure left behind is taken out again, since the build
-    compares text and would take it for complete.
+    links the buckets only to a root that was missing.
     """
     try:
         return await _rebuild_root(str(dataset_id), user)

@@ -44,7 +44,12 @@ from cognee.modules.search.dataset_routing.store import (
     get_dataset_route_engine,
 )
 from cognee.modules.users.methods import create_user
-from cognee.tasks.memify.global_context_index.constants import GLOBAL_CONTEXT_SUMMARY_COLLECTION
+from cognee.tasks.memify.global_context_index.constants import (
+    GLOBAL_CONTEXT_SUMMARY_COLLECTION,
+    SUMMARIZED_IN,
+)
+from cognee.tasks.memify.global_context_index.ids import create_root_summary_id
+from cognee.tasks.memify.global_context_index.persist import delete_context_index_nodes
 from cognee.tasks.storage import add_data_points
 
 DOCUMENTS = {
@@ -214,6 +219,22 @@ async def _rows(vector_engine, collection: str, ids: list[str]) -> dict[str, tup
     return {str(row.id): (row.payload["text"], tuple(row.payload["vector"])) for row in rows}
 
 
+async def _linked_to_root(dataset) -> set[str]:
+    """The ids of the summaries that have their edge to the dataset's root."""
+    root_id = str(create_root_summary_id(str(dataset.id)))
+    async with set_database_global_context_variables(dataset.id, dataset.owner_id):
+        unified = await get_unified_engine()
+        _nodes, edges = await unified.graph.get_filtered_graph_data(
+            attribute_filters=[{"type": ["GlobalContextSummary"]}]
+        )
+    return {
+        str(source_id)
+        for source_id, target_id, relationship_name, properties in edges
+        if str(target_id) == root_id
+        and (properties.get("relationship_name") or relationship_name) == SUMMARIZED_IN
+    }
+
+
 def _without_vector(index: dict[str, dict]) -> set[str]:
     return {node_id for node_id, stored in index.items() if stored["vector_row"] is None}
 
@@ -318,3 +339,30 @@ async def test_only_the_summaries_without_a_vector_are_embedded_again(embeddings
     assert {node_id: repaired[node_id] for node_id in complete if node_id != lost} == {
         node_id: complete[node_id] for node_id in complete if node_id != lost
     }
+
+
+@pytest.mark.asyncio
+async def test_a_root_repaired_after_a_stopped_build_is_linked_to_every_summary(embeddings):
+    """The edges are written after the vectors, so the build that stopped wrote none."""
+    user, dataset = await _dataset_with_documents("alpha.md", "beta.md")
+    assert isinstance(await _build(user, dataset), PipelineRunCompleted)
+    complete = await _index(dataset)
+    root_id = str(create_root_summary_id(str(dataset.id)))
+    summaries = set(complete) - {root_id}
+    assert await _linked_to_root(dataset) == summaries
+
+    # The root goes, and its edges with it, as after a document deletion whose
+    # root rebuild failed. The build that writes it again stops at its embedding.
+    async with set_database_global_context_variables(dataset.id, dataset.owner_id):
+        await delete_context_index_nodes(await get_unified_engine(), [root_id])
+    embeddings.down = True
+    with pytest.raises(RuntimeError, match="embedding provider is down"):
+        await _build(user, dataset)
+    assert _without_vector(await _index(dataset)) == {root_id}
+    assert await _linked_to_root(dataset) == set()
+
+    embeddings.down = False
+    assert isinstance(await _build(user, dataset), PipelineRunCompleted)
+
+    _assert_complete(await _index(dataset), embeddings)
+    assert await _linked_to_root(dataset) == summaries
