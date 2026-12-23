@@ -112,6 +112,26 @@ async def test_first_review_plans_every_entity_evidence_names_and_every_conflict
 
 
 @pytest.mark.asyncio
+async def test_moved_chunk_statements_select_the_canonical_once_and_keep_its_batch_weight(
+    setup, monkeypatch
+):
+    graph, evidence = setup.graph, setup.evidence
+    canonical, other = graph.node("Acme"), graph.node("Other")
+    chunk = graph.node("statement", "DocumentChunk")
+    old = str(uuid4())
+    edge_id = graph.edge(chunk, canonical, "contains", edge_text="Acme employed 10 staff.")
+    evidence.rows.update({old: 1, canonical: 1, other: 1})
+    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 2)
+    lookup = AsyncMock(return_value={str(edge_id): (chunk, old)})
+    monkeypatch.setattr(plan_review, "get_evidence_endpoints", lookup)
+
+    plan = await plan_review.plan_review(None, ctx=setup.ctx)
+
+    lookup.assert_awaited_once_with(UUID(setup.dataset_id), [old])
+    assert sorted(b.entity_ids for b in plan.batches) == sorted([[canonical], [other]])
+
+
+@pytest.mark.asyncio
 async def test_given_entities_are_planned_with_the_subjects_of_conflicts_to_repair(setup):
     graph, evidence = setup.graph, setup.evidence
     acme, alice, repaired = [graph.node(name) for name in ("Acme", "Alice", "Repaired")]
