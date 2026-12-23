@@ -30,7 +30,7 @@ def capture_env(monkeypatch, tmp_path):
     """Capture configured through the environment, with a fresh config and writer per test."""
 
     def configure(**env):
-        for key in ("ENABLED", "INCLUDE_CONTENT", "SCRUB_CONTENT", "DIRECTORY"):
+        for key in ("ENABLED", "INCLUDE_CONTENT", "SCRUB_CONTENT", "DIRECTORY", "SINK"):
             monkeypatch.delenv(f"LLM_CALL_CAPTURE_{key}", raising=False)
         for key, value in env.items():
             monkeypatch.setenv(f"LLM_CALL_CAPTURE_{key}", value)
@@ -377,7 +377,9 @@ def test_output_is_recorded_as_it_was_when_the_call_returned(capture_env):
     directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
     answer = Answer(text="polonium")
     release = threading.Event()
-    llm_calls._get_writer(str(directory)).put_deferred(lambda: release.wait(5) and "{}")
+    llm_calls._get_writer(get_llm_call_capture_config()).put_deferred(
+        lambda: release.wait(5) and "{}"
+    )
 
     _capture(output=answer)
     answer.text = "changed by the caller"
@@ -392,7 +394,7 @@ def test_a_full_scrub_backlog_records_metadata_only(capture_env, monkeypatch):
     monkeypatch.setattr(writer_module, "MAX_DEFERRED_RECORDS", 2)
     directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
     release = threading.Event()
-    writer = llm_calls._get_writer(str(directory))
+    writer = llm_calls._get_writer(get_llm_call_capture_config())
     assert writer.put_deferred(lambda: release.wait(5) and "{}")
 
     for _ in range(3):
@@ -482,9 +484,9 @@ def test_a_full_scrub_backlog_warns_at_most_once_a_minute(capture_env, monkeypat
     monkeypatch.setattr(writer_module, "MAX_DEFERRED_RECORDS", 1)
     clock = iter([0.0, 30.0, 61.0, 62.0])
     monkeypatch.setattr(writer_module, "monotonic", lambda: next(clock))
-    directory = capture_env(ENABLED="true", DIRECTORY=str(capture_env()))
+    capture_env(ENABLED="true", DIRECTORY=str(capture_env()))
     release = threading.Event()
-    writer = llm_calls._get_writer(str(directory))
+    writer = llm_calls._get_writer(get_llm_call_capture_config())
     assert writer.put_deferred(lambda: release.wait(5) and "{}")
 
     for _ in range(4):

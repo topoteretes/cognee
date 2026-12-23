@@ -23,6 +23,7 @@ class LLMCallRecord(BaseModel):
     always based on original content. ``content_scrubbed`` marks records whose
     included text was processed by the local PII scrubber.
 
+    ``tenant_id`` is the Cloud customer, set only on records sent to the proxy.
     ``stage`` is the model stage that chose the call's model settings
     (extraction, summarization or query), or None outside one. ``caller`` names
     the enclosing piece of cognee work (``caller_scope``), and ``chunk_id`` the
@@ -34,6 +35,7 @@ class LLMCallRecord(BaseModel):
 
     schema_version: int = SCHEMA_VERSION
     event_id: UUID = Field(default_factory=uuid4)
+    tenant_id: UUID | None = None
     started_at: datetime
     duration_ms: float
 

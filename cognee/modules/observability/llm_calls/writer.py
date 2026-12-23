@@ -13,6 +13,7 @@ import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
 from time import monotonic
+from typing import Any
 
 from cognee.shared.logging_utils import get_logger
 
@@ -22,6 +23,52 @@ _STOP = object()
 # Records waiting to be scrubbed on the writer thread; each holds its call's full content.
 MAX_DEFERRED_RECORDS = 1000
 BACKLOG_WARNING_INTERVAL_SECONDS = 60
+
+
+class ScrubBacklog:
+    """Bound the records waiting to be scrubbed, so a slow writer cannot hold unlimited content."""
+
+    def __init__(self) -> None:
+        self._slots = threading.BoundedSemaphore(MAX_DEFERRED_RECORDS)
+        self.rejected = 0
+        self._rejected_since_warning = 0
+        self._last_warning: float | None = None
+
+    def reserve(self, render: Callable[[], Any]) -> Callable[[], Any] | None:
+        """Wrap ``render`` so it frees its slot when run, or return None while the backlog is full."""
+        if not self._slots.acquire(blocking=False):
+            self.rejected += 1
+            self._rejected_since_warning += 1
+            now = monotonic()
+            if (
+                self._last_warning is None
+                or now - self._last_warning >= BACKLOG_WARNING_INTERVAL_SECONDS
+            ):
+                logger.warning(
+                    "LLM call capture scrub backlog is full (%d records waiting): "
+                    "%d calls recorded as metadata only since the last warning",
+                    MAX_DEFERRED_RECORDS,
+                    self._rejected_since_warning,
+                )
+                self._last_warning = now
+                self._rejected_since_warning = 0
+            return None
+
+        def render_and_release() -> Any:
+            try:
+                return render()
+            finally:
+                self._slots.release()
+
+        return render_and_release
+
+    def log_rejected(self) -> None:
+        if self.rejected:
+            logger.warning(
+                "LLM call capture recorded %d calls as metadata only because the scrub "
+                "backlog was full",
+                self.rejected,
+            )
 
 
 class JsonlWriter:
@@ -35,10 +82,7 @@ class JsonlWriter:
         self._failed = False
         self._render_failed = False
         self._discarded = 0
-        self._deferred_slots = threading.BoundedSemaphore(MAX_DEFERRED_RECORDS)
-        self._deferred_rejected = 0
-        self._rejected_since_warning = 0
-        self._last_backlog_warning: float | None = None
+        self._backlog = ScrubBacklog()
         self._thread = threading.Thread(
             target=self._run, name="cognee-llm-call-capture", daemon=True
         )
@@ -56,31 +100,10 @@ class JsonlWriter:
 
         False, with nothing queued, while ``MAX_DEFERRED_RECORDS`` are already waiting.
         """
-        if not self._deferred_slots.acquire(blocking=False):
-            self._deferred_rejected += 1
-            self._rejected_since_warning += 1
-            now = monotonic()
-            if (
-                self._last_backlog_warning is None
-                or now - self._last_backlog_warning >= BACKLOG_WARNING_INTERVAL_SECONDS
-            ):
-                logger.warning(
-                    "LLM call capture scrub backlog is full (%d records waiting): "
-                    "%d calls recorded as metadata only since the last warning",
-                    MAX_DEFERRED_RECORDS,
-                    self._rejected_since_warning,
-                )
-                self._last_backlog_warning = now
-                self._rejected_since_warning = 0
+        deferred = self._backlog.reserve(render)
+        if deferred is None:
             return False
-
-        def render_and_release() -> str:
-            try:
-                return render()
-            finally:
-                self._deferred_slots.release()
-
-        self.put(render_and_release)
+        self.put(deferred)
         return True
 
     def flush(self, timeout: float = 5.0) -> bool:
@@ -104,12 +127,7 @@ class JsonlWriter:
             logger.warning(
                 "LLM call capture discarded %d records after a write error", self._discarded
             )
-        if self._deferred_rejected:
-            logger.warning(
-                "LLM call capture recorded %d calls as metadata only because the scrub "
-                "backlog was full",
-                self._deferred_rejected,
-            )
+        self._backlog.log_rejected()
 
     def _run(self) -> None:
         try:

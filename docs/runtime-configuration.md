@@ -240,6 +240,18 @@ LiteLLM and OpenAI-compatible embeddings wait up to 600 seconds for a free conne
 
 For OpenAI, Azure OpenAI and LiteLLM proxy requests, an endpoint that accepts connections but sends no data gets three attempts in about 187 seconds at the defaults, excluding queueing and connection setup. Some adapters apply their own timeouts. For example, LiteLLM 1.105 uses 300 seconds for Gemini batch embeddings. Transient errors are retried until at least three attempts and 128 seconds have elapsed. Authentication and budget errors fail immediately.
 
+#### Proxy LLM call capture
+
+Set `LLM_CALL_CAPTURE_ENABLED=true`, `LLM_CALL_CAPTURE_SINK=proxy`, and
+`LLM_CALL_CAPTURE_PROXY_URL` to the full HTTP(S) `/capture` URL. Set
+`LLM_CALL_CAPTURE_TENANT_ID` to the UUID of the customer this server belongs to. Every
+record is sent with it, and without it nothing is captured. Proxy mode sends
+schema-v2 records in the background and follows the product telemetry opt-out.
+The content fields default to null. With `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true`,
+the worker scrubs the system prompt, input, and output together for each call.
+`LLM_CALL_CAPTURE_SCRUB_CONTENT` controls the file sink only. If scrubbing fails,
+the proxy batch carries metadata with null content fields.
+
 #### Instructor Mode (Structured Output)
 ```bash
 # LLM_INSTRUCTOR_MODE controls how structured data is extracted
