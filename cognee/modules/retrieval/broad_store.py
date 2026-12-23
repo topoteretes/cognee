@@ -124,7 +124,7 @@ def _number(value: str) -> int | float | None:
     number = float(raw)
     if not math.isfinite(number):
         return None
-    return int(number) if number.is_integer() and abs(number) < (1 << 53) else number
+    return number
 
 
 def _column_type(values: list[str]) -> str:
