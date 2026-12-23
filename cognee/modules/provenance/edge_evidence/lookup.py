@@ -1,6 +1,7 @@
 """Dataset-scoped reads from the append-only edge evidence sidecar."""
 
-from collections.abc import Iterable
+from collections import defaultdict
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
@@ -235,6 +236,15 @@ async def get_edge_support(dataset_id: UUID, edge_ids: Iterable[UUID]) -> list[E
     return records
 
 
+def _names_an_entity():
+    """Rows whose target can be an Entity: an extracted claim, or a chunk containing it."""
+    evidence = ProvenanceEdgeEvidence
+    return or_(
+        evidence.evidence_kind == "extracted",
+        and_(evidence.evidence_kind == "structural", evidence.relationship_name == "contains"),
+    )
+
+
 async def get_touched_entity_ids(dataset_id: UUID, since: datetime) -> set[str]:
     """Return candidate Entity endpoints observed by a completed write since the stamp."""
     evidence = ProvenanceEdgeEvidence
@@ -251,10 +261,7 @@ async def get_touched_entity_ids(dataset_id: UUID, since: datetime) -> set[str]:
         evidence.evidence_kind,
     ).where(
         evidence.dataset_id == dataset_id,
-        or_(
-            evidence.evidence_kind == "extracted",
-            and_(evidence.evidence_kind == "structural", evidence.relationship_name == "contains"),
-        ),
+        _names_an_entity(),
         or_(
             completed_since,
             and_(evidence.pipeline_run_id.is_(None), evidence.created_at > since),
@@ -268,3 +275,64 @@ async def get_touched_entity_ids(dataset_id: UUID, since: datetime) -> set[str]:
         if kind == "extracted":
             touched.add(str(source))
     return touched
+
+
+@dataclass(frozen=True, slots=True)
+class EntityEvidence:
+    """What the evidence table says of candidate Entity endpoints, read without a graph node."""
+
+    rows: dict[str, int]  # node id -> the evidence rows that name it
+    linked: dict[str, set[str]]  # node id -> the nodes an extracted claim links it to
+
+
+async def get_entity_evidence(
+    dataset_id: UUID, entity_ids: Collection[str] | None = None
+) -> EntityEvidence:
+    """How much evidence names each candidate Entity endpoint, and which claims link two of them.
+
+    ``entity_ids=None`` answers for every endpoint in the dataset, otherwise for those
+    ids and the claims between two of them. As in ``get_touched_entity_ids`` an endpoint
+    is a candidate: the target of a claim may be a Timestamp. Rows count whatever became
+    of their run, because a caller sizes and orders its work by this and reads the facts
+    themselves from the graph.
+    """
+    evidence = ProvenanceEdgeEvidence
+    in_dataset = evidence.dataset_id == dataset_id
+    extracted = evidence.evidence_kind == "extracted"
+    source, target = evidence.source_node_id, evidence.destination_node_id
+    wanted = None if entity_ids is None else sorted({UUID(str(node_id)) for node_id in entity_ids})
+    # None stands for "no id filter"; ids are batched below relational drivers' bind limits.
+    id_batches = (
+        [None]
+        if wanted is None
+        else [
+            wanted[start : start + _EDGE_SOURCE_BATCH_SIZE]
+            for start in range(0, len(wanted), _EDGE_SOURCE_BATCH_SIZE)
+        ]
+    )
+    rows: dict[str, int] = defaultdict(int)
+    claims: set[tuple[str, str]] = set()
+    async with get_relational_engine().get_async_session() as session:
+        for id_batch in id_batches:
+            for column, kinds in ((target, _names_an_entity()), (source, extracted)):
+                counted = select(column, func.count()).where(in_dataset, kinds).group_by(column)
+                if id_batch is not None:
+                    counted = counted.where(column.in_(id_batch))
+                for node_id, count in (await session.execute(counted)).all():
+                    rows[str(node_id)] += count
+            # With ids, a claim is found from either end; without, one read has them all.
+            for column in (source, target) if id_batch is not None else (None,):
+                linking = select(source, target).where(in_dataset, extracted).distinct()
+                if column is not None:
+                    linking = linking.where(column.in_(id_batch))
+                for claim_source, claim_target in (await session.execute(linking)).all():
+                    claims.add((str(claim_source), str(claim_target)))
+    known = None if wanted is None else {str(node_id) for node_id in wanted}
+    linked: dict[str, set[str]] = defaultdict(set)
+    for claim_source, claim_target in claims:
+        if claim_source == claim_target:
+            continue
+        if known is None or (claim_source in known and claim_target in known):
+            linked[claim_source].add(claim_target)
+            linked[claim_target].add(claim_source)
+    return EntityEvidence(dict(rows), dict(linked))

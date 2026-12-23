@@ -83,6 +83,20 @@ def test_distill_cap_reads_env(monkeypatch):
     assert ImproveConfig(_env_file=None).distill_max_batches_per_run == 3
 
 
+def test_review_batches_run_one_at_a_time_by_default(monkeypatch):
+    monkeypatch.delenv("IMPROVE_REVIEW_CONCURRENT_BATCHES", raising=False)
+    assert ImproveConfig(_env_file=None).review_concurrent_batches == 1
+
+    monkeypatch.setenv("IMPROVE_REVIEW_CONCURRENT_BATCHES", "4")
+    assert ImproveConfig(_env_file=None).review_concurrent_batches == 4
+
+
+@pytest.mark.parametrize("batches", [0, -1])
+def test_review_needs_at_least_one_batch_at_a_time(batches):
+    with pytest.raises(ValueError, match="review_concurrent_batches"):
+        ImproveConfig(_env_file=None, review_concurrent_batches=batches)
+
+
 def test_config_declares_no_shared_knobs():
     fields = set(ImproveConfig.model_fields)
     assert fields == {
@@ -94,6 +108,7 @@ def test_config_declares_no_shared_knobs():
         "review_conflicts",
         "global_context_index",
         "effective_date_key",
+        "review_concurrent_batches",
         "trace_window_steps",
         "trace_windows_per_run",
         "distill_max_batches_per_run",

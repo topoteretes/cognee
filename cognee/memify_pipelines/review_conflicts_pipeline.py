@@ -13,8 +13,8 @@ from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunCompleted
 from cognee.modules.pipelines.tasks.task import Task
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
-from cognee.tasks.memify.review_conflicts.read_facts import read_entity_facts
-from cognee.tasks.memify.review_conflicts.review_entities import review_entities
+from cognee.tasks.memify.review_conflicts.plan_review import plan_review
+from cognee.tasks.memify.review_conflicts.review_batches import review_batches
 from cognee.tasks.memify.review_conflicts.write_conflicts import write_conflicts
 
 logger = get_logger("review_conflicts")
@@ -65,19 +65,22 @@ async def review_conflicts_pipeline(
     entity_ids: list[str] | None = None,
     since: datetime | None = None,
 ) -> ConflictReviewResult:
-    """Read this dataset's facts, review them in bounded LLM calls, write the conflicts found."""
+    """Plan the entities to review in batches, then read, review and write one batch at a time.
+
+    ``entity_ids=None`` reviews every entity that can be a subject. Each batch's facts
+    are read when its turn comes and let go once its conflicts are written, so a run's
+    memory follows the batches in flight and not the size of the graph.
+    """
     dataset_id = await _resolve_writable_dataset_id(dataset, user)
     # The runner returns only the run's status, so the reviewer reports the subjects
     # it could not review, and those too large for one call, by filling these lists.
     failed_entity_ids: list[str] = []
     skipped_entity_ids: list[str] = []
     result = await run_memify_tasks(
-        extraction_tasks=[
-            Task(read_entity_facts, entity_ids=entity_ids, since=since, needs_llm=False)
-        ],
+        extraction_tasks=[Task(plan_review, entity_ids=entity_ids, since=since, needs_llm=False)],
         enrichment_tasks=[
             Task(
-                review_entities,
+                review_batches,
                 failed_entity_ids=failed_entity_ids,
                 skipped_entity_ids=skipped_entity_ids,
             ),

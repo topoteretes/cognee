@@ -28,10 +28,14 @@ async def test_wrapper_passes_work_to_memify_and_reports_failed_entities(monkeyp
         assert kwargs["dataset"] == dataset_id
         assert kwargs["user"] is user
         assert not kwargs.get("run_in_background", False)
-        read = kwargs["extraction_tasks"][0]
-        assert read.default_params["kwargs"] == {"entity_ids": [], "since": since}
-        assert read.needs_llm is False
+        plan = kwargs["extraction_tasks"][0]
+        # The run is planned first and reviewed batch by batch: no task reads every entity.
+        assert plan.executable is module.plan_review
+        assert plan.default_params["kwargs"] == {"entity_ids": [], "since": since}
+        assert plan.needs_llm is False
         review, write = kwargs["enrichment_tasks"]
+        assert review.executable is module.review_batches
+        assert write.executable is module.write_conflicts
         assert write.task_config["batch_size"] == 1
         assert write.needs_llm is False
         assert write.default_params["kwargs"] == {}  # the writer keeps nothing across items
