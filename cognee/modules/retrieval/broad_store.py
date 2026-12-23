@@ -14,6 +14,7 @@ import email
 import email.utils
 import io
 import json
+import math
 import re
 import sqlite3
 import time
@@ -103,8 +104,15 @@ def _number(value: str) -> int | float | None:
     digits = cleaned.lstrip("+-")
     if len(digits) > 1 and digits[0] == "0" and digits[1] != ".":
         return None
-    number = float(cleaned.replace(",", ""))
-    return int(number) if "." not in cleaned and number.is_integer() else number
+    raw = cleaned.replace(",", "")
+    if "." not in raw:
+        number = int(raw)
+        # SQLite INTEGER is signed 64-bit; larger ints stay TEXT instead of losing precision.
+        return number if -(1 << 63) <= number < (1 << 63) else None
+    number = float(raw)
+    if not math.isfinite(number):
+        return None
+    return int(number) if number.is_integer() and abs(number) < (1 << 53) else number
 
 
 def _column_type(values: list[str]) -> str:

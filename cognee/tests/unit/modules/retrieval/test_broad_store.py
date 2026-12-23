@@ -61,6 +61,20 @@ def test_delimited_json_markdown_and_mail_documents_are_records():
 def test_numbers_keep_ids_and_european_decimals_as_text():
     assert (_number("1,234"), _number("7"), _number("2.5")) == (1234, 7, 2.5)
     assert _number("00123") is None and _number("12,34") is None and _number("nan") is None
+    assert _number("1234567890123456789") == 1234567890123456789
+    assert _number("9007199254740993") == 9007199254740993
+    assert _number("-9223372036854775808") == -9223372036854775808
+    assert _number("9223372036854775808") is None
+    assert _number("9" * 400) is None
+
+
+def test_sixty_four_bit_ids_stay_distinct_in_sql(store):
+    ids = [str(1234567890123456780 + i) for i in range(12)]
+    csv_text = "\n".join(["user_id,order_id"] + [f"{uid},9007199254740993" for uid in ids])
+    store.add_document("orders.csv", csv_text)
+
+    assert store.run("SELECT COUNT(DISTINCT user_id) FROM orders")[1] == [(12,)]
+    assert store.run("SELECT DISTINCT order_id FROM orders")[1] == [(9007199254740993,)]
 
 
 def test_a_dlt_row_gives_its_table_and_fields():
