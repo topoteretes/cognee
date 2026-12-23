@@ -55,6 +55,7 @@ async def build_document_index(
     data: Any,
     ctx: PipelineContext | None = None,
     link_documents: bool = True,
+    rows_per_write: int | None = None,
 ) -> list[GlobalContextSummary]:
     """Memify enrichment task: write the computed index, drop everything else.
 
@@ -62,6 +63,8 @@ async def build_document_index(
     document. Nothing reads it -- ``document_id`` on the bucket already carries
     the link -- so it is there to keep the graph connected when it is looked at.
     Turning it off only stops new writes; edges already in the graph stay.
+    ``rows_per_write`` is how many index nodes one write holds, and how many routing
+    rows one step of the mirror; left out, it is ``IMPROVE_INDEX_ROWS_PER_WRITE``.
     """
     if not isinstance(data, DatasetContent):
         raise TypeError("build_document_index expected a DatasetContent.")
@@ -89,11 +92,13 @@ async def build_document_index(
         unified_engine.vector,
         [str(summary.id) for summary in changed if str(summary.id) in data.existing_summary_texts],
     )
-    await persist_context_summaries(changed, ctx)
+    await persist_context_summaries(changed, ctx, rows_per_write)
     # The routing collection mirrors this index and reconciles against the full
     # desired set, not the diff, so a row it is missing is written too. Its rows
     # copy the vectors just written to this dataset's store.
-    await sync_dataset_routes(data.dataset_id, list(desired.values()), unified_engine.vector)
+    await sync_dataset_routes(
+        data.dataset_id, list(desired.values()), unified_engine.vector, rows_per_write
+    )
     changed_buckets = [summary for summary in changed if not summary.is_root]
     # A root the graph lacked took every surviving bucket's summarized_in edge
     # with it (a document deletion drops the root), so its rebuild links every

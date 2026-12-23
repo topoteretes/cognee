@@ -72,11 +72,10 @@ def build(documents=11):
 
 async def sync(monkeypatch, rows_per_step, build_result):
     dataset_id, document_ids, existing, desired, vectors = build_result
-    monkeypatch.setattr(index_module, "ROUTE_ROWS_PER_STEP", rows_per_step)
     engine = CountingEngine(existing=dict(existing))
     _patch(monkeypatch, engine, {dataset_id: document_ids})
     index_store = CountingIndexStore(vectors)
-    touched = await sync_dataset_routes(str(dataset_id), desired, index_store)
+    touched = await sync_dataset_routes(str(dataset_id), desired, index_store, rows_per_step)
     return touched, engine, index_store
 
 
@@ -119,3 +118,13 @@ async def test_a_row_without_a_vector_still_fails_the_sync(monkeypatch):
 
     with pytest.raises(LookupError, match="have no vector"):
         await sync(monkeypatch, 2, (dataset_id, document_ids, existing, desired, vectors))
+
+
+@pytest.mark.asyncio
+async def test_a_step_size_left_out_is_the_index_write_setting(monkeypatch):
+    monkeypatch.setattr(index_module, "_index_rows_per_write", lambda: 4)
+
+    _, engine, index_store = await sync(monkeypatch, None, build())
+
+    assert engine.read_sizes == [4, 4, 4]
+    assert index_store.read_sizes == [4, 2]

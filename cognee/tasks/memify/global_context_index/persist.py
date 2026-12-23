@@ -9,11 +9,12 @@ from cognee.infrastructure.databases.provenance import make_source_ref_key
 from cognee.infrastructure.databases.provenance.markers import stores_provenance_in_graph
 from cognee.infrastructure.databases.unified import get_unified_engine
 from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
+from cognee.modules.improve.config import get_improve_config
 from cognee.modules.pipelines.models import PipelineContext
 from cognee.tasks.storage import add_data_points
 from cognee.tasks.summarization.models import GlobalContextSummary
 
-from .constants import GLOBAL_CONTEXT_SUMMARY_COLLECTION, SUMMARIES_PER_WRITE
+from .constants import GLOBAL_CONTEXT_SUMMARY_COLLECTION
 from .ids import create_document_bucket_id, create_root_summary_id
 
 
@@ -87,12 +88,19 @@ def build_context_index_edges(
 async def persist_context_summaries(
     summary_datapoints: list[GlobalContextSummary],
     ctx: PipelineContext | None,
+    rows_per_write: int | None = None,
 ) -> None:
+    """Embed and store the index nodes, ``rows_per_write`` of them per write.
+
+    A write holds the vector of every node it was given, so a first build of a large
+    dataset goes out in several writes. Left out, ``rows_per_write`` is
+    ``IMPROVE_INDEX_ROWS_PER_WRITE``.
+    """
+    if rows_per_write is None:
+        rows_per_write = get_improve_config().index_rows_per_write
     storage_ctx = ensure_global_context_storage_context(ctx)
-    for start in range(0, len(summary_datapoints), SUMMARIES_PER_WRITE):
-        await add_data_points(
-            summary_datapoints[start : start + SUMMARIES_PER_WRITE], ctx=storage_ctx
-        )
+    for start in range(0, len(summary_datapoints), rows_per_write):
+        await add_data_points(summary_datapoints[start : start + rows_per_write], ctx=storage_ctx)
 
 
 async def remove_document_index(dataset_id: UUID | str, data_ids: list[UUID | str]) -> bool:

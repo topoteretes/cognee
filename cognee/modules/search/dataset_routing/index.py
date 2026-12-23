@@ -39,10 +39,6 @@ if TYPE_CHECKING:
 
 logger = get_logger("dataset_routing")
 
-# Routing rows one step reads or writes. A row is copied with its vector, so the rows
-# of a large dataset are compared and copied a page at a time, never all at once.
-ROUTE_ROWS_PER_STEP = 100
-
 
 def backend_access_control_enabled() -> bool:
     # Imported at call time: this module is reached from the data methods
@@ -50,6 +46,14 @@ def backend_access_control_enabled() -> bool:
     from cognee.context_global_variables import backend_access_control_enabled
 
     return backend_access_control_enabled()
+
+
+def _index_rows_per_write() -> int:
+    # Imported at call time, like the id functions below: the improve package
+    # imports the stages, whose pipelines lead back to this module.
+    from cognee.modules.improve.config import get_improve_config
+
+    return get_improve_config().index_rows_per_write
 
 
 def dataset_route_ids(dataset_id: UUID | str, document_ids: list[UUID | str]) -> list[str]:
@@ -69,7 +73,10 @@ def dataset_route_ids(dataset_id: UUID | str, document_ids: list[UUID | str]) ->
 
 
 async def sync_dataset_routes(
-    dataset_id: str, desired: list[GlobalContextSummary], index_engine
+    dataset_id: str,
+    desired: list[GlobalContextSummary],
+    index_engine,
+    rows_per_step: int | None = None,
 ) -> int:
     """Make the dataset's routing rows equal to ``desired``; returns how many rows changed.
 
@@ -89,11 +96,17 @@ async def sync_dataset_routes(
     makes the copy correct, and it is the assumption routing rests on anyway
     (the width check above is its guard).
 
+    The rows are compared and copied ``rows_per_step`` at a time, never all at
+    once: a row is copied with its vector. Left out, ``rows_per_step`` is
+    ``IMPROVE_INDEX_ROWS_PER_WRITE``, the size of the index's own writes.
+
     A sync that writes or deletes rows compacts the routing collection
     afterwards. A compaction failure is logged and does not fail the sync.
     """
     if not backend_access_control_enabled():
         return 0
+    if rows_per_step is None:
+        rows_per_step = _index_rows_per_write()
 
     engine = await get_dataset_route_engine()
     if not await routing_width_matches(engine):
@@ -106,8 +119,8 @@ async def sync_dataset_routes(
     stale: list[UUID] = []
     unchanged: set[str] = set()
     row_ids = sorted(addressable)
-    for start in range(0, len(row_ids), ROUTE_ROWS_PER_STEP):
-        page = row_ids[start : start + ROUTE_ROWS_PER_STEP]
+    for start in range(0, len(row_ids), rows_per_step):
+        page = row_ids[start : start + rows_per_step]
         existing = {
             str(row.id): (row.payload or {}).get("text")
             for row in await engine.retrieve(DATASET_ROUTE_COLLECTION, page)
@@ -121,8 +134,8 @@ async def sync_dataset_routes(
     changed = [summary for row_id, summary in wanted.items() if row_id not in unchanged]
     if stale:
         await engine.delete_data_points(DATASET_ROUTE_COLLECTION, stale)
-    for start in range(0, len(changed), ROUTE_ROWS_PER_STEP):
-        batch = changed[start : start + ROUTE_ROWS_PER_STEP]
+    for start in range(0, len(changed), rows_per_step):
+        batch = changed[start : start + rows_per_step]
         rows = await _index_rows(index_engine, dataset_id, batch)
         try:
             await engine.upsert_raw_vectors(

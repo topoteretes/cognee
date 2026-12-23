@@ -1,7 +1,7 @@
 """Task 1 of the ``from_entities`` method: read what a dataset contains, a page of documents at a time.
 
 The dataset is never read in one graph call. ``_read_document_pages`` yields the raw rows
-of a few documents at a time, and ``load_dataset_content`` keeps from each page only what
+of a page of documents at a time, and ``load_dataset_content`` keeps from each page only what
 the index names: ids, names, which chunk mentions which entity, and the text of the
 relations between the entities one document mentions. A page's chunk text and entity
 descriptions are let go before the next page is read, so the read's memory follows the
@@ -19,24 +19,26 @@ from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.graph.graph_db_interface import EdgeData, Node
 from cognee.infrastructure.engine import is_internal_node
 from cognee.modules.data.methods import get_dataset_data
+from cognee.modules.improve.config import get_improve_config
 from cognee.modules.pipelines.models import PipelineContext
 
 from .constants import DEFAULT_ENTITY_TYPE_NAME, ENTITY_NAME_MAX_CHARS
 from .ids import dataset_id_from_context
 from .models import DatasetContent, DatasetEntity
 
-# Documents whose chunks and entities one page of the read holds. It sets how much raw
-# graph data is in memory at once and leaves nothing out: every document is in one page.
-# A document is never split, because a bucket ranks the relations between the entities
-# its own chunks mention, and those entities have to be read together.
-DOCUMENTS_PER_PAGE = 50
-
 
 async def load_dataset_content(
     data: Any = None,
     ctx: PipelineContext | None = None,
+    documents_per_page: int | None = None,
 ) -> DatasetContent:
     """Memify extraction task: read everything the index needs, one page of documents at a time.
+
+    ``documents_per_page`` is how many documents one page holds: their chunks and
+    entities are in memory together. Left out, it is ``IMPROVE_INDEX_DOCUMENTS_PER_PAGE``.
+    It sets how much raw graph data is held at once and leaves nothing out: every
+    document is in one page, and none is split, because a bucket ranks the relations
+    between the entities its own chunks mention.
 
     The rows go straight into ``DatasetContent``. Building a ``CogneeGraph`` over
     them first would cost a pydantic model and a numpy array per node, an id hash
@@ -55,6 +57,8 @@ async def load_dataset_content(
 
     # Usually the graph holds this dataset alone. When datasets share one database
     # (backend access control off), its documents are the ones it has records for.
+    if documents_per_page is None:
+        documents_per_page = get_improve_config().index_documents_per_page
     document_ids = {str(data_item.id) for data_item in await get_dataset_data(UUID(dataset_id))}
     graph_engine = await get_graph_engine()
 
@@ -64,7 +68,9 @@ async def load_dataset_content(
     chunks_by_entity: dict[str, set[str]] = {}
     type_by_entity: dict[str, str] = {}
     relations: dict[tuple[str, str], dict[str, str]] = {}
-    async for nodes, edges in _read_document_pages(graph_engine, sorted(document_ids)):
+    async for nodes, edges in _read_document_pages(
+        graph_engine, sorted(document_ids), documents_per_page
+    ):
         page_nodes = _parse_nodes(nodes, dataset_id, document_ids)
         page_edges = _parse_edges(edges, page_nodes)
         for document_id, name in page_nodes.document_names.items():
@@ -112,9 +118,9 @@ async def load_dataset_content(
 
 
 async def _read_document_pages(
-    graph_engine, document_ids: list[str]
+    graph_engine, document_ids: list[str], documents_per_page: int
 ) -> AsyncIterator[tuple[list[Node], list[EdgeData]]]:
-    """Yield the raw rows of DOCUMENTS_PER_PAGE documents at a time.
+    """Yield the raw rows of ``documents_per_page`` documents at a time.
 
     A page holds its documents' chunks, the entities those chunks mention, every edge
     between two of them, and the types of the entities no earlier page has typed. An
@@ -126,8 +132,8 @@ async def _read_document_pages(
     edge among the nodes it reached, whatever the edge types that led to them.
     """
     typed_entity_ids: set[str] = set()
-    for start in range(0, len(document_ids), DOCUMENTS_PER_PAGE):
-        page = document_ids[start : start + DOCUMENTS_PER_PAGE]
+    for start in range(0, len(document_ids), documents_per_page):
+        page = document_ids[start : start + documents_per_page]
         document_nodes, _ = await graph_engine.get_neighborhood(
             page, depth=1, edge_types=["is_part_of"]
         )

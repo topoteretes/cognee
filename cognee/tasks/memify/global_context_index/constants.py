@@ -16,6 +16,3 @@ DOCUMENT_BUCKET_MAX_RELATIONS = 40
 ROOT_MAX_ENTITIES = 40
 ROOT_MAX_TYPES = 20
 ROOT_MAX_DOCUMENTS = 40
-# Index nodes one write embeds and stores. A write holds the vector of every node it
-# was given, so a first build of a large dataset goes out in several writes.
-SUMMARIES_PER_WRITE = 100

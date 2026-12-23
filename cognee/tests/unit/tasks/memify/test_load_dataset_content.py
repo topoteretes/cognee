@@ -69,7 +69,9 @@ class Graph:
         ], []
 
 
-async def load(monkeypatch, nodes, edges, *, dataset_id, document_ids, graph=None):
+async def load(
+    monkeypatch, nodes, edges, *, dataset_id, document_ids, graph=None, documents_per_page=50
+):
     """Run the task for a dataset whose data records are ``document_ids``."""
     graph = graph or Graph(nodes, edges)
     monkeypatch.setattr(
@@ -81,7 +83,9 @@ async def load(monkeypatch, nodes, edges, *, dataset_id, document_ids, graph=Non
         AsyncMock(return_value=[SimpleNamespace(id=document_id) for document_id in document_ids]),
     )
     ctx = PipelineContext(dataset=SimpleNamespace(id=dataset_id))
-    return await load_dataset_content_module.load_dataset_content(None, ctx)
+    return await load_dataset_content_module.load_dataset_content(
+        None, ctx, documents_per_page=documents_per_page
+    )
 
 
 @pytest.mark.asyncio
@@ -305,9 +309,15 @@ async def test_pages_give_the_index_one_read_of_the_whole_graph_does(
 ):
     dataset_id = str(uuid4())
     nodes, edges, document_ids = company_dataset()
-    monkeypatch.setattr(load_dataset_content_module, "DOCUMENTS_PER_PAGE", documents_per_page)
 
-    paged = await load(monkeypatch, nodes, edges, dataset_id=dataset_id, document_ids=document_ids)
+    paged = await load(
+        monkeypatch,
+        nodes,
+        edges,
+        dataset_id=dataset_id,
+        document_ids=document_ids,
+        documents_per_page=documents_per_page,
+    )
     whole = content_of_one_read(nodes, edges, dataset_id, document_ids)
 
     assert paged.document_by_chunk == whole.document_by_chunk
@@ -328,10 +338,15 @@ async def test_pages_give_the_index_one_read_of_the_whole_graph_does(
 async def test_no_read_covers_more_than_a_page_of_documents(monkeypatch):
     nodes, edges, document_ids = company_dataset()
     graph = Graph(nodes, edges)
-    monkeypatch.setattr(load_dataset_content_module, "DOCUMENTS_PER_PAGE", 2)
 
     await load(
-        monkeypatch, nodes, edges, dataset_id=str(uuid4()), document_ids=document_ids, graph=graph
+        monkeypatch,
+        nodes,
+        edges,
+        dataset_id=str(uuid4()),
+        document_ids=document_ids,
+        graph=graph,
+        documents_per_page=2,
     )
 
     document_reads = [ids for ids, types in graph.neighborhood_reads if types == ["is_part_of"]]
@@ -347,10 +362,15 @@ async def test_no_read_covers_more_than_a_page_of_documents(monkeypatch):
 async def test_an_entity_is_typed_once_however_many_documents_mention_it(monkeypatch):
     nodes, edges, document_ids = company_dataset()
     graph = Graph(nodes, edges)
-    monkeypatch.setattr(load_dataset_content_module, "DOCUMENTS_PER_PAGE", 1)
 
     content = await load(
-        monkeypatch, nodes, edges, dataset_id=str(uuid4()), document_ids=document_ids, graph=graph
+        monkeypatch,
+        nodes,
+        edges,
+        dataset_id=str(uuid4()),
+        document_ids=document_ids,
+        graph=graph,
+        documents_per_page=1,
     )
 
     typed = [
@@ -360,3 +380,27 @@ async def test_an_entity_is_typed_once_however_many_documents_mention_it(monkeyp
     assert typed.count("e_group") == 1  # every document mentions it
     assert content.entities["e_group"].type_name == "Company"
     assert len(content.entities["e_group"].chunk_ids) == 7
+
+
+@pytest.mark.asyncio
+async def test_a_page_size_left_out_is_the_setting(monkeypatch):
+    nodes, edges, document_ids = company_dataset()
+    graph = Graph(nodes, edges)
+    monkeypatch.setattr(
+        load_dataset_content_module,
+        "get_improve_config",
+        lambda: SimpleNamespace(index_documents_per_page=3),
+    )
+
+    await load(
+        monkeypatch,
+        nodes,
+        edges,
+        dataset_id=str(uuid4()),
+        document_ids=document_ids,
+        graph=graph,
+        documents_per_page=None,
+    )
+
+    document_reads = [ids for ids, types in graph.neighborhood_reads if types == ["is_part_of"]]
+    assert [len(ids) for ids in document_reads] == [3, 3, 1]

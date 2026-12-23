@@ -33,7 +33,6 @@ def writes(monkeypatch):
         calls.append((list(data_points), ctx))
 
     monkeypatch.setattr(persist_module, "add_data_points", add_data_points)
-    monkeypatch.setattr(persist_module, "SUMMARIES_PER_WRITE", 3)
     return calls
 
 
@@ -43,7 +42,7 @@ async def test_summaries_are_written_a_batch_at_a_time_in_order(writes):
     nodes = summaries(8, dataset_id)
     ctx = PipelineContext(dataset=SimpleNamespace(id=dataset_id))
 
-    await persist_module.persist_context_summaries(nodes, ctx)
+    await persist_module.persist_context_summaries(nodes, ctx, rows_per_write=3)
 
     assert [len(batch) for batch, _ in writes] == [3, 3, 2]
     assert [node for batch, _ in writes for node in batch] == nodes  # each once, none lost
@@ -57,9 +56,22 @@ async def test_a_batch_that_fits_is_one_write_and_nothing_is_no_write(writes):
     dataset_id = str(uuid4())
     ctx = PipelineContext(dataset=SimpleNamespace(id=dataset_id))
 
-    await persist_module.persist_context_summaries(summaries(3, dataset_id), ctx)
+    await persist_module.persist_context_summaries(summaries(3, dataset_id), ctx, rows_per_write=3)
     assert [len(batch) for batch, _ in writes] == [3]
 
     writes.clear()
-    await persist_module.persist_context_summaries([], ctx)
+    await persist_module.persist_context_summaries([], ctx, rows_per_write=3)
     assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_a_write_size_left_out_is_the_setting(writes, monkeypatch):
+    dataset_id = str(uuid4())
+    ctx = PipelineContext(dataset=SimpleNamespace(id=dataset_id))
+    monkeypatch.setattr(
+        persist_module, "get_improve_config", lambda: SimpleNamespace(index_rows_per_write=5)
+    )
+
+    await persist_module.persist_context_summaries(summaries(12, dataset_id), ctx)
+
+    assert [len(batch) for batch, _ in writes] == [5, 5, 2]

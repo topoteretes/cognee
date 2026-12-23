@@ -251,6 +251,7 @@ async def test_only_changed_nodes_are_written_and_everything_else_is_deleted(mon
         }
     )
     deleted, persisted, edges, routed, dropped_vectors = [], [], [], [], []
+    sizes = []
 
     async def fake_engine():
         return SimpleNamespace(graph="graph", vector="vector")
@@ -262,14 +263,16 @@ async def test_only_changed_nodes_are_written_and_everything_else_is_deleted(mon
         assert vector_engine == "vector"
         dropped_vectors.extend(ids)
 
-    async def fake_persist(summaries, ctx):
+    async def fake_persist(summaries, ctx, rows_per_write):
         persisted.extend(summaries)
+        sizes.append(rows_per_write)
 
     async def fake_edges(edges_by_relationship, engine, ctx=None):
         edges.append(edges_by_relationship)
 
-    async def fake_sync_routes(dataset_id, desired, index_engine):
+    async def fake_sync_routes(dataset_id, desired, index_engine, rows_per_step):
         routed.append((dataset_id, [summary.id for summary in desired]))
+        sizes.append(rows_per_step)
 
     monkeypatch.setattr(build_document_index_module, "get_unified_engine", fake_engine)
     monkeypatch.setattr(build_document_index_module, "delete_context_index_nodes", fake_delete)
@@ -280,10 +283,12 @@ async def test_only_changed_nodes_are_written_and_everything_else_is_deleted(mon
     monkeypatch.setattr(build_document_index_module, "persist_context_index_edges", fake_edges)
     monkeypatch.setattr(build_document_index_module, "sync_dataset_routes", fake_sync_routes)
 
-    changed = await build_document_index_module.build_document_index(content)
+    changed = await build_document_index_module.build_document_index(content, rows_per_write=7)
 
     assert [summary.id for summary in changed] == [beta.id]
     assert [summary.id for summary in persisted] == [beta.id]
+    # One size for the index's own write and for the copy to the routing collection.
+    assert sizes == [7, 7]
     assert deleted == ["bucket-of-a-deleted-document"]
     # The changed bucket keeps its id, so its stale vector is dropped before the rewrite.
     assert dropped_vectors == [str(beta.id)]

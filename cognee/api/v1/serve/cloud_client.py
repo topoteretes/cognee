@@ -403,6 +403,8 @@ class CloudClient:
             payload["session_ids"] = list(kwargs["session_ids"])
         if kwargs.get("build_global_context_index"):
             payload["build_global_context_index"] = True
+        if kwargs.get("global_context_index_config"):
+            payload["global_context_index_config"] = kwargs["global_context_index_config"]
         if kwargs.get("build_truth_subspace"):
             payload["build_truth_subspace"] = True
         if kwargs.get("review_conflicts") is not None:

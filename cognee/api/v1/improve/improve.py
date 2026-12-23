@@ -56,6 +56,10 @@ from cognee.modules.improve import (
     stage_names,
     validate_stages_disabled,
 )
+from cognee.modules.improve.config import (
+    GlobalContextIndexConfig,
+    validate_global_context_index_config,
+)
 from cognee.modules.improve.result import LEGACY_CUSTOM_TASKS_STAGE_NAME
 from cognee.modules.improve.stages import LegacyCustomTasksStage
 from cognee.modules.migrations.startup import run_migrations_and_block
@@ -97,6 +101,10 @@ class ImproveKwargs(TypedDict, total=False):
     """
 
     user: object
+    # How much one step of the global context index build reads and writes, for
+    # this call (GlobalContextIndexConfig: documents_per_page, rows_per_write). A
+    # key left out takes its IMPROVE_INDEX_* setting; the index stored is the same.
+    global_context_index_config: GlobalContextIndexConfig
     feedback_alpha: float
     # Deprecated, see LEGACY_TASK_OPTIONS / LEGACY_SCOPE_OPTIONS.
     extraction_tasks: list
@@ -576,6 +584,10 @@ async def _resolve_inputs(
         capabilities=GraphCapabilities.assume_supported(),
         feedback_alpha=feedback_alpha,
         build_global_context_index=build_global_context_index,
+        # An unknown key or a value below 1 fails here, before the lock or any stage.
+        global_context_index_config=validate_global_context_index_config(
+            overrides.get("global_context_index_config")
+        ),
         build_truth_subspace=build_truth_subspace,
         review_conflicts=review_conflicts,
         checkout=checkout,

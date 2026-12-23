@@ -15,6 +15,8 @@ Environment variables (prefix ``IMPROVE_``)::
     IMPROVE_FEEDBACK_ALPHA=0.1         # learning rate for feedback weights, (0, 1]
     IMPROVE_REVIEW_CONFLICTS=true      # review source facts and dated conflicts
     IMPROVE_GLOBAL_CONTEXT_INDEX=true  # build the global context index (dataset routing reads it)
+    IMPROVE_INDEX_DOCUMENTS_PER_PAGE=50  # documents one read of the index build covers
+    IMPROVE_INDEX_ROWS_PER_WRITE=100   # index nodes or routing rows one write of it holds
     IMPROVE_EFFECTIVE_DATE_KEY=effective_date  # document metadata source-date key
     IMPROVE_TRACE_WINDOW_STEPS=0       # agent trace steps per persisted document; 0 = all pending
     IMPROVE_TRACE_WINDOWS_PER_RUN=0    # max agent trace documents per run; 0 = drain
@@ -25,8 +27,9 @@ Environment variables (prefix ``IMPROVE_``)::
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, ConfigDict, Field, TypeAdapter, field_validator, with_config
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from typing_extensions import TypedDict
 
 from cognee.shared.logging_utils import get_logger
 
@@ -47,6 +50,11 @@ class ImproveConfig(BaseSettings):
     # unindexed dataset is searched only when the routed ones retrieve
     # nothing (or when no dataset is indexed at all).
     global_context_index: bool = True
+    # The index build reads and writes in steps. These are the defaults of
+    # improve(global_context_index_config=...), described on GlobalContextIndexConfig.
+    # The root written again after a document deletion uses them too.
+    index_documents_per_page: int = Field(default=50, ge=1)
+    index_rows_per_write: int = Field(default=100, ge=1)
     effective_date_key: str = "effective_date"
     # Debounce for automatic improves (plan item B6). The defaults mean "no
     # debounce": every trigger runs, exactly as today. With debounce_seconds
@@ -178,3 +186,31 @@ def get_improve_config() -> ImproveConfig:
     if removed:
         logger.warning("IMPROVE_STAGES_DISABLED names removed stage(s) %s; ignoring them", removed)
     return config
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class GlobalContextIndexConfig(TypedDict, total=False):
+    """How much one step of the index build holds, as ``improve(global_context_index_config=...)``.
+
+    A key left out takes its ``IMPROVE_INDEX_*`` setting. Both trade memory for speed and
+    neither changes the index that is stored.
+    """
+
+    # Documents one read covers: their chunks, the entities those mention and the edges
+    # between them are in memory together. A document is never split, so one very large
+    # document is still one page. Larger pages make fewer graph reads.
+    documents_per_page: Annotated[int, Field(ge=1)]
+    # Index nodes one write embeds and stores, and routing rows one step compares or
+    # copies. A write holds the vector of every row it was given. Larger writes make
+    # fewer store commits.
+    rows_per_write: Annotated[int, Field(ge=1)]
+
+
+_GLOBAL_CONTEXT_INDEX_CONFIG = TypeAdapter(GlobalContextIndexConfig)
+
+
+def validate_global_context_index_config(
+    config: GlobalContextIndexConfig | None,
+) -> GlobalContextIndexConfig:
+    """The call's own options; an unknown key or a value that is not an int >= 1 raises."""
+    return _GLOBAL_CONTEXT_INDEX_CONFIG.validate_python({} if config is None else config)
