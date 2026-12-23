@@ -226,7 +226,7 @@ and detected numeric identifiers become placeholder strings. The prompt hash and
 counts describe the original content. If the model is missing or scrubbing fails, capture
 writes only metadata. Scrubbing runs on the writer thread and takes up to about two seconds
 for a large extraction call; while 1000 calls wait to be scrubbed, new calls are recorded as
-metadata only and their count is logged at exit.
+metadata only, with a warning at most once a minute that counts them.
 
 Detection uses English names and a set of identifier patterns (emails, phone numbers, credit
 cards, US social security numbers, URLs, IP addresses) and can miss personal data. Locations

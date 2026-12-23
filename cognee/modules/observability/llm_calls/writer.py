@@ -12,6 +12,7 @@ import queue
 import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
+from time import monotonic
 
 from cognee.shared.logging_utils import get_logger
 
@@ -20,6 +21,7 @@ logger = get_logger("llm_call_capture")
 _STOP = object()
 # Records waiting to be scrubbed on the writer thread; each holds its call's full content.
 MAX_DEFERRED_RECORDS = 1000
+BACKLOG_WARNING_INTERVAL_SECONDS = 60
 
 
 class JsonlWriter:
@@ -35,6 +37,8 @@ class JsonlWriter:
         self._discarded = 0
         self._deferred_slots = threading.BoundedSemaphore(MAX_DEFERRED_RECORDS)
         self._deferred_rejected = 0
+        self._rejected_since_warning = 0
+        self._last_backlog_warning: float | None = None
         self._thread = threading.Thread(
             target=self._run, name="cognee-llm-call-capture", daemon=True
         )
@@ -53,13 +57,21 @@ class JsonlWriter:
         False, with nothing queued, while ``MAX_DEFERRED_RECORDS`` are already waiting.
         """
         if not self._deferred_slots.acquire(blocking=False):
-            if self._deferred_rejected == 0:
-                logger.warning(
-                    "LLM call capture has %d records waiting to be scrubbed, "
-                    "recording metadata only until they are written",
-                    MAX_DEFERRED_RECORDS,
-                )
             self._deferred_rejected += 1
+            self._rejected_since_warning += 1
+            now = monotonic()
+            if (
+                self._last_backlog_warning is None
+                or now - self._last_backlog_warning >= BACKLOG_WARNING_INTERVAL_SECONDS
+            ):
+                logger.warning(
+                    "LLM call capture scrub backlog is full (%d records waiting): "
+                    "%d calls recorded as metadata only since the last warning",
+                    MAX_DEFERRED_RECORDS,
+                    self._rejected_since_warning,
+                )
+                self._last_backlog_warning = now
+                self._rejected_since_warning = 0
             return False
 
         def render_and_release() -> str:

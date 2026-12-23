@@ -475,3 +475,22 @@ def test_a_name_made_of_common_words_leaves_those_words_alone(name, rest):
     assert scrubbed["output"] == output
     assert scrubbed["text_input"].endswith(rest)
     assert name not in scrubbed["text_input"]
+
+
+def test_a_full_scrub_backlog_warns_at_most_once_a_minute(capture_env, monkeypatch, caplog):
+    monkeypatch.setattr(writer_module, "MAX_DEFERRED_RECORDS", 1)
+    clock = iter([0.0, 30.0, 61.0, 62.0])
+    monkeypatch.setattr(writer_module, "monotonic", lambda: next(clock))
+    directory = capture_env(ENABLED="true", DIRECTORY=str(capture_env()))
+    release = threading.Event()
+    writer = llm_calls._get_writer(str(directory))
+    assert writer.put_deferred(lambda: release.wait(5) and "{}")
+
+    for _ in range(4):
+        assert not writer.put_deferred(lambda: "{}")
+    release.set()
+
+    warnings = [r.getMessage() for r in caplog.records if "scrub backlog is full" in r.getMessage()]
+    assert len(warnings) == 2
+    assert "1 calls recorded as metadata only" in warnings[0]
+    assert "2 calls recorded as metadata only" in warnings[1]
