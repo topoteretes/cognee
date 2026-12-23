@@ -112,23 +112,13 @@ def test_review_batch_settings_are_at_least_one(field, value):
         ImproveConfig(_env_file=None, **{field: value})
 
 
-def test_review_conflicts_config_takes_the_calls_keys_then_the_settings(monkeypatch):
+def test_review_batch_options_take_the_calls_keys_then_the_settings():
     settings = ImproveConfig(
         _env_file=None, review_evidence_rows_per_batch=400, review_concurrent_batches=5
     )
-    monkeypatch.setattr(config_module, "get_improve_config", lambda: settings)
-    resolve = config_module.resolve_review_conflicts_config
-
-    assert resolve(None) == {"evidence_rows_per_batch": 400, "concurrent_batches": 5}
-    assert resolve({}) == {"evidence_rows_per_batch": 400, "concurrent_batches": 5}
-    assert resolve({"concurrent_batches": 2}) == {
-        "evidence_rows_per_batch": 400,
-        "concurrent_batches": 2,
-    }
-    assert resolve({"evidence_rows_per_batch": 9, "concurrent_batches": 1}) == {
-        "evidence_rows_per_batch": 9,
-        "concurrent_batches": 1,
-    }
+    overrides = {"evidence_rows_per_batch": 5000, "concurrent_batches": 8}
+    assert settings.review_batch_options(overrides).model_dump() == overrides
+    assert settings.review_batch_options({"evidence_rows_per_batch": 5000}).concurrent_batches == 5
 
 
 @pytest.mark.parametrize(

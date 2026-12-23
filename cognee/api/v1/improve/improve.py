@@ -358,9 +358,10 @@ async def improve(
     kwargs, legacy_memify = _split_legacy_options(node_name, kwargs)
     # An unknown key or a value below 1 is refused here, before anything is sent,
     # recorded or written: the dataset is not created and no failed improve is recorded.
-    kwargs["review_conflicts_config"] = validate_review_conflicts_config(
-        kwargs.get("review_conflicts_config")
-    )
+    if kwargs.get("review_conflicts_config") is not None:
+        kwargs["review_conflicts_config"] = validate_review_conflicts_config(
+            kwargs["review_conflicts_config"]
+        )
     session_ids = [s for s in map(normalize_session_id, session_ids or []) if s]
 
     # The remote path forwards the raw values: a server applies its own env.
@@ -591,8 +592,9 @@ async def _resolve_inputs(
         build_global_context_index=build_global_context_index,
         build_truth_subspace=build_truth_subspace,
         review_conflicts=review_conflicts,
-        # Validated by improve() before it did anything else.
-        review_conflicts_config=overrides.get("review_conflicts_config", {}),
+        review_conflicts_config=config.review_batch_options(
+            overrides.get("review_conflicts_config") or {}
+        ),
         checkout=checkout,
         legacy_memify=legacy_memify,
     )

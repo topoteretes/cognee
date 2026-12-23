@@ -15,7 +15,7 @@ from typing import Any
 from uuid import UUID
 
 from .capabilities import GraphCapabilities
-from .config import ImproveConfig, ReviewConflictsConfig
+from .config import ImproveConfig, ReviewBatchOptions
 from .constants import DEFAULT_FEEDBACK_ALPHA
 
 
@@ -33,9 +33,7 @@ class ImproveRunInputs:
     build_global_context_index: bool = False
     build_truth_subspace: bool = False
     review_conflicts: bool = True
-    # The call's improve(review_conflicts_config=...), validated. A key it leaves
-    # out takes its IMPROVE_REVIEW_* setting when the review starts.
-    review_conflicts_config: ReviewConflictsConfig = field(default_factory=dict)
+    review_conflicts_config: ReviewBatchOptions | None = None
     # The folder of the project's checkout on this machine, for the stages that hold
     # coding lessons to the quality gate (``session_distillation.lesson_gate``).
     checkout: str | None = None

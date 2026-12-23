@@ -21,7 +21,7 @@ from cognee.tasks.memify.review_conflicts.read_facts import (
     read_stored_conflicts,
 )
 
-from .config import ReviewConflictsConfig
+from .config import ReviewBatchOptions, ReviewConflictsConfig
 from .watermarks import StageWatermark
 
 # The watermark stamp field that lists the entities the next review must review again.
@@ -73,7 +73,7 @@ async def review_conflicts(
     *,
     dataset: Dataset,
     user: User,
-    config: ReviewConflictsConfig | None = None,
+    config: ReviewConflictsConfig | ReviewBatchOptions | None = None,
 ) -> ConflictReviewResult | None:
     """Review the entities changed since the last review, those it left to retry, and repairs.
 

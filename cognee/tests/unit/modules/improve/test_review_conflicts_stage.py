@@ -16,6 +16,7 @@ from cognee.modules.improve import (
     stages,
     watermarks,
 )
+from cognee.modules.improve.config import ReviewBatchOptions
 from cognee.modules.improve.stage import execute_stage
 from cognee.modules.pipelines.models import PipelineRunCompleted, PipelineRunErrored
 
@@ -34,7 +35,9 @@ def review(monkeypatch):
         config=ImproveConfig(),
         capabilities=GraphCapabilities.assume_supported(),
         review_conflicts=True,
-        review_conflicts_config={"concurrent_batches": 4},
+        review_conflicts_config=ReviewBatchOptions(
+            evidence_rows_per_batch=250, concurrent_batches=4
+        ),
         improve_operation_id=uuid4(),
     )
     completed = PipelineRunCompleted(
@@ -102,7 +105,7 @@ async def test_completed_review_reads_and_stamps_the_watermark(review):
         watermark,
         dataset=review.inputs.dataset,
         user=review.inputs.user,
-        config={"concurrent_batches": 4},
+        config=ReviewBatchOptions(evidence_rows_per_batch=250, concurrent_batches=4),
     )
 
 

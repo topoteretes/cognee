@@ -200,6 +200,9 @@ def test_rejects_feedback_alpha_outside_unit_interval(client, improve_stub, alph
 @pytest.mark.parametrize(
     "config",
     [
+        0,
+        "",
+        [],
         {"concurrent_batches": 0},
         {"evidence_rows_per_batch": -2},
         {"concurrent_batches": "4"},

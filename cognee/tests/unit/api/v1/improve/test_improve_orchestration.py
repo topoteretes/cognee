@@ -582,6 +582,7 @@ async def test_remote_client_passthrough_forwards_every_option(harness, monkeypa
     assert kwargs["build_global_context_index"] is True
     assert kwargs["build_truth_subspace"] is True
     assert kwargs["review_conflicts"] is True
+    assert "review_conflicts_config" not in kwargs
     assert kwargs["run_in_background"] is True
     assert isinstance(result, ImproveResult)
     assert result.stages == []
@@ -625,11 +626,15 @@ async def test_review_conflicts_config_reaches_the_stages_validated(harness):
     stage = FakeStage("a")
     harness.use_stages([stage])
 
+    harness.set_config(review_evidence_rows_per_batch=400, review_concurrent_batches=5)
     await harness.improve()
-    assert stage.seen_inputs[0].review_conflicts_config == {}
 
-    await harness.improve(review_conflicts_config={"concurrent_batches": 6})
-    assert stage.seen_inputs[1].review_conflicts_config == {"concurrent_batches": 6}
+    harness.set_config(review_evidence_rows_per_batch=500, review_concurrent_batches=2)
+    await harness.improve(review_conflicts_config={"concurrent_batches": 8})
+
+    first, second = (inputs.review_conflicts_config for inputs in stage.seen_inputs)
+    assert (first.evidence_rows_per_batch, first.concurrent_batches) == (400, 5)
+    assert (second.evidence_rows_per_batch, second.concurrent_batches) == (500, 8)
 
     for refused in (
         {"concurrent_batches": 0},
@@ -644,9 +649,26 @@ async def test_review_conflicts_config_reaches_the_stages_validated(harness):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("options", [None, {}, {"evidence_rows_per_batch": 5_000}])
+async def test_remote_review_sends_only_the_callers_overrides(harness, monkeypatch, options):
+    from unittest.mock import AsyncMock
+
+    client = AsyncMock()
+    client.improve.return_value = {"stages": []}
+    monkeypatch.setattr(harness.improve_mod, "get_remote_client", lambda: client)
+    harness.set_config(review_evidence_rows_per_batch=400, review_concurrent_batches=5)
+
+    await harness.improve(review_conflicts_config=options)
+
+    assert client.improve.await_args.kwargs.get("review_conflicts_config") == options
+    assert harness.resolve_calls == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("options", [0, [], "", {"concurrent_batches": 0}])
 async def test_a_bad_review_config_is_refused_before_anything_is_sent_or_written(
-    harness, monkeypatch, remote
+    harness, monkeypatch, remote, options
 ):
     from unittest.mock import AsyncMock
 
@@ -656,7 +678,7 @@ async def test_a_bad_review_config_is_refused_before_anything_is_sent_or_written
         monkeypatch.setattr(harness.improve_mod, "get_remote_client", lambda: client)
 
     with pytest.raises(ValueError):
-        await harness.improve(dataset="new_name", review_conflicts_config={"concurrent_batches": 0})
+        await harness.improve(dataset="new_name", review_conflicts_config=options)
 
     # The name was never resolved, so no dataset was created for it, the database was not
     # migrated, no improve was recorded as failed and nothing went to a remote server.
