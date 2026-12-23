@@ -427,10 +427,19 @@ async def test_entity_evidence_counts_rows_and_links_claims_without_reading_the_
                 row(chunk, alice, "contains", kind="structural"),
                 row(chunk, uuid4(), "is_part_of", kind="structural"),  # names no entity
                 row(alice, alice, "knows"),  # a claim about itself links nothing
-                row(uuid4(), uuid4(), "has_ceo", dataset_id=uuid4()),  # another dataset
+                row(acme, uuid4(), "has_ceo", dataset_id=uuid4()),  # another dataset
             ]
         )
         await session.commit()
+
+    endpoints = await lookup.get_evidence_endpoints(dataset_id, [str(acme), str(year)])
+    assert len(endpoints) == 5
+    assert set(endpoints.values()) == {
+        (str(acme), str(alice)),
+        (str(acme), str(bob)),
+        (str(acme), str(year)),
+        (str(chunk), str(acme)),
+    }
 
     everything = await lookup.get_entity_evidence(dataset_id)
     # Each row counts for the entities it names: a claim for both ends, a statement for its target.

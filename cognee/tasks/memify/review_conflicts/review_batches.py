@@ -7,11 +7,10 @@ of several batches wait at the same time. Only the waiting is shared: every
 item still leaves through this task's one stream, so the writer handles one at a time
 and no two writes overlap.
 
-A run gives the result of reviewing its batches one after another in plan order. Two
-batches affect each other only through a fact that links an entity of one to an entity of
-the other: the later batch must read the marks and conflicts the earlier one wrote. A
-batch whose facts touch an earlier batch that had not finished when it was read is
-therefore put back, and read again once that batch has finished.
+The plan orders batches linked by stored conflicts, including those whose facts
+were deleted. Live facts can reveal more links during a read. A batch whose facts
+touch an earlier batch that had not finished when it was read is put back and
+read again once that batch has finished.
 """
 
 import asyncio

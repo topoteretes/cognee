@@ -17,9 +17,11 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 import pytest
 
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
+from cognee.modules.engine.models import FactConflict
 from cognee.modules.engine.utils.generate_edge_object_id import generate_edge_object_id
 from cognee.modules.pipelines.models import PipelineContext
 from cognee.modules.provenance.edge_evidence.lookup import EdgeEvidenceRecord, EntityEvidence
+from cognee.tasks.memify.consolidate_entities import plan_edge_repointing
 from cognee.tasks.memify.review_conflicts import plan_review, read_facts, write_conflicts
 from cognee.tasks.memify.review_conflicts.models import (
     AcceptedConflict,
@@ -514,6 +516,7 @@ def build_run(monkeypatch, delay_seed):
     vector = SimpleNamespace(delete_data_points=AsyncMock())
     monkeypatch.setattr(plan_review, "get_graph_engine", AsyncMock(return_value=graph))
     monkeypatch.setattr(plan_review, "get_entity_evidence", get_entity_evidence)
+    monkeypatch.setattr(plan_review, "get_evidence_endpoints", AsyncMock(return_value=facts))
     monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 6)
     monkeypatch.setattr(read_facts, "get_graph_engine", AsyncMock(return_value=graph))
     monkeypatch.setattr(read_facts, "backend_access_control_enabled", lambda: True)
@@ -529,6 +532,66 @@ def build_run(monkeypatch, delay_seed):
     monkeypatch.setattr(write_conflicts, "add_data_points", store)
     ctx = PipelineContext(dataset=SimpleNamespace(id=dataset_id), data_item={})
     return graph, ctx
+
+
+@pytest.mark.asyncio
+async def test_first_review_follows_cited_facts_after_consolidation(monkeypatch):
+    graph, ctx = build_run(monkeypatch, delay_seed=0)
+    duplicate = next(k for k, node in graph.nodes.items() if node["name"] == "Company 17")
+    canonical = graph.node("Company-17")
+    edges = [(*key, props) for key, props in graph.edges.items()]
+    await graph.add_edges(plan_edge_repointing(edges, {duplicate: canonical}))
+    await graph.delete_nodes([duplicate])
+
+    plan = await plan_review.plan_review(None, ctx=ctx)
+    assert duplicate not in plan.batch_of
+    batch = plan.batches[plan.batch_of[canonical]]
+    scope = await plan.read_batch(batch)
+    cited = [fact for fact in scope.facts.values() if fact["source"] == canonical]
+    assert len(cited) == 2 and all(fact["sources"] for fact in cited)
+    comparisons = review_entities.find_fact_comparisons(scope.facts, scope.nodes, None)
+    assert canonical in review_entities.select_subject_ids(scope, comparisons)
+
+
+@pytest.mark.asyncio
+async def test_value_waits_for_conflict_repair_after_its_link_was_removed(monkeypatch):
+    graph, ctx = build_run(monkeypatch, delay_seed=0)
+    owner, value = sorted(
+        key for key, node in graph.nodes.items() if node["name"] in ("Company 17", "Company 18")
+    )
+    # The old link and its citing chunk have gone. These two subjects now have
+    # independent claims, but the second subject's header still names the conflict.
+    stored = FactConflict(
+        dataset_id=str(ctx.dataset.id),
+        about_id=owner,
+        attribute="has_ceo",
+        kind="fixed",
+        status="unresolved",
+        text="Earlier conflict",
+        values=[value],
+        sources=[str(uuid4())],
+    )
+    await graph.add_nodes([stored])
+    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 2)
+    plan = await plan_review.plan_review(None, entity_ids=[owner, value], ctx=ctx)
+    assert len(plan.batches) == 2
+    assert str(stored.id) in plan.stored_conflicts.ids_to_review
+    prompts = {}
+    ask = review_entities._ask_llm
+
+    async def record(prompt, system):
+        prompts[prompt.subject_ids[0]] = prompt.text
+        return await ask(prompt, system)
+
+    monkeypatch.setattr(review_entities, "_ask_llm", record)
+    failed, skipped = [], []
+    async for item in review_batches.review_batches(plan, failed, skipped, 2):
+        await write_conflicts.write_conflicts([item], ctx)
+
+    assert not failed and not skipped
+    assert value not in graph.nodes[str(stored.id)]["values"]
+    assert "Existing has_ceo (value)" not in prompts[value]
+    assert len([n for n in graph.nodes.values() if n["type"] == "FactConflict"]) == 2
 
 
 async def review_whole_graph(monkeypatch, concurrent_batches, delay_seed=0):

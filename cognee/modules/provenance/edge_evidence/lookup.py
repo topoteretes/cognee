@@ -277,6 +277,32 @@ async def get_touched_entity_ids(dataset_id: UUID, since: datetime) -> set[str]:
     return touched
 
 
+async def get_evidence_endpoints(
+    dataset_id: UUID, entity_ids: Collection[str]
+) -> dict[str, tuple[str, str]]:
+    """Original ends of cited edges touching these entities, keyed by stable edge id.
+
+    Consolidation can change either end in the graph. A chunk's contains edge
+    also identifies its original entity when no other claim connects it.
+    """
+    evidence = ProvenanceEdgeEvidence
+    source, target = evidence.source_node_id, evidence.destination_node_id
+    ids = [UUID(node_id) for node_id in entity_ids]
+    endpoints = {}
+    async with get_relational_engine().get_async_session() as session:
+        for start in range(0, len(ids), _EDGE_SOURCE_BATCH_SIZE):
+            batch = ids[start : start + _EDGE_SOURCE_BATCH_SIZE]
+            for column in (source, target):
+                statement = (
+                    select(evidence.edge_id, source, target)
+                    .where(evidence.dataset_id == dataset_id, _names_an_entity(), column.in_(batch))
+                    .distinct()
+                )
+                for edge_id, first, second in (await session.execute(statement)).all():
+                    endpoints[str(edge_id)] = (str(first), str(second))
+    return endpoints
+
+
 @dataclass(frozen=True, slots=True)
 class EntityEvidence:
     """What the evidence table says of candidate Entity endpoints, read without a graph node."""
