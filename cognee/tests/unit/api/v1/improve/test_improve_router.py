@@ -224,6 +224,8 @@ def test_review_conflicts_config_takes_one_key_and_is_in_the_schema(client, impr
     assert improve_stub.call_args.kwargs["review_conflicts_config"] == {
         "evidence_rows_per_batch": 250
     }
+    field = ImprovePayloadDTO.model_json_schema()["properties"]["reviewConflictsConfig"]
+    assert "snake_case" in field["description"]
     schema = ImprovePayloadDTO.model_json_schema()["$defs"]["ReviewConflictsConfig"]
     assert sorted(schema["properties"]) == ["concurrent_batches", "evidence_rows_per_batch"]
     assert schema["additionalProperties"] is False
