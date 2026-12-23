@@ -356,8 +356,20 @@ session id as its source.
   it, only that lesson is cognified again, and it is marked `passed` once that succeeded.
 
 **First lessons.** Repository indexing runs separately from session distillation.
-It uses the process setting `DISTILLATION_MODE=coding`. Passing a mode to
-`improve()` has no effect on this job. When the cognify task of a `code_repo` row indexes a repository,
+Choose its mode on the call that indexes the repository:
+
+```python
+await cognee.remember(
+    "/path/to/repo",
+    dataset_name="repo",
+    codegraph_config={"treat_as_repository": True, "distillation_mode": "coding"},
+)
+```
+
+`"coding"` writes first lessons and `"default"` does not. Without the key the job follows
+the process setting `DISTILLATION_MODE`. Passing a mode to `improve()` has no effect on it.
+`add()` accepts the key and ignores it; `cognify()` reads it. A server older than the key
+answers 400 and names the keys it knows. When the cognify task of a `code_repo` row indexes a repository,
 including a repository that `remember(content_type="code")` adds (the route the plugins use), it gets lessons written by an LLM from its own guidance files (`first_lessons.py`): the
 first 20 per repository, in the writer's order, that pass the gate. The copy test does not
 apply to them.
@@ -390,6 +402,8 @@ apply to them.
   paths from callers (`ACCEPT_LOCAL_FILE_PATH` unset or `false`).
 - They run when the repository is indexed, so a change to a Markdown file alone is picked
   up the next time its code changes and it is added and cognified again.
+- A repository that is built and unchanged is not built again, so turning the mode on later
+  writes its first lessons with its next build.
 - They need coding distillation, an LLM, a `code_repo` row and write permission on the
   dataset (the indexing run has it).
 

@@ -12,8 +12,9 @@ CODEGRAPH_CONFIG_DESCRIPTION = (
     "'treat_as_repository' (every raw_data entry is a repository path or git URL, cloned "
     "or used in place without detection), 'repo_credentials' (a token for cloning private "
     "repository URLs), 'branch' (the branch to clone for repository URLs instead of the "
-    "remote's default; not for local paths), 'index_vectors' (also embed the code facts) "
-    "and 'batch_size'."
+    "remote's default; not for local paths), 'index_vectors' (also embed the code facts), "
+    "'distillation_mode' ('coding' writes first lessons from the repository's Markdown files, "
+    "'default' does not; omitted follows the server's DISTILLATION_MODE) and 'batch_size'."
 )
 
 

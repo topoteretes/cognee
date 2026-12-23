@@ -432,6 +432,7 @@ def get_remember_router() -> APIRouter:
           `codegraph_config={"treat_as_repository": true, "include_documents": false}`.
         - **codegraph_config** (Optional[str]): JSON object of options for code repositories:
           `include_documents`, `treat_as_repository`, `repo_credentials`, `index_vectors`,
+          `distillation_mode` (`coding` writes first lessons from the repository's Markdown files),
           `batch_size`. With `treat_as_repository` each raw_data entry is a git URL or
           server-local repo path. `content_type="code"` is a deprecated spelling of
           `{"treat_as_repository": true, "include_documents": false}`.

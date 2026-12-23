@@ -4,6 +4,7 @@ import warnings
 from collections.abc import Mapping
 from typing import TypedDict, cast
 
+from cognee.shared.distillation import DistillationMode, validate_distillation_mode
 from cognee.tasks.code_graph.resolve_repo import check_branch_name
 
 # DataPoints per snapshot batch and edges per write when ``batch_size`` is absent.
@@ -13,7 +14,7 @@ DEFAULT_CODE_GRAPH_BATCH_SIZE = 2000
 class CodeGraphConfig(TypedDict, total=False):
     """Options for code files and code repositories, passed as ``codegraph_config``.
 
-    ``cognify()`` reads ``batch_size`` and ``index_vectors``; ``add()`` reads
+    ``cognify()`` reads ``batch_size``, ``index_vectors`` and ``distillation_mode``; ``add()`` reads
     ``include_documents``, ``repo_credentials``, ``branch`` and ``treat_as_repository``. Each
     accepts the whole dict and takes what it reads, so one dict serves both.
     """
@@ -27,6 +28,11 @@ class CodeGraphConfig(TypedDict, total=False):
     # run writes new and changed facts only, so code that is already built and
     # unchanged gets no vectors from a later run.
     index_vectors: bool
+    # Whether the repositories this run builds get first lessons, written from their
+    # own Markdown files: "coding" writes them, "default" does not. Absent follows
+    # DISTILLATION_MODE. A repository that is built and unchanged is not built again,
+    # so turning this on later writes them with its next build.
+    distillation_mode: DistillationMode
     # Also ingest the repository's document files (README, docs, ...) as
     # ordinary documents, alongside its code graph. On by default. False
     # indexes the code graph only: no LLM extraction or embeddings for a
@@ -106,6 +112,14 @@ def validate_codegraph_config(codegraph_config: CodeGraphConfig | None) -> CodeG
                 "codegraph_config['repo_credentials'] must be a non-blank token without "
                 "surrounding whitespace."
             )
+    if "distillation_mode" in config:
+        try:
+            validate_distillation_mode(config["distillation_mode"])
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                "codegraph_config['distillation_mode'] must be 'default' or 'coding', "
+                f"got {config['distillation_mode']!r}."
+            ) from error
     if "branch" in config:
         # Rejects a non-str, a blank and anything git would read as an option.
         check_branch_name(config["branch"])
@@ -156,8 +170,10 @@ def cognify_codegraph_options(codegraph_config: Mapping[str, object] | None) -> 
     """The keys ``cognify()`` reads, where they ask for anything beyond the defaults.
 
     The defaults are ``batch_size=2000`` (``DEFAULT_CODE_GRAPH_BATCH_SIZE``) and
-    ``index_vectors=False``. What a remote instance is sent for a cognify: never
-    ``repo_credentials``, which only a clone uses.
+    ``index_vectors=False``. ``distillation_mode`` has none here, because its absence
+    follows the server that runs the cognify, so it is sent whenever it is set. What a
+    remote instance is sent for a cognify: never ``repo_credentials``, which only a clone
+    uses.
     """
     config = codegraph_config or {}
     options: dict[str, object] = {}
@@ -166,6 +182,8 @@ def cognify_codegraph_options(codegraph_config: Mapping[str, object] | None) -> 
     batch_size = config.get("batch_size", DEFAULT_CODE_GRAPH_BATCH_SIZE)
     if batch_size != DEFAULT_CODE_GRAPH_BATCH_SIZE:
         options["batch_size"] = batch_size
+    if config.get("distillation_mode"):
+        options["distillation_mode"] = config["distillation_mode"]
     return cast(CodeGraphConfig, options)
 
 

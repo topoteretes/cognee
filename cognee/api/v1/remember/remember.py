@@ -1584,7 +1584,8 @@ async def remember(
             ``FutureWarning`` naming it, and behaves the same.
         codegraph_config: Options for the code repositories of this call (see
             ``CodeGraphConfig``), handed to both ``add()`` and ``cognify()``.
-            ``index_vectors`` also embeds the code facts, ``repo_credentials``
+            ``index_vectors`` also embeds the code facts, ``distillation_mode="coding"``
+            writes first lessons from the repository's Markdown files, ``repo_credentials``
             clones private repository URLs, ``branch`` clones that branch of the
             repository URLs instead of the remote's default (also with
             ``content_type="code"``; refused for a local path and with

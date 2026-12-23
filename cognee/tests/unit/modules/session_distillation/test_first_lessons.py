@@ -115,7 +115,7 @@ class _Run:
         self.deleted: list = []
         self.opened: list[tuple[str, bool]] = []
         self.proposals = proposals
-        monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda: True)
+        monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda mode=None: True)
         monkeypatch.setattr(first_lessons, "llm_available", lambda: True)
 
         async def fake_rows(dataset_id):
@@ -448,7 +448,7 @@ async def test_a_run_that_writes_nothing_records_why(monkeypatch, tmp_path, engi
     ]
 
     # Outside coding distillation nothing is read, written or recorded.
-    monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda: False)
+    monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda mode=None: False)
     assert await write_first_lessons(local, DATASET, USER) is None
     assert len(await _records(engine)) == 3
 
@@ -505,14 +505,14 @@ async def test_first_lessons_start_in_the_background_outside_the_callers_lock_an
     seen = {}
     release = asyncio.Event()
 
-    async def fake_write(row, dataset, user):
+    async def fake_write(row, dataset, user, *, distillation_mode):
         seen["held"] = held_datasets.get()
         seen["claims"] = stored_file_claims._scope.get()
         seen["arguments"] = (row, dataset, user)
         await release.wait()
         return {"stored": 1, "deleted": 0, "kept": 0}
 
-    monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda: True)
+    monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda mode=None: True)
     monkeypatch.setattr(first_lessons, "write_first_lessons", fake_write)
 
     lock_token = held_datasets.set(frozenset({DATASET.id}))
@@ -529,8 +529,51 @@ async def test_first_lessons_start_in_the_background_outside_the_callers_lock_an
 
     assert seen == {"held": frozenset(), "claims": None, "arguments": (repo_row, DATASET, USER)}
 
-    monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda: False)
+    monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda mode=None: False)
     assert start_first_lessons(repo_row, DATASET, USER) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server, mode, written",
+    [
+        ("", None, False),
+        ("", "coding", True),
+        ("coding", None, True),
+        ("coding", "default", False),
+    ],
+)
+async def test_the_call_that_indexes_a_repository_chooses_the_mode(
+    monkeypatch, tmp_path, server, mode, written
+):
+    """The mode of the call wins over ``DISTILLATION_MODE``, both ways, and the run that was
+    started keeps it: it does not ask for the server's setting again."""
+    config = importlib.import_module("cognee.modules.improve.config")
+    settings = config.ImproveConfig(distillation_mode=server)
+    monkeypatch.setattr(config, "get_improve_config", lambda: settings)
+    monkeypatch.setattr(first_lessons, "llm_available", lambda: False)
+    skipped = []
+
+    class _Operation:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def merge_run_info(self, info):
+            skipped.append(info["first_lessons"]["skipped"])
+
+    operations = importlib.import_module("cognee.modules.operations")
+    monkeypatch.setattr(operations, "record_operation", lambda *args, **kwargs: _Operation())
+
+    task = start_first_lessons(_repo(tmp_path, "shop"), DATASET, USER, distillation_mode=mode)
+    if task is not None:
+        await task
+
+    assert (task is not None) is written
+    # Without an LLM the run records why it wrote nothing: it did start.
+    assert skipped == (["no_llm_configured"] if written else [])
 
 
 @pytest.mark.asyncio

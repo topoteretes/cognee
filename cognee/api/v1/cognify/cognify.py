@@ -595,10 +595,13 @@ async def cognify(
                  file that is already built and unchanged gets no vectors by
                  turning this on later, and a changed one gets them for its
                  changed facts only. Set it on the run that first builds the code.
+                 ``distillation_mode`` ("coding" or "default") says whether the
+                 repositories built get first lessons, written from their own
+                 Markdown files; without it ``DISTILLATION_MODE`` does.
                  The keys ``add()`` reads are accepted and ignored, so one dict
                  serves both calls. While connected to a remote instance a
-                 batch_size other than the default or ``index_vectors=True`` is
-                 sent to it.
+                 batch_size other than the default, ``index_vectors=True`` or a
+                 ``distillation_mode`` is sent to it.
         summary_method: How the standard pipeline writes each chunk's summary. "llm"
                  makes one LLM call per chunk; "from_extraction" joins the chunk's
                  extracted types and relation texts with no LLM call, and a chunk
@@ -978,7 +981,9 @@ async def cognify(
                 batch_size=code_graph_batch_size, index_vectors=index_vectors
             ),
             CognifyRoute.CODE_REPO: get_code_repo_tasks(
-                batch_size=code_graph_batch_size, index_vectors=index_vectors
+                batch_size=code_graph_batch_size,
+                index_vectors=index_vectors,
+                distillation_mode=codegraph.get("distillation_mode"),
             ),
         }
 

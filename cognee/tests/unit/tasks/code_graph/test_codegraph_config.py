@@ -10,7 +10,9 @@ from cognee.tasks.code_graph.code_files import get_code_file_tasks
 from cognee.tasks.code_graph.code_repo import get_code_repo_tasks
 from cognee.tasks.code_graph.config import (
     DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    add_codegraph_options,
     apply_branch_argument,
+    cognify_codegraph_options,
     validate_codegraph_config,
 )
 
@@ -222,3 +224,25 @@ async def test_a_remote_instance_is_sent_only_what_cognify_would_do_differently(
     # A clone token is add()'s: a cognify never sends it.
     await cognify_module.cognify(codegraph_config={"index_vectors": True, "repo_credentials": "t"})
     assert client.cognify.await_args.kwargs["codegraph_config"] == {"index_vectors": True}
+
+
+@pytest.mark.parametrize("mode", ["coding", "default"])
+def test_a_distillation_mode_is_kept_and_sent_for_a_cognify(mode):
+    config = {"distillation_mode": mode}
+    assert validate_codegraph_config(config) == config
+    # Without the key a remote server follows its own setting, so both values are sent.
+    assert cognify_codegraph_options(config) == config
+    assert add_codegraph_options(config) == {}
+
+
+@pytest.mark.parametrize("value", ["Coding", "", True, ["coding"]])
+def test_another_distillation_mode_is_rejected(value):
+    with pytest.raises(ValueError, match="must be 'default' or 'coding'"):
+        validate_codegraph_config({"distillation_mode": value})
+
+
+def test_the_distillation_mode_reaches_the_repository_route():
+    (task,) = get_code_repo_tasks(distillation_mode="coding")
+    assert task.default_params["kwargs"]["distillation_mode"] == "coding"
+    (task,) = get_code_repo_tasks()
+    assert task.default_params["kwargs"]["distillation_mode"] is None

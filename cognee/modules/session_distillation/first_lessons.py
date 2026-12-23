@@ -27,7 +27,9 @@ otherwise the lessons of a changed or removed file are deleted and a changed fil
 read again. A run that failed is recorded as failed and done again the next time the
 repository is indexed.
 
-First lessons need coding distillation (``DISTILLATION_MODE=coding``).
+First lessons need coding distillation: ``codegraph_config={"distillation_mode": "coding"}``
+on the call that indexes the repository, or ``DISTILLATION_MODE=coding`` for every call that
+names no mode.
 """
 
 import asyncio
@@ -44,6 +46,7 @@ from cognee.modules.data.content_hash import compute_content_hash
 from cognee.modules.improve.config import coding_distillation_enabled
 from cognee.modules.improve.constants import SESSION_LEARNINGS_NODE_SET
 from cognee.modules.preflight import llm_available
+from cognee.shared.distillation import DistillationMode
 from cognee.shared.logging_utils import get_logger
 
 from .lesson_gate import (
@@ -227,7 +230,9 @@ async def passed_first_lessons(
     return passed, rejected
 
 
-async def write_first_lessons(repo_row, dataset, user) -> dict | None:
+async def write_first_lessons(
+    repo_row, dataset, user, *, distillation_mode: DistillationMode | None = None
+) -> dict | None:
     """Write or refresh the first lessons of one indexed repository.
 
     ``repo_row`` is the repository's ``code_repo`` Data row: its id keys the lessons
@@ -240,13 +245,15 @@ async def write_first_lessons(repo_row, dataset, user) -> dict | None:
     record also lists the lessons it stored (``{"data_id", "statement", "lesson_type",
     "source_file"}``) and the ones it rejected (``{"statement", "reason"}``), as a
     learning run's record does.
+
+    ``distillation_mode`` is the mode of this run; None follows ``DISTILLATION_MODE``.
     """
     from cognee.modules.improve.stages import REASON_NO_LLM_CONFIGURED
     from cognee.modules.operations import record_operation
     from cognee.tasks.code_graph.cluster import code_repo_path
     from cognee.tasks.code_graph.code_repo import code_repo_node_set
 
-    if not coding_distillation_enabled():
+    if not coding_distillation_enabled(distillation_mode):
         return None
     repo_id = str(repo_row.id)
     scope = list(project_node_sets(code_repo_node_set(repo_row) or []))
@@ -387,11 +394,15 @@ async def _store_first_lessons(
 # -- Start, from the task that indexes a repository -----------------------------------
 
 
-async def _first_lessons_in_background(repo_row, dataset, user) -> None:
+async def _first_lessons_in_background(
+    repo_row, dataset, user, distillation_mode: DistillationMode | None
+) -> None:
     """One run whose failure has nowhere to raise: it is on the run's own record
     (``record_operation``) and in the log."""
     try:
-        result = await write_first_lessons(repo_row, dataset, user)
+        result = await write_first_lessons(
+            repo_row, dataset, user, distillation_mode=distillation_mode
+        )
     except Exception as error:
         logger.warning(
             "First lessons of repository %s failed: %s", repo_row.id, error, exc_info=True
@@ -401,13 +412,18 @@ async def _first_lessons_in_background(repo_row, dataset, user) -> None:
         logger.info("First lessons of repository %s: %s", repo_row.id, result)
 
 
-def start_first_lessons(repo_row, dataset, user) -> asyncio.Task | None:
+def start_first_lessons(
+    repo_row, dataset, user, *, distillation_mode: DistillationMode | None = None
+) -> asyncio.Task | None:
     """Start the first lessons of a repository that was just indexed, in the background.
 
     The cognify CODE_REPO task calls it, which also builds the repositories that
     ``remember(content_type="code")`` adds. Returns the task, or None when there is
-    no dataset or coding distillation is off.
+    no dataset or coding distillation is off. ``distillation_mode`` is the caller's mode;
+    None follows ``DISTILLATION_MODE``.
     """
-    if dataset is None or not coding_distillation_enabled():
+    if dataset is None or not coding_distillation_enabled(distillation_mode):
         return None
-    return start_detached_background_task(_first_lessons_in_background(repo_row, dataset, user))
+    return start_detached_background_task(
+        _first_lessons_in_background(repo_row, dataset, user, distillation_mode)
+    )
