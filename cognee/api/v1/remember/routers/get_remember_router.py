@@ -432,12 +432,14 @@ def get_remember_router() -> APIRouter:
           `codegraph_config={"treat_as_repository": true, "include_documents": false}`.
         - **codegraph_config** (Optional[str]): JSON object of options for code repositories:
           `include_documents`, `treat_as_repository`, `repo_credentials`, `index_vectors`,
-          `batch_size`. With `treat_as_repository` each raw_data entry is a git URL or
+          `batch_size`, `extract_first_lessons`. Set `extract_first_lessons` to true
+          (default false) to use the server's LLM to write lessons from local repository
+          guidance files after indexing, even with `include_documents=false`.
+          With `treat_as_repository` each raw_data entry is a git URL or
           server-local repo path. `content_type="code"` is a deprecated spelling of
           `{"treat_as_repository": true, "include_documents": false}`.
         - **index_vectors** (Optional[bool]): content_type="code" only — also embed the
-          extracted code facts for semantic retrievers (default false, no LLM/embedding
-          calls otherwise).
+          extracted code facts for semantic retrievers (default false).
 
         Either datasetName or datasetId must be provided.
         - **import_mode** (Optional[str]): COGX archive imports only: 'preserve' (default),

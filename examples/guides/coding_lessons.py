@@ -9,7 +9,7 @@ What it shows:
     - cognee.datasets.increase_lesson_use(): counting a lesson as used
 
 Requirements:
-    - DISTILLATION_MODE=coding and ACCEPT_LOCAL_FILE_PATH=true (set below)
+    - ACCEPT_LOCAL_FILE_PATH=true (set below)
     - An LLM API key (LLM_API_KEY), which writes and judges the lessons
     - The enola binary included with cognee
 
@@ -23,7 +23,6 @@ Run it:
 import asyncio
 import os
 
-os.environ.setdefault("DISTILLATION_MODE", "coding")
 os.environ.setdefault("ACCEPT_LOCAL_FILE_PATH", "true")
 
 import cognee
@@ -44,9 +43,8 @@ async def main():
 
     print(f"Indexing {repo_path}")
     await cognee.add(repo_path, dataset_name=DATASET, node_set=PROJECT)
-    await cognee.cognify(datasets=[DATASET])
-    # Indexing the repository starts its first lessons in the background, as an
-    # operation of their own. A script waits for them before it reads them.
+    await cognee.cognify(datasets=[DATASET], codegraph_config={"extract_first_lessons": True})
+    # The opt-in starts a background job. Wait for it before reading the lessons.
     await cognee.wait_for_background_tasks()
 
     dataset = next(d for d in await cognee.datasets.list_datasets() if d.name == DATASET)

@@ -131,9 +131,21 @@ async def test_a_detected_repository_url_reaches_the_call_as_a_string(served, ca
 
 @pytest.mark.asyncio
 async def test_cognify_options_reach_cognify(served):
-    await served.client.cognify(["repos"], codegraph_config={"index_vectors": True})
+    config = {"index_vectors": True, "extract_first_lessons": True}
+    await served.client.cognify(["repos"], codegraph_config=config)
 
-    assert served.cognify.call_args.kwargs["codegraph_config"] == {"index_vectors": True}
+    assert served.cognify.call_args.kwargs["codegraph_config"] == config
+
+
+@pytest.mark.asyncio
+async def test_first_lessons_opt_in_reaches_remember_for_a_local_repository(served):
+    config = {
+        "treat_as_repository": True,
+        "include_documents": False,
+        "extract_first_lessons": True,
+    }
+    await served.client.remember("/srv/repo", "repos", codegraph_config=config)
+    assert served.remember.call_args.kwargs["codegraph_config"] == config
 
 
 @pytest.mark.asyncio

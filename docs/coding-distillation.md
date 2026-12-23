@@ -355,12 +355,36 @@ session id as its source.
   a verdict that depends on the checkout can be reversed. When a later judgement passes
   it, only that lesson is cognified again, and it is marked `passed` once that succeeded.
 
-**First lessons.** Repository indexing runs separately from session distillation.
-It uses the process setting `DISTILLATION_MODE=coding`. Passing a mode to
-`improve()` has no effect on this job. When the cognify task of a `code_repo` row indexes a repository,
-including a repository that `remember(content_type="code")` adds (the route the plugins use), it gets lessons written by an LLM from its own guidance files (`first_lessons.py`): the
-first 20 per repository, in the writer's order, that pass the gate. The copy test does not
-apply to them.
+**First lessons are opt-in.** To learn from a local repository's guidance files,
+set `extract_first_lessons` on the call that builds the repository. Omitting it or
+passing `False` leaves first lessons off, even on a server with
+`DISTILLATION_MODE=coding`. Existing coding-mode deployments must opt in to
+continue generating and refreshing these lessons.
+
+```python
+await cognee.remember(
+    "/path/to/repo",
+    dataset_name="repo",
+    codegraph_config={
+        "treat_as_repository": True,
+        "include_documents": False,
+        "extract_first_lessons": True,
+    },
+)
+await cognee.wait_for_background_tasks()
+```
+
+If you use `add()` and `cognify()` separately, pass
+`codegraph_config={"extract_first_lessons": True}` to `cognify()`.
+Over HTTP, send the same option in the `codegraph_config` JSON form field
+on `POST /api/v1/remember` or in the JSON body on `POST /api/v1/cognify`.
+The option applies only to repositories built in that call. It does not force
+a rebuild of an unchanged repository or remove lessons when omitted.
+
+The job sends guidance files to the configured LLM even when
+`include_documents=False` skips ordinary document ingestion. It keeps the first
+20 lessons per repository that pass the quality gate, in the writer's order.
+The copy test does not apply to them.
 
 - They are an operation of their own. The indexing starts them in the background and does
   not wait, so they can neither fail nor slow `cognify()`. A script that ends right after
@@ -390,7 +414,7 @@ apply to them.
   paths from callers (`ACCEPT_LOCAL_FILE_PATH` unset or `false`).
 - They run when the repository is indexed, so a change to a Markdown file alone is picked
   up the next time its code changes and it is added and cognified again.
-- They need coding distillation, an LLM, a `code_repo` row and write permission on the
+- They need an LLM, a `code_repo` row and write permission on the
   dataset (the indexing run has it).
 
 **Reading lessons.** `POST /api/v1/datasets/{dataset_id}/lessons`

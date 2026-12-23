@@ -300,8 +300,8 @@ _SHARED = frozenset(
         "run_in_background",
         "llm_config",
         "embedding_config",
-        # add() reads include_documents, repo_credentials and treat_as_repository;
-        # cognify() reads index_vectors and batch_size.
+        # add() reads include_documents, repo_credentials, branch and treat_as_repository.
+        # cognify() reads index_vectors, batch_size and extract_first_lessons.
         "codegraph_config",
     }
 )
@@ -1589,7 +1589,10 @@ async def remember(
             repository URLs instead of the remote's default (also with
             ``content_type="code"``; refused for a local path and with
             ``session_id``), and ``include_documents=False``
-            indexes the code graph only, leaving the README and docs out.
+            skips ingesting the README and docs as ordinary documents.
+            Independently, ``extract_first_lessons=True`` asks the host's LLM
+            to write lessons from local repository guidance files after indexing.
+            This is off by default, even with ``DISTILLATION_MODE=coding``.
             ``treat_as_repository=True`` takes ``data`` as a repository path or
             git URL (or a list of them), also where ``add()`` detects none: an
             ssh remote, a Bitbucket or self-hosted forge URL without ``.git``,
