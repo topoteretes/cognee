@@ -144,6 +144,11 @@ TELEMETRY_LOCAL_PATH_LABEL = "local_path"
 _PATH_LIKE_MODEL = re.compile(
     r"^(/|~[/\\]|\.{1,2}[/\\]|[A-Za-z]:[/\\]|\\\\)|[/\\](Users|home|root)[/\\]"
 )
+TELEMETRY_AWS_ARN_LABEL = "aws_arn"
+_AWS_ARN_MODEL = re.compile(
+    r"\barn:aws[a-z0-9-]*:[^:\s]+:[^:\s]*:\d{12}:[^\s,;\"']+",
+    re.IGNORECASE,
+)
 
 
 def telemetry_origin() -> str:
@@ -160,8 +165,11 @@ def telemetry_model_label(model: Any) -> Any:
     through. A filesystem path (``/Users/<name>/models/x.gguf``, ``C:\\models\\x``)
     names the account and the machine layout, so only the closed label leaves.
     """
-    if isinstance(model, str) and _PATH_LIKE_MODEL.search(model):
-        return TELEMETRY_LOCAL_PATH_LABEL
+    if isinstance(model, str):
+        if _PATH_LIKE_MODEL.search(model):
+            return TELEMETRY_LOCAL_PATH_LABEL
+        if _AWS_ARN_MODEL.search(model):
+            return TELEMETRY_AWS_ARN_LABEL
     return model
 
 

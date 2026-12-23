@@ -400,6 +400,7 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
             "custom/person@example.com",
             "custom/12345678-1234-1234-1234-123456789abc",
             "custom/ak_0123456789abcdef",
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:inference-profile/claude",
         ):
             for dimension in ("llm_model", "llm", "graph", "vector", "relational"):
                 with self.subTest(value=value, dimension=dimension):

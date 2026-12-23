@@ -128,6 +128,15 @@ def test_wrapped_function_keeps_its_name_and_signature():
         ("./models/x.gguf", utils.TELEMETRY_LOCAL_PATH_LABEL),
         ("/models/x.gguf", utils.TELEMETRY_LOCAL_PATH_LABEL),
         ("\\\\server\\share\\x", utils.TELEMETRY_LOCAL_PATH_LABEL),
+        ("bedrock/anthropic.claude-3-5-sonnet", "bedrock/anthropic.claude-3-5-sonnet"),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/claude",
+            utils.TELEMETRY_AWS_ARN_LABEL,
+        ),
+        (
+            "bedrock/arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc",
+            utils.TELEMETRY_AWS_ARN_LABEL,
+        ),
     ],
 )
 def test_model_label_keeps_provider_names_and_hides_paths(model, expected):
