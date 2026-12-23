@@ -378,10 +378,11 @@ async def retire_forgotten_decisions(dataset, user: User) -> set[str]:
     Run after a document is deleted, inside the dataset's lock and database context;
     ``update()``'s chunk-level path runs it once the edit is written instead (see
     ``retire_decisions_after_edit``). A conflict is retired when its subject entity is
-    gone, is no longer an entity, or has left the dataset; when a conflict that is not a
-    user decision named at least two values and fewer than two of them remain; or, for a
+    gone, is no longer an entity, or has left the dataset; when it named at least two
+    values and fewer than two of them remain, unless it is a user explanation; or, for a
     user decision, when none of the facts it stands on exists (a user explanation covering
-    several facts holds while any one of them remains, even if another value is gone).
+    several facts holds while any one of them remains, even if another value is gone,
+    while a selected-fact choice retires once the other side is gone).
     A fact supported by several documents stays in the graph until the last of them is
     deleted, so its conflict stays until then too. The check
     reads what the graph holds now rather than what one delete removed, so a retried
@@ -423,10 +424,14 @@ async def retire_forgotten_decisions(dataset, user: User) -> set[str]:
             unsupported.add(conflict_id)
             continue
         values = conflict["values"]
-        # A user decision stands on its facts (checked below), not on two values
-        # remaining: an explanation holds while any fact it covers exists.
+        # Only a user explanation (no selected fact) is exempt from the two-value
+        # rule: it holds while any fact it covers exists (checked below). A
+        # selected-fact choice retires once fewer than two values remain.
+        is_user_explanation = conflict.get("resolution_source") == "user" and not conflict.get(
+            "selected_fact_id"
+        )
         if (
-            conflict.get("resolution_source") != "user"
+            not is_user_explanation
             and len(values) >= 2
             and sum(_present(value) for value in values) < 2
         ):

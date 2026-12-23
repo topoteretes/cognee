@@ -67,7 +67,7 @@ async def test_conflict_retired_when_fewer_than_two_values_remain():
 @pytest.mark.asyncio
 async def test_user_explanation_kept_while_a_covered_fact_remains():
     # Alice's value node is gone, but Bob's covered fact stands, so the
-    # explanation holds: the two-value rule does not apply to user decisions.
+    # explanation holds: the two-value rule does not apply to explanations.
     bob_fact = str(uuid4())
     props = _conflict_props(resolution_source="user", kept_fact_ids=[str(uuid4()), bob_fact])
     retired, _, write = await _run(
@@ -75,6 +75,18 @@ async def test_user_explanation_kept_while_a_covered_fact_remains():
     )
     assert retired == set()
     write.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_user_selected_fact_choice_retired_when_other_value_is_gone():
+    # Bob's value node is gone, so the choice retires under the two-value rule
+    # even though the selected fact itself still exists.
+    alice_fact = str(uuid4())
+    props = _conflict_props(resolution_source="user", selected_fact_id=alice_fact, kept_fact_ids=[])
+    retired, _, _ = await _run(
+        [_entity(SUBJECT), _entity(ALICE)], props=props, facts={alice_fact: {}}
+    )
+    assert retired == {CONFLICT}
 
 
 @pytest.mark.asyncio
