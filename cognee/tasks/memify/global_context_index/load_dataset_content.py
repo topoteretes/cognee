@@ -1,11 +1,11 @@
 """Task 1 of the ``from_entities`` method: read what a dataset contains, a page of documents at a time.
 
-The dataset is never read in one graph call. ``_read_document_pages`` yields the raw rows
-of a page of documents at a time, and ``load_dataset_content`` keeps from each page only what
-the index names: ids, names, which chunk mentions which entity, and the text of the
-relations between the entities one document mentions. A page's chunk text and entity
-descriptions are let go before the next page is read, so the read's memory follows the
-page, not the dataset.
+The dataset is never read in one graph call. ``_read_document_pages`` reads a page of
+documents at a time and yields only what the index names of it: ids, names, which chunk
+mentions which entity, and the text of the relations between the entities one document
+mentions. The rows a read returned, chunk text and entity descriptions included, are let
+go before the next read starts, so the read's memory follows one read of one page, not
+the dataset.
 """
 
 from __future__ import annotations
@@ -68,11 +68,9 @@ async def load_dataset_content(
     chunks_by_entity: dict[str, set[str]] = {}
     type_by_entity: dict[str, str] = {}
     relations: dict[tuple[str, str], dict[str, str]] = {}
-    async for nodes, edges in _read_document_pages(
-        graph_engine, sorted(document_ids), documents_per_page
+    async for page_nodes, page_edges in _read_document_pages(
+        graph_engine, dataset_id, document_ids, documents_per_page
     ):
-        page_nodes = _parse_nodes(nodes, dataset_id, document_ids)
-        page_edges = _parse_edges(edges, page_nodes)
         for document_id, name in page_nodes.document_names.items():
             document_names.setdefault(document_id, name)
         document_by_chunk.update(page_nodes.document_by_chunk)
@@ -118,11 +116,11 @@ async def load_dataset_content(
 
 
 async def _read_document_pages(
-    graph_engine, document_ids: list[str], documents_per_page: int
-) -> AsyncIterator[tuple[list[Node], list[EdgeData]]]:
-    """Yield the raw rows of ``documents_per_page`` documents at a time.
+    graph_engine, dataset_id: str, document_ids: set[str], documents_per_page: int
+) -> AsyncIterator[tuple[_GraphNodes, _GraphEdges]]:
+    """Yield what the index names of ``documents_per_page`` documents at a time.
 
-    A page holds its documents' chunks, the entities those chunks mention, every edge
+    A page covers its documents' chunks, the entities those chunks mention, every edge
     between two of them, and the types of the entities no earlier page has typed. An
     entity's types are read with the first page that reaches it, so an entity many
     documents mention is typed once.
@@ -130,27 +128,55 @@ async def _read_document_pages(
     The three reads are neighbourhood reads from ids, so none of them scans the graph:
     the documents' chunks, the chunks' entities, the entities' types. Each returns every
     edge among the nodes it reached, whatever the edge types that led to them.
+
+    No raw row is held here or handed on. Each read's rows stay inside the call that made
+    it, so the first read's chunks are gone before the second loads them again, and a
+    page's rows are gone before the next page is read.
     """
+    ordered_document_ids = sorted(document_ids)
     typed_entity_ids: set[str] = set()
-    for start in range(0, len(document_ids), documents_per_page):
-        page = document_ids[start : start + documents_per_page]
-        document_nodes, _ = await graph_engine.get_neighborhood(
-            page, depth=1, edge_types=["is_part_of"]
+    for start in range(0, len(ordered_document_ids), documents_per_page):
+        chunk_ids = await _read_chunk_ids(
+            graph_engine, ordered_document_ids[start : start + documents_per_page]
         )
-        chunk_ids = _ids_of_type(document_nodes, "DocumentChunk")
-        if not chunk_ids:
-            continue
-        nodes, edges = await graph_engine.get_neighborhood(
-            chunk_ids, depth=1, edge_types=["contains"]
-        )
-        untyped = sorted(set(_ids_of_type(nodes, "Entity")) - typed_entity_ids)
-        if untyped:
-            type_nodes, type_edges = await graph_engine.get_neighborhood(
-                untyped, depth=1, edge_types=["is_a"]
+        if chunk_ids:
+            yield await _read_page(
+                graph_engine, chunk_ids, typed_entity_ids, dataset_id, document_ids
             )
-            typed_entity_ids.update(untyped)
-            nodes, edges = [*nodes, *type_nodes], [*edges, *type_edges]
-        yield nodes, edges
+
+
+async def _read_chunk_ids(graph_engine, document_ids: list[str]) -> list[str]:
+    """The ids of the documents' chunks.
+
+    The read returns whole chunk nodes, text included, and the same chunks are read again
+    with their entities. Only the ids leave this call, so the two copies never coexist.
+    """
+    nodes, _ = await graph_engine.get_neighborhood(document_ids, depth=1, edge_types=["is_part_of"])
+    return _ids_of_type(nodes, "DocumentChunk")
+
+
+async def _read_page(
+    graph_engine,
+    chunk_ids: list[str],
+    typed_entity_ids: set[str],
+    dataset_id: str,
+    document_ids: set[str],
+) -> tuple[_GraphNodes, _GraphEdges]:
+    """The chunks of one page with their entities, reduced to what the index names.
+
+    Adds the entities it types to ``typed_entity_ids``. The rows are parsed before this
+    call returns, so nothing of them outlives it.
+    """
+    nodes, edges = await graph_engine.get_neighborhood(chunk_ids, depth=1, edge_types=["contains"])
+    untyped = sorted(set(_ids_of_type(nodes, "Entity")) - typed_entity_ids)
+    if untyped:
+        type_nodes, type_edges = await graph_engine.get_neighborhood(
+            untyped, depth=1, edge_types=["is_a"]
+        )
+        typed_entity_ids.update(untyped)
+        nodes, edges = [*nodes, *type_nodes], [*edges, *type_edges]
+    graph_nodes = _parse_nodes(nodes, dataset_id, document_ids)
+    return graph_nodes, _parse_edges(edges, graph_nodes)
 
 
 def _ids_of_type(nodes: list[Node], node_type: str) -> list[str]:

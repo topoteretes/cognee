@@ -5,6 +5,8 @@ every adapter returns them, and read the way the task reads them: a page of
 documents at a time, by neighbourhood.
 """
 
+import gc
+import weakref
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -67,6 +69,39 @@ class Graph:
         return [
             (key, dict(value)) for key, value in self.nodes.items() if value.get("type") in types
         ], []
+
+
+class Row(dict):
+    """A row that can be weakly referenced, to see when the reader lets it go."""
+
+
+class RowTrackingGraph(Graph):
+    """Hands out fresh rows, and notes at the start of each read how many rows of earlier
+    reads something still holds."""
+
+    def __init__(self, nodes, edges):
+        super().__init__(nodes, edges)
+        self.rows = []
+        self.held_at_read = []  # (what the read is for, earlier rows still alive)
+
+    def _note_rows_still_held(self, read):
+        gc.collect()
+        self.held_at_read.append((read, sum(row() is not None for row in self.rows)))
+
+    async def get_neighborhood(self, ids, depth=1, edge_types=None):
+        self._note_rows_still_held(edge_types[0])
+        nodes, edges = await super().get_neighborhood(ids, depth=depth, edge_types=edge_types)
+        nodes = [(key, Row(value)) for key, value in nodes]
+        edges = [
+            (source, target, name, Row(properties)) for source, target, name, properties in edges
+        ]
+        self.rows.extend(weakref.ref(row) for _, row in nodes)
+        self.rows.extend(weakref.ref(item[3]) for item in edges)
+        return nodes, edges
+
+    async def get_filtered_graph_data(self, filters, *, include_edges=True):
+        self._note_rows_still_held("index nodes")
+        return await super().get_filtered_graph_data(filters, include_edges=include_edges)
 
 
 async def load(
@@ -404,3 +439,34 @@ async def test_a_page_size_left_out_is_the_setting(monkeypatch):
 
     document_reads = [ids for ids, types in graph.neighborhood_reads if types == ["is_part_of"]]
     assert [len(ids) for ids in document_reads] == [3, 3, 1]
+
+
+@pytest.mark.asyncio
+async def test_the_rows_of_a_read_are_let_go_before_the_next_read(monkeypatch):
+    nodes, edges, document_ids = company_dataset()
+    graph = RowTrackingGraph(nodes, edges)
+
+    content = await load(
+        monkeypatch,
+        nodes,
+        edges,
+        dataset_id=str(uuid4()),
+        document_ids=document_ids,
+        graph=graph,
+        documents_per_page=2,
+    )
+
+    held = graph.held_at_read
+    assert [read for read, _ in held].count("is_part_of") == 4  # four pages
+    # A page's chunks are read twice, for their ids and then with their entities: the first
+    # copy is gone before the second is loaded, and the page is gone before the next one
+    # and before the index's own nodes are read.
+    assert {
+        read: {count for kind, count in held if kind == read}
+        for read in ("is_part_of", "contains", "index nodes")
+    } == {"is_part_of": {0}, "contains": {0}, "index nodes": {0}}
+    # The types are the one read made with the page's own rows in hand, which also shows
+    # that a row still held would have been counted.
+    assert all(count > 0 for read, count in held if read == "is_a")
+    assert any(read == "is_a" for read, _ in held)
+    assert len(content.document_by_chunk) == 14
