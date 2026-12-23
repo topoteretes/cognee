@@ -203,10 +203,16 @@ async def test_embedding_the_code_keeps_the_provider_checks(env):
 
 @pytest.mark.asyncio
 async def test_declared_repositories_with_their_documents_are_improved(env):
-    await _remember(env, "/local/repo", codegraph_config={"treat_as_repository": True})
+    await _remember(
+        env,
+        "/local/repo",
+        codegraph_config={"treat_as_repository": True},
+        distillation_mode="coding",
+    )
 
     assert env.add.await_args.kwargs["skip_connection_test"] is False
     env.improve.assert_awaited_once()
+    assert env.improve.await_args.kwargs["distillation_mode"] == "coding"
 
 
 @pytest.mark.asyncio

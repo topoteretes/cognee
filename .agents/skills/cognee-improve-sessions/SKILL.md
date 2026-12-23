@@ -80,7 +80,8 @@ Without custom tasks those options are ignored. Both cases warn with a
 ### Choosing a distillation mode
 
 Pass `distillation_mode="coding"` or `distillation_mode="default"` to
-`improve()` or `cognee.session.distill_session()`. Omission follows
+`improve()`, `cognee.session.distill_session()` or `remember()` for the
+automatic improvement that write triggers. Pass it on each call. Omission follows
 `DISTILLATION_MODE` on the host running the call. Use separate improve
 calls for sessions that need different modes.
 

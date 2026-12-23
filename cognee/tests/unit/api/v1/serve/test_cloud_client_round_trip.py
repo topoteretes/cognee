@@ -1,4 +1,4 @@
-"""``codegraph_config`` from ``serve()`` to the routes: what the client sends is what they read.
+"""Check that options sent by ``serve()`` reach the corresponding routes.
 
 The client tests fake the server and the route tests fake the client, so neither
 sees the wire between them. Here the real ``CloudClient`` posts its own form to
@@ -102,6 +102,20 @@ def served():
         ) as remember,
     ):
         yield SimpleNamespace(client=client, add=add, cognify=cognify, remember=remember)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [None, "coding", "default"])
+async def test_remember_session_mode_reaches_server(served, monkeypatch, mode):
+    remember = importlib.import_module("cognee.api.v1.remember.remember").remember
+    state = importlib.import_module("cognee.api.v1.serve.state")
+    monkeypatch.setattr(state, "get_remote_client", lambda: served.client)
+
+    await remember("hello", "docs", session_id="chat", distillation_mode=mode)
+
+    reached = served.remember.await_args.kwargs
+    assert reached["session_id"] == "chat"
+    assert reached.get("distillation_mode") == mode
 
 
 @pytest.mark.asyncio

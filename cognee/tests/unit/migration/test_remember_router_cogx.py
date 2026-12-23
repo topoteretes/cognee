@@ -110,6 +110,7 @@ def fake_import(monkeypatch):
         user,
         run_in_background=False,
         self_improvement=False,
+        distillation_mode=None,
         upload_directory=None,
     ):
         records = [record async for record in source.records()]
@@ -121,6 +122,7 @@ def fake_import(monkeypatch):
                 "user": user,
                 "run_in_background": run_in_background,
                 "self_improvement": self_improvement,
+                "distillation_mode": distillation_mode,
                 "record_kinds": sorted(record.kind for record in records),
                 "memories": [memory.identifier async for memory in source.memories()],
             }
@@ -174,12 +176,14 @@ class TestCogxArchiveHappyPath:
                 "datasetName": "test_dataset",
                 "content_type": "cogx-archive",
                 "import_mode": "re-derive",
+                "distillation_mode": "default",
             },
             files=[_upload(payload)],
         )
 
         assert resp.status_code == 200
         assert fake_import.calls[0]["mode"] == "re-derive"
+        assert fake_import.calls[0]["distillation_mode"] == "default"
 
     def test_run_in_background_threaded_through(self, client, fake_import, tmp_path):
         payload = _packed_archive_bytes(tmp_path)

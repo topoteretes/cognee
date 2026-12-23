@@ -214,6 +214,8 @@ class CloudClient:
             form.add_field("run_in_background", "true")
         if kwargs.get("self_improvement") is not None:
             form.add_field("self_improvement", "true" if kwargs["self_improvement"] else "false")
+        if kwargs.get("distillation_mode") is not None:
+            form.add_field("distillation_mode", kwargs["distillation_mode"])
         if kwargs.get("custom_prompt"):
             form.add_field("custom_prompt", kwargs["custom_prompt"])
         if kwargs.get("chunk_size") is not None:

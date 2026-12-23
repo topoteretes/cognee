@@ -14,6 +14,23 @@ The mode applies to all sessions in that call. For direct lesson distillation,
 endpoint accepts `distillation_mode` or `distillationMode`, and the CLI accepts
 `cognee-cli improve -d repo -s edit-42 --distillation-mode coding`.
 
+When `remember()` starts automatic improvement, pass the mode on that call.
+For example, a support chat can use ordinary distillation on a coding server.
+
+```python
+await cognee.remember(
+    "I need help with my account.",
+    dataset_name="support",
+    session_id="chat-7",
+    distillation_mode="default",
+)
+```
+
+The HTTP form for `POST /api/v1/remember` accepts the same `distillation_mode`
+field. Pass it on each write that might start improvement. If improvement is
+disabled or deferred, the mode is not saved for a future run. With
+`self_improvement=False`, pass the mode to the later explicit `improve()`.
+
 When recording traces, pass the same mode on each `TraceEntry`. Coding mode
 defers agent-context extraction until `improve()`. An improve call cannot undo
 live extraction or replay entries already covered by a distillation watermark.
@@ -35,8 +52,9 @@ DISTILLATION_MODE=coding   # no IMPROVE_ prefix
 ```
 
 Explicit arguments leave the cached default unchanged and do not bind a mode to a session.
-On a shared server, check `/openapi.json` for `ImprovePayloadDTO.distillationMode`
-and `TraceEntry.distillation_mode` before relying on overrides. Older servers
+On a shared server, check `/openapi.json` for the `distillation_mode` remember
+form field, `ImprovePayloadDTO.distillationMode` and `TraceEntry.distillation_mode`
+before relying on overrides. Older servers
 can ignore unknown fields. The `AUTO_FEEDBACK` setting remains independent.
 
 ## Why

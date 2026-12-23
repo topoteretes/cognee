@@ -17,6 +17,7 @@ from cognee.exceptions import CogneeApiError
 from cognee.memory import FeedbackEntry, QAEntry, SkillRunEntry, TraceEntry
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
+from cognee.shared.distillation import DistillationMode
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.usage_logger import log_usage
 from cognee.shared.utils import send_telemetry
@@ -68,6 +69,7 @@ async def _import_cogx_archives(
     user,
     run_in_background: bool = False,
     self_improvement: bool = True,
+    distillation_mode: DistillationMode | None = None,
 ):
     """Import uploaded exports: COGX archives (produced by ``cognee.push()``) and
     Open Memory Protocol payloads, packed (tar, zip) or inline (``.json``)."""
@@ -115,6 +117,7 @@ async def _import_cogx_archives(
                     user=user,
                     run_in_background=run_in_background,
                     self_improvement=self_improvement,
+                    distillation_mode=distillation_mode,
                     upload_directory=upload_directory,
                 )
             )
@@ -251,6 +254,13 @@ def get_remember_router() -> APIRouter:
                 "False skips automatic improvement after ingestion, or the background "
                 "graph bridge for session text. Ingestion/session storage still runs. "
                 "Omit to preserve the core default (currently true)."
+            ),
+        ),
+        distillation_mode: DistillationMode | None = Form(
+            default=None,
+            description=(
+                "Choose 'coding' or 'default' for session distillation during automatic "
+                "improvement. Omit to use the server's DISTILLATION_MODE."
             ),
         ),
         run_in_background: bool | None = Form(
@@ -416,6 +426,8 @@ def get_remember_router() -> APIRouter:
         - **run_in_background** (Optional[bool]): Run the cognify step asynchronously (default: False).
         - **self_improvement** (Optional[bool]): Run the improve loop after cognify
           (default: True). False gives a plain add + cognify ingestion.
+        - **distillation_mode** (Optional[str]): Choose `coding` or `default` for
+          automatic improvement on this call. Omit to use the server setting.
         - **custom_prompt** (Optional[str]): Custom prompt for entity extraction.
         - **chunk_size** (Optional[int]): Maximum tokens per chunk. If omitted, the server's
           default applies: its DEFAULT_CHUNK_SIZE setting, else 2048, or less where the
@@ -581,6 +593,7 @@ def get_remember_router() -> APIRouter:
                 run_in_background=run_in_background or False,
                 # Left out, it is on, as for every other multipart upload.
                 self_improvement=self_improvement is not False,
+                distillation_mode=distillation_mode,
             )
 
         if content_type and content_type not in ("skills", "code", "cogx-archive"):
@@ -711,6 +724,7 @@ def get_remember_router() -> APIRouter:
                 node_set=[tag for tag in (node_set or []) if tag] or None,
                 run_in_background=run_in_background or False,
                 **({"self_improvement": self_improvement} if self_improvement is not None else {}),
+                distillation_mode=distillation_mode,
                 custom_prompt=custom_prompt or None,
                 chunk_size=chunk_size,
                 chunks_per_batch=chunks_per_batch,
