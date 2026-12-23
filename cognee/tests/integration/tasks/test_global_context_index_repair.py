@@ -6,7 +6,7 @@ tests run the real pipeline on the default stores (SQLite, Ladybug, LanceDB),
 with backend access control on and off: on, the routing rows are written too
 and a build over such summaries used to fail; off, it completed and left them.
 
-Only the embedding call is replaced. It returns a vector that depends on the
+The embedding call is replaced. It returns a vector that depends on the
 text, so a wrong or stale vector is visible, it counts the texts it embeds,
 and it can be made to fail the way an embedding provider does. A build that
 fails at that call leaves the stores as a process killed there does. No API
@@ -305,6 +305,36 @@ async def test_a_first_build_stopped_at_the_embedding_is_repaired_by_the_next_bu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("embeddings", [True], indirect=True)
+async def test_routing_failure_leaves_buckets_linked_on_an_unchanged_retry(embeddings, monkeypatch):
+    """Routing can reconcile unchanged summaries, but the builder only links changed buckets."""
+    user, dataset = await _dataset_with_documents("alpha.md", "beta.md")
+
+    async def routing_unavailable():
+        raise RuntimeError("routing store is down")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(
+            "cognee.modules.search.dataset_routing.index.get_dataset_route_engine",
+            routing_unavailable,
+        )
+        with pytest.raises(RuntimeError, match="routing store is down"):
+            await _build(user, dataset)
+
+    stopped = await _index(dataset)
+    assert len(stopped) == 3 and not _without_vector(stopped)
+    assert all(row["route_row"] is None for row in stopped.values())
+    buckets = set(stopped) - {str(create_root_summary_id(str(dataset.id)))}
+    assert await _linked_to_root(dataset) == buckets
+
+    embedded = len(embeddings.embedded)
+    assert isinstance(await _build(user, dataset), PipelineRunCompleted)
+    assert len(embeddings.embedded) == embedded
+    _assert_complete(await _index(dataset), embeddings)
+    assert await _linked_to_root(dataset) == buckets
+
+
+@pytest.mark.asyncio
 async def test_a_build_over_a_complete_index_embeds_nothing(embeddings):
     user, dataset = await _dataset_with_documents("alpha.md", "beta.md")
     assert isinstance(await _build(user, dataset), PipelineRunCompleted)
@@ -322,8 +352,9 @@ async def test_only_the_summaries_without_a_vector_are_embedded_again(embeddings
     user, dataset = await _dataset_with_documents("alpha.md", "beta.md")
     assert isinstance(await _build(user, dataset), PipelineRunCompleted)
     complete = await _index(dataset)
-    # One summary loses its vector, as when a build was stopped while it embedded.
-    lost = next(node_id for node_id, stored in complete.items() if "beta.md" in stored["text"])
+    # Pick a document bucket by ID. The published filename can differ from the chunk name.
+    root_id = str(create_root_summary_id(str(dataset.id)))
+    lost = min(set(complete) - {root_id})
     async with set_database_global_context_variables(dataset.id, dataset.owner_id):
         unified = await get_unified_engine()
         await unified.vector.delete_data_points(GLOBAL_CONTEXT_SUMMARY_COLLECTION, [lost])
