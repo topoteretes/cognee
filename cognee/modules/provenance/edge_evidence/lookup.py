@@ -337,7 +337,8 @@ async def get_entity_evidence(
         ]
     )
     rows: dict[str, int] = defaultdict(int)
-    claims: set[tuple[str, str]] = set()
+    linked: dict[str, set[str]] = defaultdict(set)
+    known = None if wanted is None else set(wanted)
     async with get_relational_engine().get_async_session() as session:
         for id_batch in id_batches:
             for column, kinds in ((target, _names_an_entity()), (source, extracted)):
@@ -351,14 +352,21 @@ async def get_entity_evidence(
                 linking = select(source, target).where(in_dataset, extracted).distinct()
                 if column is not None:
                     linking = linking.where(column.in_(id_batch))
-                for claim_source, claim_target in (await session.execute(linking)).all():
-                    claims.add((str(claim_source), str(claim_target)))
-    known = None if wanted is None else {str(node_id) for node_id in wanted}
-    linked: dict[str, set[str]] = defaultdict(set)
-    for claim_source, claim_target in claims:
-        if claim_source == claim_target:
-            continue
-        if known is None or (claim_source in known and claim_target in known):
-            linked[claim_source].add(claim_target)
-            linked[claim_target].add(claim_source)
+                # A full review can have many more claims than subjects. Stream
+                # each page straight into the neighbor sets, which also deduplicate
+                # pairs found from both ends of a scoped read.
+                pairs = await session.stream(
+                    linking.execution_options(yield_per=_EDGE_SOURCE_BATCH_SIZE)
+                )
+                async for page in pairs.partitions():
+                    for claim_source, claim_target in page:
+                        if claim_source == claim_target:
+                            continue
+                        if known is not None and (
+                            claim_source not in known or claim_target not in known
+                        ):
+                            continue
+                        left, right = str(claim_source), str(claim_target)
+                        linked[left].add(right)
+                        linked[right].add(left)
     return EntityEvidence(dict(rows), dict(linked))
