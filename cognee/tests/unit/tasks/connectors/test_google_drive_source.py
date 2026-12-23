@@ -11,6 +11,7 @@ tests stay focused on the sync state machine.
 """
 
 import re
+import traceback
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -1080,11 +1081,13 @@ def test_rate_limit_while_reading_the_changes_feed_keeps_the_token(monkeypatch):
         {},
     )
     assert list(gd_source._iter_rows(service, _config(), state, stats)) == []
+    stamp = {"v": gd_source.STATE_VERSION, "scope": ["root", None, True]}
     assert state == {
         "format_version": gd_source.FORMAT_SUPPORT_VERSION,
         "page_token": "t0",
         "known_ids": ["a"],
         "versions": {"a": "v"},
+        **stamp,
     }
     assert stats["failed_rate_limit"] == 1
 
@@ -1112,13 +1115,105 @@ def test_rate_limit_during_changed_file_fetch_keeps_the_token_and_what_was_fetch
 
 
 def test_listing_error_that_is_not_a_limit_still_raises(monkeypatch):
+    monkeypatch.setattr(gd_source, "API_RETRIES", 0)
     service, _, failing = _service_failing_listing_after(0, 500)
     monkeypatch.setattr(_FakeFilesResource, "list", failing)
     with pytest.raises(RuntimeError, match="failed to list"):
         list(gd_source._iter_rows(service, _config(), {}))
 
 
+@pytest.mark.parametrize(
+    ("status", "error"), [(400, RuntimeError), (401, gd_source.DriveAuthError)]
+)
+def test_a_failed_request_omits_provider_text_from_the_traceback(monkeypatch, status, error):
+    service, _, failing = _service_failing_listing_after(0, status, "private-uri private-response")
+    monkeypatch.setattr(_FakeFilesResource, "list", failing)
+    with pytest.raises(error) as raised:
+        list(gd_source._iter_rows(service, _config(), {}))
+    if status == 400:
+        assert str(raised.value).endswith("(HTTP 400)")
+    assert "private-uri" not in "".join(traceback.format_exception(raised.value))
+
+
+def test_download_failure_logs_the_status_without_the_response(caplog):
+    def export(**kwargs):
+        return _FakeRequest(error=_HttpError(400, "private-response"))
+
+    service = SimpleNamespace(files=lambda: SimpleNamespace(export=export))
+    assert _REAL_EXTRACT(service, "file", DOC_MIME, "name") is None
+    assert "HTTP 400" in caplog.text
+    assert "private-response" not in caplog.text
+
+
+def test_the_host_check_runs_before_each_drive_request():
+    class Disconnected(Exception):
+        pass
+
+    def check():
+        raise Disconnected
+
+    service = object()  # any request made before the check would fail on it, not on Disconnected
+    calls = [
+        lambda: gd_source._get_start_page_token(service, None, check_active=check),
+        lambda: list(gd_source._list_files_in_folder(service, "f", check_active=check)),
+        lambda: gd_source._get_scope_folder_ids(service, _config(), check_active=check),
+        lambda: gd_source._list_changed_file_ids(service, "t", None, None, check_active=check),
+        lambda: gd_source._resolve_folder_id(service, "f", check_active=check),
+    ]
+    for call in calls:
+        with pytest.raises(Disconnected):
+            call()
+
+
+def test_a_scope_stamp_is_written_when_the_changes_listing_is_cut(monkeypatch):
+    def cut(*args, **kwargs):
+        raise gd_source._CutShort("rate_limit")
+
+    monkeypatch.setattr(gd_source, "_list_changed_file_ids", cut)
+    config = _config()
+    state = {"format_version": gd_source.FORMAT_SUPPORT_VERSION, "page_token": "legacy-cursor"}
+    list(gd_source._iter_rows(object(), config, state, {}))
+    assert state["page_token"] == "legacy-cursor"
+    assert state["scope"] == [config.folder_id, None, config.include_subfolders]
+    assert state["v"] == gd_source.STATE_VERSION
+
+
+def test_a_changed_scope_lists_everything_again_instead_of_resuming_the_cursor(monkeypatch):
+    listed = []
+    monkeypatch.setattr(
+        gd_source, "_list_files_in_scope", lambda *args, **kwargs: listed.append(1) or iter(())
+    )
+    monkeypatch.setattr(gd_source, "_get_start_page_token", lambda *args, **kwargs: "fresh")
+    monkeypatch.setattr(
+        gd_source, "_list_changed_file_ids", lambda *args, **kwargs: (set(), set(), "next")
+    )
+    config = _config()
+    state = {
+        "format_version": gd_source.FORMAT_SUPPORT_VERSION,
+        "page_token": "old",
+        "scope": [config.folder_id, None, not config.include_subfolders],
+    }
+    list(gd_source._iter_rows(object(), config, state, {}))
+    assert listed == [1]
+    assert state["page_token"] == "fresh"
+    assert state["v"] == gd_source.STATE_VERSION
+
+    # The same scope resumes from the cursor; a state without a recorded scope does too.
+    listed.clear()
+    list(gd_source._iter_rows(object(), config, {**state, "page_token": "kept"}, {}))
+    list(
+        gd_source._iter_rows(
+            object(),
+            config,
+            {"format_version": gd_source.FORMAT_SUPPORT_VERSION, "page_token": "kept"},
+            {},
+        )
+    )
+    assert listed == []
+
+
 def test_rate_limit_on_the_listing_is_a_cut(monkeypatch):
+    monkeypatch.setattr(gd_source, "API_RETRIES", 0)
     service, _, failing = _service_failing_listing_after(0, 429)
     monkeypatch.setattr(_FakeFilesResource, "list", failing)
     stats = {}
@@ -1824,3 +1919,11 @@ def test_unknown_format_state_fails_before_reading_or_mutating(version):
     with pytest.raises(ValueError, match="format_version"):
         list(gd_source._iter_rows(object(), _config(), state))
     assert state == {"page_token": "t0", "format_version": version}
+
+
+@pytest.mark.parametrize("version", ["1", gd_source.STATE_VERSION + 1])
+def test_unknown_state_version_fails_before_reading_or_mutating(version):
+    state = {"page_token": "t0", "v": version}
+    with pytest.raises(ValueError, match="state version"):
+        list(gd_source._iter_rows(object(), _config(), state))
+    assert state == {"page_token": "t0", "v": version}

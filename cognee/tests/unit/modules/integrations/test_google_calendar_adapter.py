@@ -218,7 +218,7 @@ async def test_token_inside_the_refresh_margin_is_refreshed_before_listing_calen
         patch.object(
             oauth_integration,
             "require_active_credential",
-            AsyncMock(side_effect=[credential, refreshed] if stale else [credential]),
+            AsyncMock(side_effect=[credential, credential, refreshed] if stale else [credential]),
         ),
         patch.object(
             oauth_integration, "decrypt_token_payload", return_value={"access_token": "fresh"}

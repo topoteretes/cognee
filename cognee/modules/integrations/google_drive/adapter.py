@@ -1,5 +1,6 @@
 """Google Drive OAuth adapter."""
 
+from datetime import datetime
 from typing import Any
 
 from cognee.modules.integrations.base import refuse_parent
@@ -94,3 +95,9 @@ class GoogleDriveIntegration(GoogleOAuthIntegration):
 
 async def access_token_for(credential: IntegrationCredential) -> str:
     return await GoogleDriveIntegration().access_token(credential)
+
+
+async def access_token_and_expiry(
+    credential: IntegrationCredential, rejected_ciphertext: bytes | None = None
+) -> tuple[str, datetime | None, bytes]:
+    return await GoogleDriveIntegration().access_token_and_expiry(credential, rejected_ciphertext)

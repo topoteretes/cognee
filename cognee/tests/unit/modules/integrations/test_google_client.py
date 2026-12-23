@@ -47,3 +47,23 @@ async def test_invalid_token_response_raises_a_sanitized_error(error, caplog):
     assert caught.value.__suppress_context__ is True
     assert "secret" not in str(caught.value)
     assert "secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_gateway_error_is_retryable_even_with_a_json_error_body():
+    response = AsyncMock(status=503)
+    response.json.return_value = {"error": "private gateway response"}
+    response.__aenter__.return_value = response
+    session = AsyncMock()
+    session.__aenter__.return_value = session
+    session.post = Mock(return_value=response)
+
+    with (
+        patch.object(client.aiohttp, "ClientSession", return_value=session),
+        pytest.raises(client.GoogleAuthError) as caught,
+    ):
+        await client.refresh_access_token("refresh", client_id="id", client_secret="secret")
+
+    assert caught.value.code == "http_503"
+    assert caught.value.retryable
+    assert "private" not in str(caught.value)
