@@ -20,3 +20,6 @@ COGNIFY_PIPELINE_NAME = "cognify_pipeline"
 # cognify_pipeline now; the status readers keep this name as a deprecated alias
 # of it, and earlier runs recorded under it still count as graph builds.
 CODE_GRAPH_PIPELINE_NAME = "code_graph_pipeline"
+# Every pipeline in cognee/memify_pipelines (the improve stages among them) runs
+# under this one name, whichever tasks it carries.
+MEMIFY_PIPELINE_NAME = "memify_pipeline"

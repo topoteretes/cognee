@@ -46,6 +46,7 @@ from .persist import (
     persist_context_summaries,
     safe_delete_context_vectors,
 )
+from .rollback import IndexBuildRollback
 
 _RankedEntities = list[tuple[str, float]]
 
@@ -55,6 +56,7 @@ async def build_document_index(
     data: Any,
     ctx: PipelineContext | None = None,
     link_documents: bool = True,
+    rollback: IndexBuildRollback | None = None,
 ) -> list[GlobalContextSummary]:
     """Memify enrichment task: write the computed index, drop everything else.
 
@@ -62,6 +64,9 @@ async def build_document_index(
     document. Nothing reads it -- ``document_id`` on the bucket already carries
     the link -- so it is there to keep the graph connected when it is looked at.
     Turning it off only stops new writes; edges already in the graph stay.
+
+    ``rollback`` is told what the build is about to write over, so that the
+    pipeline run can take a failed build back (``IndexBuildRollback``).
     """
     if not isinstance(data, DatasetContent):
         raise TypeError("build_document_index expected a DatasetContent.")
@@ -81,6 +86,9 @@ async def build_document_index(
         for node_id, summary in desired.items()
         if data.existing_summary_texts.get(node_id) != summary.text
     ]
+    if rollback is not None:
+        # Before the first write over a stored summary: its vector is deleted next.
+        await rollback.record(unified_engine.vector, data.existing_summary_texts, changed, ctx)
     # A changed summary keeps its id (derived from the dataset and document, not
     # the text), and the vector stores keep a conflicting row's stored vector
     # (their ids normally derive from content). Its old vector goes first, so
@@ -90,10 +98,6 @@ async def build_document_index(
         [str(summary.id) for summary in changed if str(summary.id) in data.existing_summary_texts],
     )
     await persist_context_summaries(changed, ctx)
-    # The routing collection mirrors this index and reconciles against the full
-    # desired set, not the diff, so a row it is missing is written too. Its rows
-    # copy the vectors just written to this dataset's store.
-    await sync_dataset_routes(data.dataset_id, list(desired.values()), unified_engine.vector)
     changed_buckets = [summary for summary in changed if not summary.is_root]
     # A root the graph lacked took every surviving bucket's summarized_in edge
     # with it (a document deletion drops the root), so its rebuild links every
@@ -115,6 +119,14 @@ async def build_document_index(
         else [],
         ctx=ctx,
     )
+    # The routing collection mirrors this index and reconciles against the full
+    # desired set, not the diff, so a row it is missing is written too. Its rows
+    # copy the vectors just written to this dataset's store. It is the build's
+    # last write: a build that fails before it is rolled back in this dataset's
+    # store alone, with the routing rows still the ones of the index put back.
+    await sync_dataset_routes(data.dataset_id, list(desired.values()), unified_engine.vector)
+    if rollback is not None:
+        rollback.complete()
     return changed
 
 

@@ -36,8 +36,13 @@ from cognee.modules.pipelines.operations.run_tasks_with_telemetry import (
 from cognee.modules.pipelines.run_ownership import claim_run_ownership
 from cognee.modules.users.methods import get_user
 from cognee.shared.logging_utils import get_logger
-from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME, INDEXING_PIPELINE_NAME
+from cognee.shared.pipeline_names import (
+    COGNIFY_PIPELINE_NAME,
+    INDEXING_PIPELINE_NAME,
+    MEMIFY_PIPELINE_NAME,
+)
 from cognee.shared.utils import send_telemetry
+from cognee.tasks.memify.global_context_index.rollback import undo_abandoned_index_build
 
 logger = get_logger("cognify.recovery")
 
@@ -57,6 +62,11 @@ ROLLBACK_HANDLERS = {
     # The indexing run stores its chunks under its own run id; the same handler
     # undoes them and clears its stamps (pipeline_name selects the stamp slot).
     INDEXING_PIPELINE_NAME: cognify_rollback_handler,
+    # Every memify pipeline runs under one name, so a dead run does not say which
+    # one it was. The global context index build is the one that leaves something
+    # to take back, and its handler goes by the state of the dataset's index, not
+    # by the run, so it is right for a dead run of any of them.
+    MEMIFY_PIPELINE_NAME: undo_abandoned_index_build,
 }
 
 # The smallest step a timestamp column holds.

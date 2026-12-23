@@ -12,6 +12,7 @@ from cognee.tasks.memify.global_context_index import (
     update_global_context_index,
 )
 from cognee.tasks.memify.global_context_index.bucketing_strategy import BucketingStrategyName
+from cognee.tasks.memify.global_context_index.rollback import IndexBuildRollback
 
 GlobalContextMethod = Literal["from_entities", "llm"]
 
@@ -24,14 +25,17 @@ def get_global_context_index_memify_tasks(
     rebuild: bool = False,
     bucketing_strategy: BucketingStrategyName = "vector",
     min_overlap: float = 0.05,
+    rollback: IndexBuildRollback | None = None,
 ):
     """
     Build the task pair for the explicit global context index pipeline.
 
     ``method="from_entities"`` is the default: one deterministic bucket per
     document plus one root, built by counting entities, with no LLM call.
-    ``link_documents`` also applies only to it; every clustering argument below
-    applies only to ``method="llm"``.
+    ``link_documents`` and ``rollback`` also apply only to it; every clustering
+    argument below applies only to ``method="llm"``. ``rollback`` is what the
+    build records its writes on, for the run that owns it to take them back when
+    it fails (``IndexBuildRollback``).
 
     ``bucketing_strategy="vector"`` is the default and uses
     ``placement_distance_threshold`` for level-0 and upper-level placement.
@@ -43,7 +47,14 @@ def get_global_context_index_memify_tasks(
     if method == "from_entities":
         return (
             [Task(load_dataset_content, needs_llm=False)],
-            [Task(build_document_index, needs_llm=False, link_documents=link_documents)],
+            [
+                Task(
+                    build_document_index,
+                    needs_llm=False,
+                    link_documents=link_documents,
+                    rollback=rollback,
+                )
+            ],
         )
     if method != "llm":
         raise ValueError('method must be "from_entities" or "llm".')
@@ -90,7 +101,12 @@ async def global_context_index_pipeline(
     experimental and only applies to level-0 buckets; upper levels remain
     vector-based. Use ``rebuild=True`` when switching between vector and graph
     strategies.
+
+    A ``from_entities`` build that fails is rolled back: the summaries it
+    replaced are put back as stored and the ones it added are removed, so the
+    index is the one the dataset had before the run.
     """
+    rollback = IndexBuildRollback() if method == "from_entities" else None
     extraction_tasks, enrichment_tasks = get_global_context_index_memify_tasks(
         method=method,
         link_documents=link_documents,
@@ -99,6 +115,7 @@ async def global_context_index_pipeline(
         rebuild=rebuild,
         bucketing_strategy=bucketing_strategy,
         min_overlap=min_overlap,
+        rollback=rollback,
     )
 
     return await run_memify_tasks(
@@ -108,4 +125,5 @@ async def global_context_index_pipeline(
         data=[{}],
         user=user,
         run_in_background=run_in_background,
+        rollback_handler=rollback.undo if rollback is not None else None,
     )

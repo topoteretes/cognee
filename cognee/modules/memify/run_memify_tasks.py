@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 from uuid import UUID
 
@@ -12,6 +12,7 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
 from cognee.modules.pipelines.tasks.task import Task
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.pipeline_names import MEMIFY_PIPELINE_NAME
 
 logger = get_logger("memify")
 
@@ -25,6 +26,7 @@ async def run_memify_tasks(
     vector_db_config: dict | None = None,
     graph_db_config: dict | None = None,
     run_in_background: bool = False,
+    rollback_handler: Callable[..., Awaitable[None]] | None = None,
 ):
     """Run a fixed list of enrichment tasks over one dataset as ``memify_pipeline``.
 
@@ -47,6 +49,10 @@ async def run_memify_tasks(
         vector_db_config: Vector database override for the pipeline run.
         graph_db_config: Graph database override for the pipeline run.
         run_in_background: Return immediately and run the pipeline as a background task.
+        rollback_handler: Awaited when the run fails, to take back what its tasks
+            wrote (see ``run_tasks``). A pipeline without one keeps what a failed run
+            wrote. A run whose process was killed is rolled back at startup instead,
+            by the handler ``cognee.modules.cognify.recovery`` holds for this pipeline.
 
     Returns:
         The pipeline executor's result: a dict of dataset_id -> PipelineRunInfo
@@ -80,5 +86,6 @@ async def run_memify_tasks(
         graph_db_config=graph_db_config,
         incremental_loading=False,
         data_cache=False,
-        pipeline_name="memify_pipeline",
+        pipeline_name=MEMIFY_PIPELINE_NAME,
+        rollback_handler=rollback_handler,
     )
