@@ -72,6 +72,7 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
 )
 from cognee.modules.session_lifecycle.usage_tracking import track_session_usage
 from cognee.modules.users.methods import get_default_user
+from cognee.shared.distillation import DistillationMode, validate_distillation_mode
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.session_id import normalize_session_id
 from cognee.shared.utils import send_telemetry
@@ -156,6 +157,7 @@ async def improve(
     build_global_context_index: bool | None = None,
     build_truth_subspace: bool = False,
     review_conflicts: bool | None = None,
+    distillation_mode: DistillationMode | None = None,
     checkout: str | None = None,
     **kwargs: Unpack[ImproveKwargs],
 ) -> ImproveResult:
@@ -233,8 +235,11 @@ async def improve(
         review_conflicts: Review dated source facts and store their conflicts.
             ``True``/``False`` override ``IMPROVE_REVIEW_CONFLICTS``; ``None``
             (default) follows it (default true). Skipped without an LLM.
+        distillation_mode: Choose ``"coding"`` or ``"default"`` for all sessions in this
+            run. Omit to follow ``DISTILLATION_MODE`` on the machine running the stages.
+            Pass the same mode to ``TraceEntry`` to control extraction at capture time.
         checkout: The folder of the project's checkout on the machine that runs the
-            stages. With ``DISTILLATION_MODE=coding``, when enola can read it, the
+            stages. In coding mode, when enola can read it, the
             lessons of this run are held to the quality gate and stored with stamps
             of the code they name, and the project's stored lessons are judged by the
             gate; ``distill_sessions`` then reports the stored and rejected lessons in
@@ -347,6 +352,7 @@ async def improve(
                 operation.set_outcome(OperationOutcome.NOOP)
             await release_improve_lock_many(lock_keys)
 
+    validate_distillation_mode(distillation_mode)
     kwargs, legacy_memify = _split_legacy_options(node_name, kwargs)
     session_ids = [s for s in map(normalize_session_id, session_ids or []) if s]
 
@@ -366,6 +372,8 @@ async def improve(
     with _improve_span(dataset, session_ids) as report:
         remote_client = get_remote_client()
         if remote_client is not None:
+            if distillation_mode is not None:
+                kwargs["distillation_mode"] = distillation_mode
             remote_result = await _improve_remotely(
                 remote_client,
                 dataset,
@@ -391,6 +399,7 @@ async def improve(
                 build_global_context_index=resolved_global_context_index,
                 build_truth_subspace=build_truth_subspace,
                 review_conflicts=resolved_review_conflicts,
+                distillation_mode=distillation_mode,
                 checkout=checkout,
                 overrides=kwargs,
                 legacy_memify=legacy_memify,
@@ -517,6 +526,7 @@ async def _resolve_inputs(
     review_conflicts: bool,
     checkout: str | None,
     overrides: dict,
+    distillation_mode: DistillationMode | None = None,
     legacy_memify: dict | None = None,
 ) -> ImproveRunInputs:
     """Resolve everything a stage may read into the frozen ``ImproveRunInputs``.
@@ -549,6 +559,11 @@ async def _resolve_inputs(
     operation.set_dataset(resolved_dataset.id)
 
     config = get_improve_config()
+    if distillation_mode is not None:
+        # Keep the cached settings untouched even when background runs overlap.
+        config = config.model_copy(
+            update={"distillation_mode": "coding" if distillation_mode == "coding" else ""}
+        )
     # Fail loudly rather than skip silently in the loop: a typo in
     # IMPROVE_STAGES_DISABLED would disable nothing, and the fatal stage must
     # not be bypassable by config.

@@ -60,11 +60,11 @@ spends any LLM or embedding cost, and reports one `StageResult`.
 | 1 | `feedback_weights` | Adjusts the weight of graph elements that rated answers used | `session_ids` given; adapter supports feedback weights |
 | 2 | `persist_session_qa` | Turns session Q&A into graph content (node set `user_sessions_from_cache`) | `session_ids` given. **The only fatal stage** |
 | 3 | `persist_agent_traces` | Turns agent-trace feedback into graph content | `session_ids` given |
-| 4 | `extract_agent_context` | Drafts agent-profile lessons from traces | `session_ids`, `CACHING` + `AUTO_FEEDBACK`, an LLM |
+| 4 | `extract_agent_context` | Drafts agent-profile lessons from traces | `session_ids`, `CACHING`, an LLM, and in default mode `AUTO_FEEDBACK` |
 | 5 | `distill_sessions` | Distills session learnings into the graph | `session_ids`, an LLM |
 | 6 | `update_user_preferences` | Folds rated turns into per-user preferences | `session_ids`, `PERSONALIZATION_ENABLED=true` (default false) |
 | 7 | `build_truth_subspace` | Builds the truth subspace from distilled learnings | `session_ids`, `build_truth_subspace=True`, a Ladybug graph |
-| 8 | `judge_stored_lessons` | Marks the project's stored coding lessons as passed or failed by the quality gate | `session_ids`, `DISTILLATION_MODE=coding`, a `checkout` (SDK and HTTP API only), an LLM |
+| 8 | `judge_stored_lessons` | Marks the project's stored coding lessons as passed or failed by the quality gate | `session_ids`, coding mode, a `checkout` (SDK and HTTP API only), an LLM |
 | 9 | `review_conflicts` | Reviews dated source facts and stores conflicts | on by default (`review_conflicts=False` or `IMPROVE_REVIEW_CONFLICTS=false` turns it off), an LLM, edge evidence |
 | 10 | `global_context_index` | Bucket and root summaries for global questions; also the rows dataset routing scores an unscoped search on | on by default (`build_global_context_index=False` or `IMPROVE_GLOBAL_CONTEXT_INDEX=false` turns it off) |
 
@@ -76,6 +76,17 @@ release: they still run, as a `custom_tasks` stage after the others, scoped by
 `node_name`, `data`, `node_type`, `vector_db_config` and `graph_db_config`.
 Without custom tasks those options are ignored. Both cases warn with a
 `FutureWarning`; use `run_custom_pipeline()` instead.
+
+### Choosing a distillation mode
+
+Pass `distillation_mode="coding"` or `distillation_mode="default"` to
+`improve()` or `cognee.session.distill_session()`. Omission follows
+`DISTILLATION_MODE` on the host running the call. Use separate improve
+calls for sessions that need different modes.
+
+Pass the same mode on each `TraceEntry` so coding sessions defer extraction
+until `improve()`. Changing the mode later cannot replay processed traces.
+See [coding distillation](../../../docs/coding-distillation.md).
 
 ### Reading the result
 
@@ -99,7 +110,7 @@ CLI, and `RememberResult.improve`.
 | `opt_in_disabled` | Pass `build_truth_subspace=True` |
 | `turned_off` | An on-by-default stage was switched off: conflict review by `review_conflicts=False` or `IMPROVE_REVIEW_CONFLICTS=false`, the global context index by `build_global_context_index=False` or `IMPROVE_GLOBAL_CONTEXT_INDEX=false` |
 | `personalization_disabled` | Set `PERSONALIZATION_ENABLED=true` |
-| `auto_feedback_disabled` | Stage 4 needs `CACHING=true` and `AUTO_FEEDBACK=true` |
+| `auto_feedback_disabled` | In default mode stage 4 needs `CACHING=true` and `AUTO_FEEDBACK=true` |
 | `no_llm_configured` | Stages 4, 5, 8 draft text with an LLM; none configured |
 | `edge_evidence_disabled` | Conflict review needs `EDGE_EVIDENCE_ENABLED=true` |
 | `backend_unsupported` | The graph adapter lacks the feature (feedback weights, truth subspace) |

@@ -1,15 +1,43 @@
-# Coding distillation (`DISTILLATION_MODE=coding`)
+# Coding distillation
 
 An opt-in mode of `improve()` for coding agents, built for the Claude Code plugin
-(SDK-1335; the plugin side is SDK-1336). Off by default. With it unset, extraction,
-prompts and lesson documents are exactly the default ones.
+(SDK-1335, plugin SDK-1336). Choose the mode for each call, even when the same
+process handles both coding sessions and ordinary conversations.
+
+```python
+await cognee.improve(dataset="repo", session_ids=["edit-42"], distillation_mode="coding")
+await cognee.improve(dataset="support", session_ids=["chat-7"], distillation_mode="default")
+```
+
+The mode applies to all sessions in that call. For direct lesson distillation,
+`cognee.session.distill_session()` accepts the same argument. The HTTP improve
+endpoint accepts `distillation_mode` or `distillationMode`, and the CLI accepts
+`cognee-cli improve -d repo -s edit-42 --distillation-mode coding`.
+
+When recording traces, pass the same mode on each `TraceEntry`. Coding mode
+defers agent-context extraction until `improve()`. An improve call cannot undo
+live extraction or replay entries already covered by a distillation watermark.
+
+```python
+await cognee.remember(
+    cognee.TraceEntry(origin_function="Edit", distillation_mode="coding"),
+    dataset_name="repo",
+    session_id="edit-42",
+)
+```
+
+Omitting the argument or passing `None` uses the process default on the machine
+running the operation. With the variable unset, Cognee uses the default mode.
+To make coding the process default, set this before starting Cognee.
 
 ```bash
 DISTILLATION_MODE=coding   # no IMPROVE_ prefix
 ```
 
-The mode is read once, with the rest of the improve settings (`get_improve_config()`, cached
-for the process), so the stage, the distillation and the per-trace hook always agree on it.
+Explicit arguments leave the cached default unchanged and do not bind a mode to a session.
+On a shared server, check `/openapi.json` for `ImprovePayloadDTO.distillationMode`
+and `TraceEntry.distillation_mode` before relying on overrides. Older servers
+can ignore unknown fields. The `AUTO_FEEDBACK` setting remains independent.
 
 ## Why
 
@@ -327,7 +355,9 @@ session id as its source.
   a verdict that depends on the checkout can be reversed. When a later judgement passes
   it, only that lesson is cognified again, and it is marked `passed` once that succeeded.
 
-**First lessons.** When the cognify task of a `code_repo` row indexes a repository,
+**First lessons.** Repository indexing runs separately from session distillation.
+It uses the process setting `DISTILLATION_MODE=coding`. Passing a mode to
+`improve()` has no effect on this job. When the cognify task of a `code_repo` row indexes a repository,
 including a repository that `remember(content_type="code")` adds (the route the plugins use), it gets lessons written by an LLM from its own guidance files (`first_lessons.py`): the
 first 20 per repository, in the writer's order, that pass the gate. The copy test does not
 apply to them.

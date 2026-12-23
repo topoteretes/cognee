@@ -1105,6 +1105,7 @@ async def _dispatch_session_entry(
                 origin_function=entry.origin_function,
                 status=entry.status,
                 generate_feedback_with_llm=entry.generate_feedback_with_llm,
+                distillation_mode=entry.distillation_mode,
                 memory_query=entry.memory_query,
                 memory_context=entry.memory_context,
                 method_params=entry.method_params,
