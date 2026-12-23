@@ -84,6 +84,14 @@ These models have high failure rates during structured JSON schema extraction. T
 ### 3. Unknown / Experimental Models
 Any model not listed above is treated as unvalidated/experimental. If you choose to run an unvalidated model, Cognee will emit a warning but will **not** block execution.
 
+Notable newer families that are **not yet validated** for Cognee extraction include:
+
+- **Qwen 3 (14B, 30B, 32B)** (e.g., `qwen3:14b`, `qwen3:30b`, `qwen3:32b`) — Newer successor to Qwen 2.5 with strong tool-calling support; the 30B variant is a mixture-of-experts model (30B total, ~3B active) with a 256K context window. Not yet validated with Cognee; if you try it, prefer non-thinking mode for extraction so reasoning traces do not leak into structured output.
+- **gpt-oss (20B, 120B)** (e.g., `gpt-oss:20b`, `gpt-oss:120b`) — OpenAI open-weight models with native tool calling; 20B fits in ~16GB of memory, 120B needs a large-memory GPU. Not yet validated with Cognee; if you try it, use the harmony chat template Ollama applies by default.
+- **Llama 4 Scout / Maverick** (e.g., `llama4:scout`, `llama4:maverick`) — Mixture-of-experts models (109B / 400B total parameters); the Ollama downloads are ~67GB / ~245GB, so they only fit large-memory machines.
+- **Gemma 3 (12B, 27B)** (e.g., `gemma3:12b`, `gemma3:27b`) — Multimodal models; unlike Gemma 2 they have not been tested against Cognee's schemas yet.
+- **DeepSeek-R1 distilled models** (e.g., `deepseek-r1:14b`, `deepseek-r1:32b`, `deepseek-r1:70b`) — Reasoning models that emit `<think>` traces before answering, which can interfere with strict JSON schema output; validate on a small corpus before relying on them.
+
 ---
 
 ## Troubleshooting Local Extraction
