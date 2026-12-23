@@ -96,9 +96,9 @@ def _conflicts_by_chunk(nodes, edges, *, requested_ids: set[str]) -> dict[str, C
 async def get_chunk_conflicts(graph_engine, chunk_ids: list[str]) -> dict[str, ChunkConflicts]:
     """Read the conflicts citing each selected chunk, across all datasets in scope.
 
-    Unguarded on purpose. The obvious guard — the review watermark — is a stamp on a
-    succeeded improve row, so it reads absent whenever a later stage errored, a write
-    failed mid-run, or ``review_conflicts_pipeline`` was driven directly, each of which
+    Unguarded on purpose. The obvious guard — the review watermark — is a stamp only a
+    completed review leaves on its improve row, so it reads absent whenever a write
+    failed mid-run or ``review_conflicts_pipeline`` was driven directly, each of which
     leaves stored conflicts the guard would silently hide. Asking the graph for a
     ``FactConflict`` instead costs the unindexed type scan the write path pays. The id
     check in ``_conflicts_by_chunk`` is the only guard that cannot go stale.

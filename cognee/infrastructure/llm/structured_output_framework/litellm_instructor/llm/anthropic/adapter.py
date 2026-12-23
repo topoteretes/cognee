@@ -1,7 +1,7 @@
 import logging
 from typing import Any
 
-import anthropic  # ty:ignore[unresolved-import]
+import anthropic  # ty:ignore[import-not-found]
 import instructor
 from instructor.core.patch import AsyncInstructorChatCompletionCreate
 from pydantic import BaseModel
@@ -51,6 +51,7 @@ class AnthropicAdapter(GenericAPIAdapter):
         api_key: str,
         model: str,
         max_completion_tokens: int,
+        endpoint: str | None = None,
         transcription_model: str | None = None,
         image_transcribe_model: str | None = None,
         instructor_mode: str | None = None,
@@ -63,6 +64,7 @@ class AnthropicAdapter(GenericAPIAdapter):
             model=model,
             max_completion_tokens=max_completion_tokens,
             name="Anthropic",
+            endpoint=endpoint,
             transcription_model=transcription_model,
             image_transcribe_model=image_transcribe_model,
             llm_args=llm_args,
@@ -77,8 +79,11 @@ class AnthropicAdapter(GenericAPIAdapter):
         self.aclient: AsyncInstructorChatCompletionCreate = instructor.patch(
             create=anthropic.AsyncAnthropic(
                 api_key=self.api_key,
+                # A blank endpoint keeps the SDK default (incl. ANTHROPIC_BASE_URL).
+                base_url=endpoint or None,
                 http_client=anthropic.DefaultAsyncHttpxClient(http2=False),
             ).messages.create,
+            provider=instructor.Provider.ANTHROPIC,
             mode=instructor.Mode(self.instructor_mode),
         )
 

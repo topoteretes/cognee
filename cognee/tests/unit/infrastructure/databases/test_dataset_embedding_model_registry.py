@@ -246,8 +246,9 @@ async def test_pgvector_reads_the_width_from_the_catalog(declared, expected):
     recorded = {}
 
     class _Result:
-        def scalars(self):
-            return SimpleNamespace(all=lambda: declared)
+        def all(self):
+            # One (table name, declared type) row per collection table.
+            return [(f"collection_{index}", column) for index, column in enumerate(declared)]
 
     class _Session:
         async def execute(self, statement, parameters):

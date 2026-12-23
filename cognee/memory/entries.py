@@ -1,11 +1,16 @@
 """Discriminated-union memory entries for remember()/recall().
 
-Typed payloads let callers pass rich structured data to
-``cognee.remember()`` — Q&A turns, agent trace steps, feedback
-attachments, and skill-run scores — in addition to the legacy
-"blob of text/files" shape.
-Each entry carries a literal ``type`` discriminator so the remember
-dispatch can route to the right ``SessionManager`` method.
+Typed payloads let agents record what happened in a conversation through the same
+``cognee.remember()`` call used for documents (over HTTP, ``POST /api/v1/remember/entry``):
+Q&A turns, agent trace steps, feedback on a turn, and skill-run scores. Each entry
+carries a literal ``type`` discriminator that selects its store.
+
+``QAEntry``, ``TraceEntry`` and ``FeedbackEntry`` go to the session cache. They need a
+``session_id`` and session caching (on by default; ``CACHING=false`` turns it off). The
+session is bound to a dataset on its first write, so access checks and vector storage
+follow that dataset. ``recall()`` reads them back through its ``"session"`` and
+``"trace"`` scopes. ``SkillRunEntry`` is persisted to the graph and does not need a
+session.
 
 Raw data (str / bytes / file-like / list of the above) continues to
 flow through the permanent add+cognify path unchanged.
@@ -16,6 +21,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
 
+from cognee.exceptions import CogneeValidationError
 from cognee.shared.event_time import normalize_event_time
 from cognee.shared.logging_utils import get_logger
 
@@ -60,7 +66,9 @@ class QAEntry(SessionNodeSetEntry):
     """A Q&A turn stored in the session cache.
 
     Represents a user question + assistant answer with optional
-    retrieval context. Dispatched to ``SessionManager.add_qa``.
+    retrieval context. Dispatched to ``SessionManager.add_qa``. The returned
+    ``RememberResult.entry_id`` is the QA id that a later ``FeedbackEntry`` targets,
+    and ``recall(scope="session")`` searches stored turns.
     """
 
     type: Literal["qa"] = "qa"
@@ -100,7 +108,8 @@ class TraceEntry(SessionNodeSetEntry):
 
     Structured representation of a tool/function call — origin,
     outcome, parameters, return value. Dispatched to
-    ``SessionManager.add_agent_trace_step``.
+    ``SessionManager.add_agent_trace_step``, and searched by
+    ``recall(scope="trace")`` in the same session.
     """
 
     type: Literal["trace"] = "trace"
@@ -135,7 +144,9 @@ class FeedbackEntry(BaseModel):
 
     Semantically an update rather than a new memory — carried through
     remember() for API minimalism. Dispatched to
-    ``SessionManager.add_feedback``.
+    ``SessionManager.add_feedback``, which updates the QA turn in place. Send it
+    with the same ``session_id`` as the QA; an unknown ``qa_id`` returns a result
+    with ``status="errored"``. It takes no ``node_set``.
     """
 
     type: Literal["feedback"] = "feedback"
@@ -155,7 +166,10 @@ class SkillRunEntry(BaseModel):
 
     This is graph-backed rather than session-cache-backed. It lets agents
     report explicit skill quality signals through ``cognee.remember()``
-    without adding another public API surface.
+    without adding another public API surface. It is stored in the target
+    dataset with or without a ``session_id``; with one, it follows the
+    session's dataset binding. Passing ``skill_improvement`` to ``remember()``
+    with this entry also asks for an improvement proposal for the selected skill.
     """
 
     type: Literal["skill_run"] = "skill_run"
@@ -241,16 +255,39 @@ _VALID_SCOPES = {
 }
 
 
+class UnknownRecallScopeError(CogneeValidationError, ValueError):
+    """A recall ``scope`` names a source that does not exist.
+
+    A Cognee error so the REST layer returns its message with a 422, and a
+    ``ValueError`` so SDK callers that catch ``ValueError`` keep working.
+    """
+
+    def __init__(self, unknown: list[str]):
+        super().__init__(
+            message=f"Unknown recall scope(s): {unknown}. Valid values: {sorted(_VALID_SCOPES)}",
+            name="UnknownRecallScopeError",
+        )
+
+
 def normalize_scope(scope: str | list[str] | None) -> list[str]:
     """Normalize the recall ``scope`` parameter to a concrete source list.
 
-    Accepts ``None``, a single string, or a list of strings. Returns a
-    deduplicated list of concrete sources (``graph``, ``session``,
-    ``trace``, ``session_context``). ``None`` and ``"auto"`` expand later
-    based on whether a session_id is present; this function just
-    canonicalizes the input.
+    This function only canonicalizes the input; ``recall()`` resolves it. It accepts
+    ``None``, a single string, or a list of strings, and returns them deduplicated in
+    order.
 
-    Raises ``ValueError`` on unknown scope names.
+    - ``None`` becomes ``["auto"]``, which ``recall()`` resolves from whether a
+      session_id, datasets or dataset_ids, or a query_type were given.
+    - ``"all"`` expands to ``graph``, ``session``, ``trace`` and ``session_context``,
+      keeping ``"tools"``, ``"code"`` and ``"session_first"`` only when listed with it.
+    - ``"tools"`` and ``"code"`` are opt-in and are never added by ``"all"`` or
+      ``"auto"``.
+    - ``"session_first"`` is passed through: ``recall()`` runs the session lane first,
+      then the graph, then the other sources, whatever order they were listed in.
+      On a session hit it stops there and skips the graph and every other source.
+    - ``"graph_context"`` is a deprecated alias of ``"graph"`` and logs a warning.
+
+    Raises ``UnknownRecallScopeError`` (a ``ValueError``) on unknown scope names.
     """
     if scope is None:
         return ["auto"]
@@ -261,9 +298,7 @@ def normalize_scope(scope: str | list[str] | None) -> list[str]:
 
     unknown = [s for s in scopes if s not in _VALID_SCOPES]
     if unknown:
-        raise ValueError(
-            f"Unknown recall scope(s): {unknown}. Valid values: {sorted(_VALID_SCOPES)}"
-        )
+        raise UnknownRecallScopeError(unknown)
 
     if any(s in _DEPRECATED_SCOPE_ALIASES for s in scopes):
         logger.warning(
@@ -279,6 +314,9 @@ def normalize_scope(scope: str | list[str] | None) -> list[str]:
         expanded = ["graph", "session", "trace", "session_context"]
         if "tools" in scopes:
             expanded.append("tools")
+        # "code" is opt-in like "tools": kept when the caller lists it with "all".
+        if "code" in scopes:
+            expanded.append("code")
         # "session_first" is a strategy over sources rather than a source, so
         # "all" neither implies nor replaces it; carry it through when asked.
         if "session_first" in scopes:

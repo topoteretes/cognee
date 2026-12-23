@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from cognee.exceptions import CogneeTransientError
 from cognee.infrastructure.session import coding_unit_extraction as cue
 from cognee.infrastructure.session.agent_context_extraction import (
     TRACE_EXTRACTION_STATE_ID,
@@ -771,6 +772,37 @@ async def test_llm_error_leaves_the_watermark_untouched(monkeypatch):
     with pytest.raises(RuntimeError):
         await extract_coding_unit_context(session_manager=manager, user_id="u", session_id="s")
     assert manager.watermark() is None
+
+
+class RejectingOnceSessionManager(FakeSessionManager):
+    """Answers the first lesson write with False, as SessionManager does on a cache failure."""
+
+    rejected = False
+
+    async def create_session_context_entry(self, *, user_id, session_id, entry_dump):
+        if entry_dump.get("kind") == "context" and not self.rejected:
+            self.rejected = True
+            return False
+        return await super().create_session_context_entry(
+            user_id=user_id, session_id=session_id, entry_dump=entry_dump
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_lesson_the_cache_does_not_store_leaves_the_watermark_untouched(monkeypatch):
+    unit = _unit_manager()
+    manager = RejectingOnceSessionManager(traces=unit.traces, rows=unit.rows)
+    calls = _llm(monkeypatch, [_candidate("Tests live in tests/.")])
+
+    with pytest.raises(CogneeTransientError):
+        await extract_coding_unit_context(session_manager=manager, user_id="u", session_id="s")
+    assert manager.watermark() is None
+    assert manager.lessons() == []
+
+    await extract_coding_unit_context(session_manager=manager, user_id="u", session_id="s")
+    assert manager.watermark() == 3
+    assert [row["content"] for row in manager.lessons()] == ["Tests live in tests/."]
+    assert len(calls) == 2
 
 
 @pytest.mark.asyncio

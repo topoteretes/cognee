@@ -169,7 +169,7 @@ def test_openai_adapter_preserves_default_instructor_mode_for_non_gpt5_models(mo
 
     OpenAIAdapter(api_key="test-key", model="openai/gpt-4o-mini", max_completion_tokens=1024)
 
-    assert calls[-2][1] == {}
+    assert calls[-2][1] == {"async_client": True}
     assert calls[-1][1] == {}
 
 

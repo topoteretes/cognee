@@ -253,6 +253,9 @@ jobs:
           base-extras: ''
           extra-dependencies: ''
 
+      - name: Check OpenAI-compatible embeddings against a local server
+        run: uv run python ./cognee/tests/e2e/keyless/test_openai_compatible_embeddings.py
+
       # No LLM_API_KEY, no EMBEDDING_*: GRAPH_EXTRACTOR=auto must resolve to
       # GLiNER and embeddings to fastembed, and add -> cognify -> search ->
       # visualize -> remember -> recall must all complete without a provider
@@ -2017,7 +2020,11 @@ jobs:
         shell: bash
         run: |
           # 1. Install MCP (this will pull cognee from PyPI as a dependency)
-          uv pip install -e ./cognee-mcp
+          # cognee is exempt from the root pyproject's 2-day exclude-newer here:
+          # on a release branch the local version is already the next one, so the
+          # cognee release that cognee-mcp pins comes from PyPI, where it may be
+          # less than 2 days old. Its dependencies stay under the 2-day rule.
+          uv pip install --exclude-newer-package "cognee=0 days" -e ./cognee-mcp
 
           # 2. Force-install the local root to overwrite the PyPI version
           # This replaces the PyPI 'cognee' with your current branch code.

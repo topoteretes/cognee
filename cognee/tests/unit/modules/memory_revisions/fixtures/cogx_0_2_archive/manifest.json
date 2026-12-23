@@ -1,0 +1,7 @@
+{
+  "cogx_version": "0.2",
+  "source_system": "cognee",
+  "exported_at": "2026-10-20T08:00:00Z",
+  "counts": {"document": 2, "memory": 1, "entity": 2, "fact": 1, "raw_node": 1},
+  "notes": ["Frozen COGX 0.2 archive for the import tests. Do not regenerate."]
+}

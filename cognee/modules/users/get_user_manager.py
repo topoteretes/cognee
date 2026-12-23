@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -68,6 +69,30 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
                 if temporary:
                     await adapter.close()
 
+    async def update(
+        self,
+        user_update,
+        user: User,
+        safe: bool = False,
+        request: Request | None = None,
+    ) -> User:
+        """Apply a user update, keeping an agent's email server-owned.
+
+        An agent (a child user, ``parent_user_id`` set) carries its plugin
+        identity in its email, which telemetry, the integrations status and
+        plugin disconnect read as the one signal the agent cannot forge
+        (:func:`cognee.modules.integrations.agent_identity.plugin_key_from_agent_email`).
+        fastapi-users' ``PATCH /users/me`` would let the agent's own key
+        rewrite it, so an email change on an agent row is refused here, on
+        every update path. Humans keep changing their email as before.
+        """
+        if user.parent_user_id is not None and user_update.email not in (None, user.email):
+            raise HTTPException(
+                status_code=403,
+                detail="An agent's email is assigned by the server and cannot be changed.",
+            )
+        return await super().update(user_update, user, safe=safe, request=request)
+
     async def on_after_login(
         self, user: User, request: Request | None = None, response: Response | None = None
     ):
@@ -79,21 +104,27 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
     async def on_after_forgot_password(
         self, user: User, token: str, request: Request | None = None
     ):
-        logger.info("User %s has forgot their password. Reset token: %s", user.id, token)
+        # Cognee does not deliver the token. To support password resets, send it
+        # to the user here, for example by email. Never log it: whoever reads it
+        # can take over the account.
+        logger.info("Password reset requested for user %s.", user.id)
 
     async def on_after_request_verify(self, user: User, token: str, request: Request | None = None):
-        logger.info("Verification requested for user %s. Verification token: %s", user.id, token)
+        # Cognee does not deliver the token. To support email verification, send
+        # it to the user here. Never log it: whoever reads it can verify an
+        # address they do not own.
+        logger.info("Verification requested for user %s.", user.id)
 
     async def authenticate(self, credentials: OAuth2PasswordRequestForm) -> User | None:
         try:
             user = await self.get_by_email(credentials.username)
         except exceptions.UserNotExists:
-            self.password_helper.hash(credentials.password)
+            await asyncio.to_thread(self.password_helper.hash, credentials.password)
             return None
 
         try:
-            verified, updated_password_hash = self.password_helper.verify_and_update(
-                credentials.password, user.hashed_password
+            verified, updated_password_hash = await asyncio.to_thread(
+                self.password_helper.verify_and_update, credentials.password, user.hashed_password
             )
         except UnknownHashError:
             raise HTTPException(

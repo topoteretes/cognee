@@ -7,21 +7,28 @@ network call. Slack's own OAuth mechanics are covered separately by
 test_slack_adapter.py and test_oauth_state.py.
 """
 
+import asyncio
 import importlib
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import BaseModel, Field
 
 from cognee.api.v1.integrations.routers.get_integrations_router import get_integrations_router
+from cognee.modules.integrations import credentials as store
 from cognee.modules.integrations.base import OAuthInstallation, OAuthIntegration
 from cognee.modules.integrations.credentials import CrossUserConflictError
 from cognee.modules.integrations.registry import supported_integrations, use_integration
 from cognee.modules.users.methods import get_authenticated_user
 
 USER_ID = uuid4()
+# The dataset a mocked ``forget`` reports it deleted; the staging copy is keyed by its id.
+DATASET_ID = uuid4()
+FORGOTTEN = {"dataset_id": str(DATASET_ID)}
 
 # The router package's __init__.py does `from .get_integrations_router import
 # get_integrations_router`, which rebinds that name on the package to the
@@ -400,7 +407,7 @@ def test_connection_status_of_an_unknown_named_account_is_still_a_404(client):
 
 def test_disconnect_with_delete_data_forgets_the_providers_dataset(client):
     integration = supported_integrations["fake"]
-    forget = AsyncMock()
+    forget = AsyncMock(return_value=FORGOTTEN)
     related = AsyncMock()
     credential = type("Cred", (), {"provider_account_id": "ACC1"})()
     with (
@@ -1092,22 +1099,12 @@ def no_pause(monkeypatch):
     )
 
 
-@pytest.fixture(autouse=True)
-def no_staging_drop(monkeypatch):
-    """A real drop takes its dataset's staging lock and the shared pipeline's, and deletes
-    files under dlt's pipelines directory; a drop that outlives the test client's loop would
-    keep those locks for every later dlt test. Tests that are about the drop pass their own."""
-    monkeypatch.setattr(_ingest_dlt_module, "drop_dlt_dataset", AsyncMock())
-
-
-def test_disconnect_with_delete_data_drops_the_staging_copy_too(client):
-    """``forget`` leaves dlt's staging database, state and load packages, which hold the
-    text of every synced row, so the same owner's next connect and sync built every
-    document again (measured on Slack, 2026-11-10). They are deleted after the dataset."""
+def test_disconnect_with_delete_data_leaves_the_staging_copy_to_forget(client):
+    """``forget`` deletes dlt's staging database, state and load packages with the dataset
+    (``delete_dataset``): the route drops nothing itself, so one place owns the deletion."""
     integration = supported_integrations["fake"]
-    calls = []
-    forget = AsyncMock(side_effect=lambda **_: calls.append("forget"))
-    drop = AsyncMock(side_effect=lambda name: calls.append(("drop", name)))
+    forget = AsyncMock(return_value=FORGOTTEN)
+    drop = AsyncMock()
     with (
         patch.object(
             _router_module,
@@ -1126,30 +1123,8 @@ def test_disconnect_with_delete_data_drops_the_staging_copy_too(client):
         response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
 
     assert response.status_code == 200, response.text
-    assert calls == ["forget", ("drop", "fake_acme")]
-
-
-def test_a_dataset_that_could_not_be_deleted_keeps_its_staging_copy(client):
-    integration = supported_integrations["fake"]
-    drop = AsyncMock()
-    with (
-        patch.object(
-            _router_module,
-            "get_active_credential_for_user",
-            new=AsyncMock(return_value=type("Cred", (), {"provider_account_id": "ACC1"})()),
-        ),
-        patch.object(integration, "dataset_name", return_value="fake_acme"),
-        patch.object(integration, "revoke_remote", new=AsyncMock()),
-        patch.object(integration, "forget_related_data", new=AsyncMock()),
-        patch.object(
-            _router_module, "revoke_credential_by_account", new=AsyncMock(return_value=True)
-        ),
-        patch.object(_forget_module, "forget", AsyncMock(side_effect=RuntimeError("store down"))),
-        patch.object(_ingest_dlt_module, "drop_dlt_dataset", drop),
-    ):
-        response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
-
-    assert response.status_code == 502
+    forget.assert_awaited_once()
+    assert forget.await_args.kwargs["dataset"] == "fake_acme"
     drop.assert_not_awaited()
 
 
@@ -1272,7 +1247,7 @@ def test_disconnect_reports_related_data_that_could_not_be_deleted(client):
         patch.object(
             _router_module, "revoke_credential_by_account", new=AsyncMock(return_value=True)
         ),
-        patch.object(_forget_module, "forget", AsyncMock()),
+        patch.object(_forget_module, "forget", AsyncMock(return_value=FORGOTTEN)),
     ):
         response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
 
@@ -1450,6 +1425,49 @@ def test_a_selection_is_compared_with_what_is_stored_when_it_is_written(client, 
     sync_now.assert_called_once_with(updated)
 
 
+def test_options_are_compared_with_what_is_stored_when_they_are_written(client, monkeypatch):
+    """The options twin of the selection test above: a save that agrees with its own stale copy
+    but not with what a concurrent save left must still start the sync."""
+    integration = supported_integrations["fake"]
+    stale = type(
+        "Cred",
+        (),
+        {
+            "provider_account_id": "ACC1",
+            "provider_metadata": {"picked": ["x"], "sync_options": {"days": 30}},
+        },
+    )()
+    updated = type(
+        "Cred", (), {"provider_account_id": "ACC1", "provider_metadata": {"picked": ["x"]}}
+    )()
+
+    async def change_provider_metadata(provider, account_id, change):
+        patch_ = change({"picked": ["x"], "sync_options": {"days": 60}})  # the concurrent save
+        assert patch_ == {"picked": ["x"], "sync_options": {"days": 30}}
+        return updated
+
+    sync_now = AsyncMock()
+    monkeypatch.setattr(integration, "sync_options_model", _Options)
+    monkeypatch.setattr(integration, "resource_selection_key", "picked")
+    monkeypatch.setattr(integration, "resource_selection_allows_all", False)
+    monkeypatch.setattr(integration, "sync_now", sync_now)
+    monkeypatch.setattr(
+        "cognee.modules.integrations.ingestion.sync_is_paused", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
+        _router_module, "get_active_credential_for_user", AsyncMock(return_value=stale)
+    )
+    monkeypatch.setattr(_router_module, "change_provider_metadata", change_provider_metadata)
+
+    response = client.put(
+        "/api/v1/integrations/fake/resources",
+        json={"resourceIds": ["x"], "options": {"days": 30}},
+    )
+
+    assert response.status_code == 200
+    sync_now.assert_called_once_with(updated)
+
+
 def test_deleting_the_data_waits_for_no_running_sync(client):
     """A sync running while its data is deleted could store a scope it already started into
     the dataset just deleted; the owner is told to retry once it has finished."""
@@ -1473,99 +1491,6 @@ def test_deleting_the_data_waits_for_no_running_sync(client):
     assert response.status_code == 409, response.text
     revoke.assert_not_awaited()
     forget.assert_not_awaited()
-
-
-def _disconnect_deleting_data(client, monkeypatch, drop):
-    """DELETE the connection with ``delete_data``; the calls the deletion made, in order."""
-    integration = supported_integrations["fake"]
-    calls = []
-    monkeypatch.setattr(_ingest_dlt_module, "drop_dlt_dataset", drop)
-    with (
-        patch.object(
-            _router_module,
-            "get_active_credential_for_user",
-            new=AsyncMock(return_value=type("Cred", (), {"provider_account_id": "ACC1"})()),
-        ),
-        patch.object(integration, "dataset_name", return_value="fake_acme"),
-        patch.object(integration, "revoke_remote", new=AsyncMock()),
-        patch.object(
-            integration,
-            "forget_related_data",
-            new=AsyncMock(side_effect=lambda *_: calls.append("related")),
-        ),
-        patch.object(
-            _router_module, "revoke_credential_by_account", new=AsyncMock(return_value=True)
-        ),
-        patch.object(
-            _forget_module, "forget", AsyncMock(side_effect=lambda **_: calls.append("forget"))
-        ),
-    ):
-        response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
-    return response, calls
-
-
-def test_a_staging_copy_that_cannot_be_dropped_is_reported(client, monkeypatch):
-    """The staging copy holds every synced row's text and would bring the documents back on
-    the next connect, so the owner is told when it was not deleted."""
-
-    async def drop(name):
-        raise OSError("disk full")
-
-    response, calls = _disconnect_deleting_data(client, monkeypatch, drop)
-
-    assert response.status_code == 502, response.text
-    assert calls == ["forget", "related"]
-
-
-def test_a_staging_drop_still_waiting_does_not_hold_the_disconnect(client, monkeypatch):
-    """The drop waits for the lock every dlt run in the process holds, which another
-    connection's backfill can keep for minutes; past a short wait it finishes in the
-    background and the disconnect answers."""
-    import asyncio
-    import time
-
-    monkeypatch.setattr(_router_module, "STAGING_DROP_WAIT_SECONDS", 0.05)
-
-    async def drop(name):
-        await asyncio.sleep(5)
-
-    started = time.monotonic()
-    response, calls = _disconnect_deleting_data(client, monkeypatch, drop)
-
-    assert response.status_code == 200, response.text
-    assert time.monotonic() - started < 4
-    assert calls == ["forget", "related"]
-
-
-@pytest.mark.asyncio
-async def test_a_disconnect_cancelled_while_its_drop_waits_still_finishes_the_drop(monkeypatch):
-    """A request cancelled during the wait (a shutdown past its grace period) leaves the drop
-    to the background work the shutdown drains, where a failure is logged."""
-    import asyncio
-
-    spawned = []
-    monkeypatch.setattr(
-        _router_module,
-        "spawn_background",
-        lambda coroutine, *, description: spawned.append(asyncio.ensure_future(coroutine)),
-    )
-    released = asyncio.Event()
-    dropped = []
-
-    async def drop(name):
-        await released.wait()
-        dropped.append(name)
-
-    waiting = asyncio.ensure_future(_router_module._drop_staging_copy("fake", "fake_acme", drop))
-    await asyncio.sleep(0)
-    waiting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiting
-
-    released.set()
-    await asyncio.gather(*spawned)
-    assert dropped == ["fake_acme"]
-    assert len(spawned) == 1
 
 
 def test_the_resource_picker_passes_the_parent_through_one_call_path(client, monkeypatch):
@@ -1668,3 +1593,256 @@ def test_the_dropbox_picker_lists_one_level_under_a_valid_parent(
         assert [r["id"] for r in response.json()["resources"]] == ["id:c"]
     if status == 422:
         assert bodies == [], "an invalid parent never reaches Dropbox"
+
+
+# --- per-connection sync options on the selection route (SDK-1781) ---
+#
+# A provider declares ``sync_options_model``; the route validates ``options`` against it,
+# stores what the owner set next to the selection and returns it. A provider without a
+# model takes none.
+
+
+class _Options(BaseModel):
+    days: int | None = Field(default=None, ge=1)
+    threads_only: bool = False
+
+
+_PROVIDERS_OWN = object()
+
+
+def put_options(client, monkeypatch, body, *, model=_Options):
+    """PUT ``body`` with ``resourceIds`` over a fake provider; returns the response and the
+    patch the route computed from an empty stored row. ``model=_PROVIDERS_OWN`` keeps the
+    provider's own ``sync_options_model``, the default every provider has without a hook."""
+    integration = supported_integrations["fake"]
+    patches = []
+    if model is not _PROVIDERS_OWN:
+        monkeypatch.setattr(integration, "sync_options_model", model)
+    monkeypatch.setattr(integration, "resource_selection_key", "picked")
+    monkeypatch.setattr(
+        _router_module,
+        "get_active_credential_for_user",
+        AsyncMock(
+            return_value=type(
+                "Cred", (), {"provider_account_id": "ACC1", "provider_metadata": {}}
+            )()
+        ),
+    )
+
+    async def change_provider_metadata(provider, account_id, change):
+        patch_ = change({})
+        patches.append(patch_)
+        return type("Cred", (), {"provider_account_id": "ACC1", "provider_metadata": patch_})()
+
+    monkeypatch.setattr(_router_module, "change_provider_metadata", change_provider_metadata)
+    monkeypatch.setattr(integration, "sync_now", AsyncMock())
+    response = client.put(
+        "/api/v1/integrations/fake/resources", json={"resourceIds": ["a"], **body}
+    )
+    return response, patches
+
+
+def test_a_provider_without_a_sync_options_model_refuses_options(client, monkeypatch):
+    response, patches = put_options(client, monkeypatch, {"options": {"days": 30}}, model=None)
+
+    assert response.status_code == 422
+    assert "takes no sync options" in response.json()["detail"]
+    assert patches == []
+
+
+def test_an_unknown_option_is_a_422_that_names_the_supported_keys(client, monkeypatch):
+    response, patches = put_options(client, monkeypatch, {"options": {"day": 30}})
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == (
+        "Not a fake sync option: day. Supported: days, threads_only"
+    )
+    assert patches == []
+
+
+def test_a_value_the_model_refuses_is_a_422_and_is_not_stored(client, monkeypatch):
+    response, patches = put_options(client, monkeypatch, {"options": {"days": 0}})
+
+    assert response.status_code == 422
+    assert response.json()["detail"].startswith("days: ")
+    assert patches == []
+
+
+def test_the_options_the_owner_set_are_stored_with_the_selection_and_returned(client, monkeypatch):
+    """Only what was set is stored, so a default the provider changes later is not frozen
+    into a connection that never chose it."""
+    response, patches = put_options(client, monkeypatch, {"options": {"days": 30}})
+
+    assert response.status_code == 200
+    assert patches == [{"picked": ["a"], "sync_options": {"days": 30}}]
+    assert response.json()["options"] == {"days": 30}
+
+
+def test_an_option_set_to_null_is_no_choice_and_is_not_stored(client, monkeypatch):
+    response, patches = put_options(client, monkeypatch, {"options": {"days": None}})
+
+    assert response.status_code == 200
+    assert patches == [{"picked": ["a"], "sync_options": None}]
+
+
+def test_a_save_without_options_leaves_the_stored_options_alone(client, monkeypatch):
+    response, patches = put_options(client, monkeypatch, {})
+
+    assert response.status_code == 200
+    assert patches == [{"picked": ["a"]}]
+
+
+async def real_row_put(client, monkeypatch):
+    """A ``put(body)`` over a real credential row of the fake provider, and its ``sync_now``."""
+    integration = supported_integrations["fake"]
+    sync_now = AsyncMock()
+    monkeypatch.setattr(integration, "sync_options_model", _Options)
+    monkeypatch.setattr(integration, "resource_selection_key", "picked")
+    monkeypatch.setattr(integration, "sync_now", sync_now)
+    monkeypatch.setattr(
+        "cognee.modules.integrations.ingestion.sync_is_paused", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
+        _router_module, "get_active_credential_for_user", store.get_active_credential_for_user
+    )
+    await store.upsert_credential(
+        provider="fake",
+        provider_account_id="ACC1",
+        user_id=USER_ID,
+        token_payload={"access_token": "t"},
+    )
+
+    async def put(body):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app), base_url="http://test"
+        ) as http:
+            response = await http.put("/api/v1/integrations/fake/resources", json=body)
+        await asyncio.sleep(0)
+        return response
+
+    return put, sync_now
+
+
+@pytest.mark.asyncio
+async def test_a_changed_option_starts_a_sync_and_an_unchanged_one_does_not(
+    client, credential_db, monkeypatch
+):
+    """On a real credential row: the comparison is made against what is stored under the
+    connection's lock, options alone count as a change, and omitting them keeps them."""
+    put, sync_now = await real_row_put(client, monkeypatch)
+
+    first = await put({"resourceIds": ["a"], "options": {"days": 30}})
+    assert first.status_code == 200 and first.json()["options"] == {"days": 30}
+    assert sync_now.await_count == 1
+
+    await put({"resourceIds": ["a"], "options": {"days": 30}})
+    assert sync_now.await_count == 1, "the same selection and options start nothing"
+
+    changed = await put({"resourceIds": ["a"], "options": {"days": 60}})
+    assert changed.json()["options"] == {"days": 60}
+    assert sync_now.await_count == 2, "options alone are a change"
+
+    kept = await put({"resourceIds": ["a"]})
+    assert kept.json()["options"] == {"days": 60}, "omitted options stay as stored"
+    assert sync_now.await_count == 2
+
+    cleared = await put({"resourceIds": ["a"], "options": {}})
+    assert cleared.json()["options"] is None
+    assert sync_now.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_the_comparison_is_made_on_the_validated_value_not_the_request(
+    client, credential_db, monkeypatch
+):
+    """``"30"`` and ``30`` are the same option once validated, so the second save starts nothing."""
+    put, sync_now = await real_row_put(client, monkeypatch)
+
+    await put({"resourceIds": ["a"], "options": {"days": 30}})
+    await put({"resourceIds": ["a"], "options": {"days": "30"}})
+
+    assert sync_now.await_count == 1
+
+
+def test_a_provider_that_declares_no_model_refuses_options(client, monkeypatch):
+    """The default of the hook is no model: nothing is patched, so a changed default fails here."""
+    response, patches = put_options(
+        client, monkeypatch, {"options": {"days": 30}}, model=_PROVIDERS_OWN
+    )
+
+    assert response.status_code == 422
+    assert "takes no sync options" in response.json()["detail"]
+    assert patches == []
+
+
+def test_empty_options_on_a_provider_without_a_model_are_refused_too(client, monkeypatch):
+    """``{}`` is a value, not an absence: it must not slip past the check as falsy."""
+    response, patches = put_options(client, monkeypatch, {"options": {}}, model=None)
+
+    assert response.status_code == 422
+    assert patches == []
+
+
+class _AliasedOptions(BaseModel):
+    since_days: int | None = Field(default=None, alias="sinceDays")
+
+
+def test_the_supported_keys_are_the_ones_the_model_reads(client, monkeypatch):
+    """A model with an alias reads only the alias, so the name must not pass the key check
+    and be dropped by the validation after it."""
+    by_name, _ = put_options(
+        client, monkeypatch, {"options": {"since_days": 3}}, model=_AliasedOptions
+    )
+    by_alias, _ = put_options(
+        client, monkeypatch, {"options": {"sinceDays": 3}}, model=_AliasedOptions
+    )
+
+    assert by_name.status_code == 422
+    assert by_name.json()["detail"].endswith("Supported: sinceDays")
+    assert by_alias.status_code == 200
+    assert by_alias.json()["options"] == {"sinceDays": 3}
+
+
+class _ValidationAliasOptions(BaseModel):
+    since_days: int | None = Field(default=None, validation_alias="sinceDays")
+
+
+def test_a_key_the_model_would_drop_is_refused_not_stored_as_empty(client, monkeypatch):
+    """A field with only a validation_alias has no alias, so its name passes the key check
+    while the validation ignores it: the owner must get a 422, not a 200 with nothing stored."""
+    by_name, patches = put_options(
+        client, monkeypatch, {"options": {"since_days": 3}}, model=_ValidationAliasOptions
+    )
+
+    assert by_name.status_code == 422, (by_name.status_code, patches)
+
+
+def test_what_is_stored_is_the_validated_value_not_the_request(client, monkeypatch):
+    response, patches = put_options(client, monkeypatch, {"options": {"days": "30"}})
+
+    assert response.status_code == 200
+    assert patches == [{"picked": ["a"], "sync_options": {"days": 30}}]
+    assert response.json()["options"] == {"days": 30}
+
+
+def test_the_resource_listing_returns_the_stored_options(client, monkeypatch):
+    integration = supported_integrations["fake"]
+    monkeypatch.setattr(integration, "resource_selection_key", "picked")
+    monkeypatch.setattr(integration, "list_resources", AsyncMock(return_value=[]))
+    stored = {"picked": ["a"], "sync_options": {"days": 30}}
+    monkeypatch.setattr(
+        _router_module,
+        "get_active_credential_for_user",
+        AsyncMock(
+            side_effect=[
+                type("Cred", (), {"provider_account_id": "ACC1", "provider_metadata": stored})(),
+                type("Cred", (), {"provider_account_id": "ACC1", "provider_metadata": {}})(),
+            ]
+        ),
+    )
+
+    with_options = client.get("/api/v1/integrations/fake/resources")
+    without = client.get("/api/v1/integrations/fake/resources")
+
+    assert with_options.json()["options"] == {"days": 30}
+    assert without.json()["options"] is None

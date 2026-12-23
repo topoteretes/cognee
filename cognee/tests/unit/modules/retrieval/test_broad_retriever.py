@@ -250,10 +250,86 @@ def test_the_settings_are_positive():
 
 
 @pytest.mark.parametrize("setting", ["context_tokens", "reading_tokens", "batch_mb", "store_mb"])
-@pytest.mark.parametrize("value", ["abc", None, True, float("inf"), float("nan"), -1])
+@pytest.mark.parametrize("value", ["abc", True, float("inf"), float("nan"), -1])
 def test_a_setting_that_is_not_a_positive_finite_number_is_named(setting, value):
     with pytest.raises(ValueError, match=f"BROAD {setting} must be"):
         BroadRetriever(**{setting: value})
+
+
+@pytest.mark.parametrize("setting", ["context_tokens", "batch_mb", "store_mb"])
+def test_only_the_reading_size_may_be_left_unset(setting):
+    with pytest.raises(ValueError, match=f"BROAD {setting} must be"):
+        BroadRetriever(**{setting: None})
+    assert BroadRetriever(reading_tokens=None).reading_tokens is None
+
+
+def _model(monkeypatch, listed):
+    """litellm answers a lookup of the configured model with ``listed``, raised when it is an
+    error; the lookups are recorded."""
+    lookups = []
+
+    def get_model_info(model, custom_llm_provider=None, api_base=None):
+        lookups.append((model, custom_llm_provider, api_base))
+        if isinstance(listed, Exception):
+            raise listed
+        return listed
+
+    monkeypatch.setattr("litellm.get_model_info", get_model_info)
+    monkeypatch.setattr(
+        broad_retriever,
+        "get_llm_context_config",
+        lambda: SimpleNamespace(llm_model="some-model", llm_provider="custom", llm_endpoint=""),
+    )
+    return lookups
+
+
+def test_the_reading_size_is_half_of_the_models_input_limit(monkeypatch):
+    lookups = _model(monkeypatch, {"max_input_tokens": 200_000})
+
+    assert broad_retriever.model_reading_tokens() == 100_000
+    assert lookups == [("some-model", "custom", None)]
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        ValueError("This model isn't mapped yet."),
+        {},
+        {"max_input_tokens": None},
+        {"max_input_tokens": 0},
+        {"max_input_tokens": True},
+    ],
+)
+def test_the_reading_size_stays_12000_when_litellm_lists_no_input_limit(monkeypatch, listed):
+    _model(monkeypatch, listed)
+
+    assert broad_retriever.model_reading_tokens() == 12_000
+
+
+@pytest.mark.asyncio
+async def test_reading_left_unset_fills_what_the_model_can_read(monkeypatch):
+    vector = _Vector()
+    _use(monkeypatch, {"story": "word " * 5_000}, vector=vector)
+    _llm(monkeypatch, [DecisionLarge(needs_reading=True, search_queries=["a storm"])])
+    _model(monkeypatch, {"max_input_tokens": 1_536})  # half: 768 tokens
+
+    found = await BroadRetriever(context_tokens=100).get_retrieved_objects("What happens?")
+
+    assert found.route == "reading"
+    assert [limit for _, _, limit, _ in vector.searches] == [3, 3]  # 768 // 256 chunks each
+    # All nine parts, about 300 tokens together; a reading size of 100 holds three of them.
+    assert all(f"part {n}" in found.text for n in range(9))
+
+
+@pytest.mark.asyncio
+async def test_a_question_that_does_not_read_text_never_looks_the_model_up(monkeypatch):
+    _use(monkeypatch, {"scores": _scores(3_000)})
+    _llm(monkeypatch, [DecisionLarge(sql='SELECT COUNT(*) FROM "scores"')])
+    lookups = _model(monkeypatch, {"max_input_tokens": 200_000})
+
+    found = await BroadRetriever(context_tokens=200).get_retrieved_objects("How many scores?")
+
+    assert found.route == "sql" and lookups == []
 
 
 class _OneChunkVector:

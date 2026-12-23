@@ -221,7 +221,7 @@ async def list_tools_payload(mcp: FastMCP) -> tuple[int, int]:
             {
                 "name": tool.name,
                 "description": tool.description,
-                "inputSchema": tool.inputSchema,
+                "inputSchema": tool.input_schema,
             }
             for tool in tools
         ]

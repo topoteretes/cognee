@@ -1725,7 +1725,7 @@ def test_registered_loader_extensions_lists_only_what_a_loader_handles(monkeypat
 
 @pytest.mark.parametrize(
     ("libreoffice", "expected"),
-    [(False, [".docx", ".pdf"]), (True, [".doc", ".docx", ".pdf"])],
+    [(False, [".docx", ".pdf"]), (True, [".doc", ".docx", ".pdf", ".rtf"])],
 )
 def test_legacy_formats_count_as_readable_only_with_libreoffice(monkeypatch, libreoffice, expected):
     monkeypatch.undo()  # the autouse fixture replaces the function under test
@@ -1738,7 +1738,7 @@ def test_legacy_formats_count_as_readable_only_with_libreoffice(monkeypatch, lib
             return ["office"]
 
         def get_loader_info(self, _name):
-            return {"extensions": ["doc", "docx", "pdf"]}
+            return {"extensions": ["doc", "docx", "pdf", "rtf"]}
 
     monkeypatch.setattr(
         sys.modules["cognee.infrastructure.loaders.get_loader_engine"],
@@ -1749,7 +1749,7 @@ def test_legacy_formats_count_as_readable_only_with_libreoffice(monkeypatch, lib
     monkeypatch.setattr(
         gd_source,
         "_LOADER_EXTENSIONS",
-        {"a": ".doc", "b": ".docx", "c": ".pdf"},
+        {"a": ".doc", "b": ".docx", "c": ".pdf", "d": ".rtf"},
     )
     assert gd_source._registered_loader_extensions() == expected
 

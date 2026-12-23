@@ -1,7 +1,10 @@
 from enum import Enum
-from typing import Annotated, Literal
+from typing import Annotated, Generic, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+from typing_extensions import TypeVar
+
+SectionT = TypeVar("SectionT", bound=str, default=str)
 
 VALID_RATINGS = {"helpful", "harmful"}
 MAX_CONTEXT_CONTENT_CHARS = 280
@@ -122,10 +125,10 @@ class ServedContextRating(BaseModel):
         return normalized
 
 
-class CandidateContextUpdate(BaseModel):
+class CandidateContextUpdate(BaseModel, Generic[SectionT]):
     """A proposed new active session-context guidance entry emitted by feedback detection."""
 
-    section: str = Field(
+    section: SectionT = Field(
         description=(
             "One of goals, rules, preferences, or lessons_learned. Choose by whether the "
             "content is an objective, a constraint, presentation guidance, or durable knowledge."
@@ -175,7 +178,7 @@ class CandidateContextUpdate(BaseModel):
         return max(0.0, min(1.0, value))
 
 
-class CandidateGoalUpdate(CandidateContextUpdate):
+class CandidateGoalUpdate(CandidateContextUpdate[Literal["goals"]]):
     """Candidate update for the user's broader session objective."""
 
     section: Literal["goals"] = Field(
@@ -190,7 +193,7 @@ class CandidateGoalUpdate(CandidateContextUpdate):
     )
 
 
-class CandidateRuleUpdate(CandidateContextUpdate):
+class CandidateRuleUpdate(CandidateContextUpdate[Literal["rules"]]):
     """Candidate update for substantive instructions future answers must follow."""
 
     section: Literal["rules"] = Field(
@@ -206,7 +209,7 @@ class CandidateRuleUpdate(CandidateContextUpdate):
     )
 
 
-class CandidatePreferenceUpdate(CandidateContextUpdate):
+class CandidatePreferenceUpdate(CandidateContextUpdate[Literal["preferences"]]):
     """Candidate update for presentation and communication preferences."""
 
     section: Literal["preferences"] = Field(
@@ -222,7 +225,7 @@ class CandidatePreferenceUpdate(CandidateContextUpdate):
     )
 
 
-class CandidateLessonLearnedUpdate(CandidateContextUpdate):
+class CandidateLessonLearnedUpdate(CandidateContextUpdate[Literal["lessons_learned"]]):
     """Candidate update for session knowledge future answers should reason from."""
 
     section: Literal["lessons_learned"] = Field(
@@ -248,7 +251,7 @@ CandidateContextUpdateVariant = Annotated[
 ]
 
 
-class AgentCandidateContextUpdate(CandidateContextUpdate):
+class AgentCandidateContextUpdate(CandidateContextUpdate[SectionT], Generic[SectionT]):
     """A proposed new agent-profile session-context lesson (tool/workflow guidance)."""
 
     context_profile: Literal["agent"] = ContextProfile.AGENT.value
@@ -256,7 +259,7 @@ class AgentCandidateContextUpdate(CandidateContextUpdate):
     # The applier clips both when it stores the entry.
     reason: str = Field(default="", description="Why this project fact matters.")
     evidence: str = Field(default="", description="Supporting trace observation.")
-    section: str = Field(
+    section: SectionT = Field(
         description=(
             "One of tool_rules, workflow_state, success_patterns, failure_lessons, or "
             "environment_facts. Choose by what kind of tool/workflow lesson the content is."
@@ -274,7 +277,7 @@ class AgentCandidateContextUpdate(CandidateContextUpdate):
         return normalized
 
 
-class CandidateToolRuleUpdate(AgentCandidateContextUpdate):
+class CandidateToolRuleUpdate(AgentCandidateContextUpdate[Literal["tool_rules"]]):
     """Candidate update for a reusable tool constraint or safe-invocation pattern."""
 
     section: Literal["tool_rules"] = Field(
@@ -289,7 +292,7 @@ class CandidateToolRuleUpdate(AgentCandidateContextUpdate):
     )
 
 
-class CandidateWorkflowStateUpdate(AgentCandidateContextUpdate):
+class CandidateWorkflowStateUpdate(AgentCandidateContextUpdate[Literal["workflow_state"]]):
     """Candidate update for where the current task stands."""
 
     section: Literal["workflow_state"] = Field(
@@ -304,7 +307,7 @@ class CandidateWorkflowStateUpdate(AgentCandidateContextUpdate):
     )
 
 
-class CandidateSuccessPatternUpdate(AgentCandidateContextUpdate):
+class CandidateSuccessPatternUpdate(AgentCandidateContextUpdate[Literal["success_patterns"]]):
     """Candidate update for an approach worth repeating."""
 
     section: Literal["success_patterns"] = Field(
@@ -316,7 +319,7 @@ class CandidateSuccessPatternUpdate(AgentCandidateContextUpdate):
     )
 
 
-class CandidateFailureLessonUpdate(AgentCandidateContextUpdate):
+class CandidateFailureLessonUpdate(AgentCandidateContextUpdate[Literal["failure_lessons"]]):
     """Candidate update for something to avoid next time."""
 
     section: Literal["failure_lessons"] = Field(
@@ -330,7 +333,7 @@ class CandidateFailureLessonUpdate(AgentCandidateContextUpdate):
     )
 
 
-class CandidateEnvironmentFactUpdate(AgentCandidateContextUpdate):
+class CandidateEnvironmentFactUpdate(AgentCandidateContextUpdate[Literal["environment_facts"]]):
     """Candidate update for a discovered environment fact."""
 
     section: Literal["environment_facts"] = Field(

@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import threading
+from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
@@ -10,12 +11,14 @@ import asyncpg
 from asyncpg import DeadlockDetectedError, DuplicateTableError, UniqueViolationError
 from pydantic import BaseModel
 from sqlalchemy import (
+    DDL,
     JSON,
     Column,
     MetaData,
     Table,
     TextClause,
     Uuid,
+    bindparam,
     cast,
     delete,
     exc,
@@ -23,6 +26,7 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError, ProgrammingError, SQLAlchemyError
 from sqlalchemy.inspection import inspect
@@ -36,6 +40,7 @@ from tenacity import (
 
 from cognee.context_global_variables import backend_access_control_enabled
 from cognee.infrastructure.databases.exceptions import MissingQueryParameterError
+from cognee.infrastructure.databases.postgres import drop_pg_schema_tables
 from cognee.infrastructure.databases.postgres.deadlock import is_deadlock
 from cognee.infrastructure.databases.relational import get_relational_config, get_relational_engine
 from cognee.infrastructure.databases.vector.config import get_vectordb_config
@@ -51,11 +56,19 @@ from ...relational.sqlalchemy.SqlAlchemyAdapter import (
     DEFAULT_POOL_TIMEOUT,
     SQLAlchemyAdapter,
 )
+from ..collection_vector_length import (
+    collection_vector_length,
+    model_length_widths,
+    query_for_collection,
+    require_collection_length,
+    shorten_vector,
+)
 from ..embeddings.EmbeddingGateway import EmbeddingGateway
 from ..exceptions import CollectionNotFoundError, PgvectorVersionError, SharedDatabasePruneError
 from ..models.ScoredResult import ScoredResult
 from ..stored_vector_size import choose_stored_vector_size
 from ..vector_db_interface import VectorDBInterface, validate_raw_vector_points
+from .one_bit_index import HNSW_EF_CONSTRUCTION, HNSW_M, index_candidates, scan_settings
 from .serialize_data import serialize_data
 
 logger = get_logger("PGVectorAdapter")
@@ -67,33 +80,13 @@ QUERY_BATCH_SIZE = 1000
 # connections close on release instead of idling.
 _ACCESS_CONTROL_DEFAULT_POOL_ARGS = {"pool_size": 2, "max_overflow": 10}
 
-# pgvector builds HNSW indexes on vector up to 2,000 dimensions and on halfvec up to
-# 4,000; a larger embedding stays unindexed and is searched by a full scan.
-_HNSW_VECTOR_MAX_DIMENSIONS = 2000
-_HNSW_HALFVEC_MAX_DIMENSIONS = 4000
-# The halfvec type arrived in pgvector 0.7.0 (HNSW in 0.5.0): new collections store
-# halfvec, so the adapter requires it (see ``_pgvector_version``).
-_MIN_PGVECTOR = (0, 7, 0)
-# Links per node (m) and build-time candidate list (ef_construction) of new HNSW
-# indexes. pgvector's defaults are m = 16 and ef_construction = 64; only m is changed.
-# With many concurrent writers the index insert dominates a write, and its cost grows
-# with m: every new row is linked to up to 2*m neighbours on the base layer, and each of
-# those rewrites its own neighbour list. Measured locally on 99,328 stored text
-# embeddings of 3072 dimensions, inserted by 24 concurrent connections into an indexed
-# table: 36.6 s with m = 8 against 80.3 s with m = 16. The price is recall: 0.951 against
-# 0.974 (recall@10 against an exact scan, 200 queries, ef_search 40), which searching
-# more candidates buys back, see _HNSW_DEFAULT_EF_SEARCH. Existing indexes are not rebuilt
-# (CREATE INDEX IF NOT EXISTS) and keep the parameters they were built with.
-_HNSW_M = 8
-_HNSW_EF_CONSTRUCTION = 64
-# An HNSW scan examines hnsw.ef_search candidates and returns at most that many rows.
-# Searches use at least 100 (pgvector's own default is 40). In the measurement above that
-# gives an index with m = 8 a recall@10 of 0.971, where m = 16 had 0.974 at 40, for a
-# median query of 4.8 ms against 2.9 ms; an index built with m = 16 reaches 0.989 at 100.
-# A larger limit raises the setting. pgvector caps it at 1,000, so a limit above that
-# keeps the exact full scan.
-_HNSW_DEFAULT_EF_SEARCH = 100
-_HNSW_MAX_EF_SEARCH = 1000
+# The halfvec type arrived in pgvector 0.7.0 (HNSW in 0.5.0) and iterative index scans
+# in 0.8.0: new collections store halfvec and every indexed search is an iterative scan,
+# so the adapter requires 0.8.0 (see ``_pgvector_version``).
+_MIN_PGVECTOR = (0, 8, 0)
+# The 1-bit index's build parameters, under the names ``hnsw_index_statement`` uses.
+_HNSW_M = HNSW_M
+_HNSW_EF_CONSTRUCTION = HNSW_EF_CONSTRUCTION
 # Postgres truncates identifiers to NAMEDATALEN - 1 bytes, with only a NOTICE.
 _PG_MAX_IDENTIFIER_BYTES = 63
 # Vectors reach Postgres in binary through an asyncpg pool of the adapter's own
@@ -110,6 +103,17 @@ def _is_write_deadlock(error: BaseException) -> bool:
     """A deadlock abort from the binary write pool (a bare asyncpg error) or behind
     SQLAlchemy's wrapping (every other statement of this adapter)."""
     return isinstance(error, DeadlockDetectedError) or is_deadlock(error)
+
+
+# pgvector 0.8 raises this from an iterative HNSW scan that continues while a vacuum is
+# removing entries from the index. It is fixed for pgvector 0.9.0, which is not released
+# ("Fixed possible error with iterative index scans during HNSW vacuuming").
+_VACUUMED_ELEMENT_ERROR = "cannot load deleted element"
+
+
+def _is_vacuumed_element_error(error: BaseException) -> bool:
+    """Whether pgvector failed an iterative index scan on an entry a vacuum removed."""
+    return isinstance(error, DBAPIError) and _VACUUMED_ELEMENT_ERROR in str(error.orig)
 
 
 def _write_pool_size(pool_args: dict) -> int:
@@ -203,11 +207,27 @@ def parse_pgvector_version(version: str | None) -> PgvectorVersion | None:
 
 
 def hnsw_index_name(table_name: str) -> str:
-    """Index name for a collection, unique per schema even for long collection names.
+    """Name of a collection's 1-bit index, unique per schema even for long collection names.
 
     A name past 63 bytes would be truncated by Postgres, and two collections sharing their
     first bytes would get the same index name, so the second one would be silently skipped
-    by ``IF NOT EXISTS``. Long names get a hash of the full table name instead.
+    by ``IF NOT EXISTS``. Long names get a hash of the full table name instead. The name
+    differs from the full-precision index earlier releases built (``<table>_vector_hnsw``),
+    so a collection that has that one still gets this one.
+    """
+    name = f"{table_name}_vector_bit_hnsw"
+    if len(name.encode()) <= _PG_MAX_IDENTIFIER_BYTES:
+        return name
+    digest = hashlib.sha1(table_name.encode()).hexdigest()[:12]
+    prefix = table_name.encode()[:40].decode(errors="ignore")
+    return f"{prefix}_{digest}_bit_hnsw"
+
+
+def full_precision_index_name(table_name: str) -> str:
+    """Name of the full-precision index earlier releases built (``<table>_vector_hnsw``).
+
+    Search no longer uses it, so ``run_migrations`` drops it once the 1-bit index of
+    the collection is built and valid.
     """
     name = f"{table_name}_vector_hnsw"
     if len(name.encode()) <= _PG_MAX_IDENTIFIER_BYTES:
@@ -215,6 +235,15 @@ def hnsw_index_name(table_name: str) -> str:
     digest = hashlib.sha1(table_name.encode()).hexdigest()[:12]
     prefix = table_name.encode()[:40].decode(errors="ignore")
     return f"{prefix}_{digest}_hnsw"
+
+
+# Whether an index of that name is in the current schema and valid; NULL when there is none.
+_INDEX_IS_VALID_SQL = """
+SELECT i.indisvalid FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = current_schema() AND c.relname = :name
+"""
 
 
 def partition_name(table_name: str, remainder: int) -> str:
@@ -241,64 +270,43 @@ WHERE c.relispartition
 """
 
 
-def _stored_type(vector_column) -> str:
-    """``halfvec`` or ``vector``: the type of a collection's (reflected) vector column."""
-    from pgvector.sqlalchemy import HALFVEC
-
-    return "halfvec" if isinstance(vector_column.type, HALFVEC) else "vector"
-
-
-def _indexed_type(dimensions: int, column_type: str) -> str | None:
-    """The type the HNSW index of a ``column_type`` column uses (``vector`` or
-    ``halfvec``), or None when pgvector cannot index it.
-
-    New collections store ``halfvec`` and are indexed as they are. A collection created
-    earlier with a ``vector`` column keeps it (nothing converts it): indexed as ``vector``
-    up to 2,000 dimensions and through a halfvec cast above.
-    """
-    if dimensions <= 0:
-        return None
-    if column_type == "vector" and dimensions <= _HNSW_VECTOR_MAX_DIMENSIONS:
-        return "vector"
-    if dimensions <= _HNSW_HALFVEC_MAX_DIMENSIONS:
-        return "halfvec"
-    return None
-
-
 def hnsw_index_statement(
-    table_name: str, dimensions: int, *, column_type: str, schema: str | None = None
+    table_name: str, dimensions: int, *, schema: str | None = None
 ) -> str | None:
-    """CREATE INDEX for a collection's vector column, or None when pgvector cannot index it.
+    """CREATE INDEX for a collection's vectors, or None when the width is not declared.
 
     Without an index every search is a full scan that reads every stored vector; a
     3072-dimensional collection of 12k rows is ~160 MB of TOAST pages per query, which
     took 20 s on a Neon compute whose cache was empty.
 
-    The index is on the column itself when it has the indexed type, and on a halfvec
-    cast of it when a ``vector`` column is too wide to index (``_indexed_type``).
+    The index holds one bit per number, its sign (``binary_quantize``), so it holds no
+    second copy of the vectors and any width can be indexed. A search takes
+    ``CANDIDATE_FACTOR`` times the wanted hits from it and orders them by the exact
+    distance of the stored vectors (``_binary_distance``).
 
     With ``schema`` the table is named in that schema, so a schema-pinned adapter
     indexes its own collection and never a same-named one earlier on the search path.
     """
-    indexed_type = _indexed_type(dimensions, column_type)
-    if indexed_type is None:
+    if dimensions <= 0:
         return None
-    indexed = "vector" if indexed_type == column_type else f"(vector::halfvec({dimensions}))"
     table = f'"{schema}"."{table_name}"' if schema else f'"{table_name}"'
     return (
         f'CREATE INDEX IF NOT EXISTS "{hnsw_index_name(table_name)}" '
-        f"ON {table} USING hnsw ({indexed} {indexed_type}_cosine_ops) "
+        f"ON {table} USING hnsw ((binary_quantize(vector)::bit({dimensions})) bit_hamming_ops) "
         f"WITH (m = {_HNSW_M}, ef_construction = {_HNSW_EF_CONSTRUCTION})"
     )
 
 
-def _indexed_distance(vector_column, query_vector: list[float], indexed_type: str, dimensions: int):
-    """The distance expression the HNSW index orders by (see ``hnsw_index_statement``)."""
-    if _stored_type(vector_column) == indexed_type:
-        return vector_column.cosine_distance(query_vector)
-    from pgvector.sqlalchemy import HALFVEC
+def _binary_distance(vector_column, query_vector: list[float], dimensions: int):
+    """The Hamming distance the 1-bit index orders by (see ``hnsw_index_statement``)."""
+    from pgvector.sqlalchemy import BIT, HALFVEC
 
-    return cast(vector_column, HALFVEC(dimensions)).cosine_distance(query_vector)
+    query = cast(
+        bindparam("query_bits", query_vector, type_=HALFVEC(dimensions)), HALFVEC(dimensions)
+    )
+    return cast(func.binary_quantize(vector_column), BIT(dimensions)).op("<~>")(
+        func.binary_quantize(query)
+    )
 
 
 def _vector_values(stored) -> list[float]:
@@ -545,13 +553,7 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         if not self.schema:
             return await super().delete_database()
 
-        async with self.engine.begin() as connection:
-            metadata = MetaData()
-            await connection.run_sync(metadata.reflect, schema=self.schema)
-            for table in metadata.sorted_tables:
-                await connection.execute(
-                    text(f'DROP TABLE IF EXISTS "{self.schema}"."{table.name}" CASCADE')
-                )
+        await drop_pg_schema_tables(self.engine, self.schema)
 
     async def close(self) -> None:
         """
@@ -709,30 +711,33 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
 
         Reads every such column rather than the first: a schema built across an
         ``EMBEDDING_MODEL`` change holds two widths, and which one gets recorded
-        must not depend on catalog order (see ``choose_stored_vector_size``).
+        must not depend on catalog order (see ``choose_stored_vector_size``). A
+        collection given a shorter length is left out (``model_length_widths``).
         """
         async with self.get_async_session() as session:
             result = await session.execute(
                 text(
-                    "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+                    "SELECT c.relname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
                     "JOIN pg_class c ON c.oid = a.attrelid "
                     "JOIN pg_namespace n ON n.oid = c.relnamespace "
                     "WHERE n.nspname = :schema AND a.attname = 'vector' "
-                    "AND NOT a.attisdropped"
+                    # A partition has its collection's column under its own name, which
+                    # VECTOR_COLLECTION_DIMENSIONS does not know: the collection is read.
+                    "AND NOT a.attisdropped AND NOT c.relispartition"
                 ),
                 {"schema": self.schema or "public"},
             )
-            declared_types = result.scalars().all()
+            declared_types = result.all()
 
         widths = []
-        for declared_type in declared_types:
+        for table_name, declared_type in declared_types:
             match = re.fullmatch(r"(?:vector|halfvec)\((\d+)\)", declared_type or "")
             if match:
-                widths.append(int(match.group(1)))
-        return choose_stored_vector_size(widths, self.name)
+                widths.append((table_name, int(match.group(1))))
+        return choose_stored_vector_size(model_length_widths(widths), self.name)
 
     async def _pgvector_version(self, executor=None) -> PgvectorVersion | None:
-        """The installed pgvector version; raises ``PgvectorVersionError`` below 0.7.0.
+        """The installed pgvector version; raises ``PgvectorVersionError`` below 0.8.0.
 
         Cached once known and supported. None (the extension is not installed yet) is not
         cached, so the first collection created after ``CREATE EXTENSION`` still checks
@@ -855,15 +860,19 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
     async def create_collection(self, collection_name: str, payload_schema=None):
         """Create the pgvector table for `collection_name` if it does not already exist.
 
-        With ``PGVECTOR_COLLECTION_PARTITIONS`` above 1 the table is hash-partitioned
-        by ``id`` into that many partitions, and Postgres builds the HNSW index once
-        per partition. Concurrent inserts are then spread over that many index graphs
+        With ``PGVECTOR_COLLECTION_PARTITIONS`` above 1 (the default is 16) the table is
+        hash-partitioned by ``id`` into that many partitions, and Postgres builds the HNSW
+        index once per partition. Concurrent inserts are then spread over that many index graphs
         instead of meeting on the pages of one, which is what limits many writers of
         one collection. The price is on the read side: a search reads every
         partition's index. The setting only decides how a new collection is created;
         an existing one keeps its layout and is read and written the same either way.
+
+        The vector column has the collection's length (``collection_vector_length``).
         """
-        vector_size = self.embedding_engine.get_vector_size()
+        vector_size = collection_vector_length(
+            collection_name, self.embedding_engine.get_vector_size()
+        )
         # The primary key (``id``) is the partition key, as Postgres requires of a
         # partitioned table's primary key, so ``ON CONFLICT (id)`` works unchanged.
         partition_args = (
@@ -919,10 +928,7 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                         # rolls back with it and the retry starts over, instead of the
                         # retry finding the table and leaving it unindexed.
                         index_statement = hnsw_index_statement(
-                            collection_name,
-                            vector_size,
-                            column_type="halfvec",
-                            schema=self.schema or None,
+                            collection_name, vector_size, schema=self.schema or None
                         )
                         if index_statement is not None:
                             await connection.execute(text(index_statement))
@@ -1093,6 +1099,7 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                 payload_schema=type(data_points[0]),
             )
 
+        length = await self._require_length(collection_name)
         rows, texts = self._data_point_rows(data_points)
 
         # Which rows would an upsert write at all? Asked in a short read of its own, on a
@@ -1121,7 +1128,12 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                     f"The embedding provider returned {len(embedded)} vectors for "
                     f"{len(to_embed)} inputs; nothing was written to {collection_name!r}."
                 )
-            vectors.update(zip([str(row["id"]) for row in to_embed], embedded))
+            vectors.update(
+                zip(
+                    [str(row["id"]) for row in to_embed],
+                    (shorten_vector(vector, length) for vector in embedded),
+                )
+            )
             to_embed = await self._write_data_point_rows(collection_name, rows, vectors)
 
     @staticmethod
@@ -1271,7 +1283,95 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             f"Collection '{collection_name}' not found!",
         )
 
+    async def shorten_collection_vectors(self, collection_name: str, dimensions: int) -> None:
+        """Shorten a collection in one transaction with its indexes."""
+        if await self.get_collection_vector_size(collection_name) in (None, dimensions):
+            return
+        table = self._qualified_table(collection_name)
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+            width = await self._catalog_vector_size(connection, collection_name)
+            if width != dimensions:
+                await self._shorten_locked_collection(
+                    connection, collection_name, width, dimensions
+                )
+        self.reset_metadata_cache()
+
+    async def _shorten_locked_collection(self, connection, name: str, width, dimensions: int):
+        if width is None or not 0 < dimensions < width:
+            raise ValueError(f"Cannot shorten vectors from {width} to {dimensions}.")
+        table = self._qualified_table(name)
+        prefix = f"subvector(vector::vector, 1, {dimensions})"
+        zero_prefix = text(f"SELECT EXISTS (SELECT 1 FROM {table} WHERE vector_norm({prefix}) = 0)")
+        if (await connection.execute(zero_prefix)).scalar_one():
+            raise ValueError(
+                f"The first {dimensions} vector dimensions cannot be made unit length."
+            )
+        await self._alter_vector_width(connection, name, table, prefix, dimensions)
+        statement = hnsw_index_statement(name, dimensions, schema=self.schema or None)
+        await connection.execute(text(_SERIAL_BUILD_SQL))
+        await connection.execute(text(statement))
+
+    async def _alter_vector_width(self, connection, name, table, prefix, dimensions):
+        query = text(
+            "SELECT atttypid = 'halfvec'::regtype FROM pg_attribute "
+            "WHERE attrelid = to_regclass(:table) AND attname = 'vector'"
+        )
+        is_halfvec = (await connection.execute(query, {"table": table})).scalar_one()
+        vector_type = "halfvec" if is_halfvec else "vector"
+        await self._drop_width_dependent_indexes(connection, name)
+        await connection.execute(
+            DDL(
+                f"ALTER TABLE {table} ALTER COLUMN vector TYPE {vector_type}({dimensions}) "
+                f"USING l2_normalize({prefix})::{vector_type}({dimensions})"
+            )
+        )
+
+    async def _drop_width_dependent_indexes(self, connection, name: str) -> None:
+        for index_name in (hnsw_index_name(name), full_precision_index_name(name)):
+            index = self._qualified_table(index_name)
+            await connection.execute(text(f"DROP INDEX IF EXISTS {index}"))
+
+    async def get_collection_vector_size(self, collection_name: str) -> int | None:
+        """Read the named collection's width from PostgreSQL.
+
+        If another process resized or dropped the table, discard the stale
+        SQLAlchemy definition so the next operation reflects the current schema.
+        """
+        async with self.engine.connect() as connection:
+            width = await self._catalog_vector_size(connection, collection_name)
+        cached = self._metadata.tables.get(self._table_key(collection_name))
+        if cached is not None and cached.c.vector.type.dim != width:
+            self._metadata.remove(cached)
+        return width
+
+    async def _catalog_vector_size(self, connection, collection_name: str) -> int | None:
+        result = await connection.execute(
+            text(
+                "SELECT atttypmod FROM pg_attribute WHERE attrelid = to_regclass(:table) "
+                "AND attname = 'vector' AND NOT attisdropped"
+            ),
+            {"table": self._qualified_table(collection_name)},
+        )
+        return result.scalar_one_or_none()
+
+    async def _stored_length(self, collection_name: str) -> int:
+        """The declared length of a collection's vector column."""
+        return (await self.get_table(collection_name)).c.vector.type.dim
+
+    async def _require_length(self, collection_name: str) -> int:
+        """The collection's length; raises when the setting gives it another one."""
+        return require_collection_length(
+            collection_name,
+            await self._stored_length(collection_name),
+            self.embedding_engine.get_vector_size(),
+        )
+
     supports_payload_update = True
+
+    # The collections can be joined to in SQL by another adapter of the same database
+    # (``scoring_tables``).
+    supports_scoring_tables = True
 
     async def update_payload(
         self, collection_name: str, payload_updates: dict[str, dict[str, Any]]
@@ -1342,21 +1442,23 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             return
 
         vector_size = self.embedding_engine.get_vector_size()
+        length = collection_vector_length(collection_name, vector_size)
         # Every check runs before the table exists, so a rejected call creates nothing.
         rows = sorted(
             (
                 {
                     "id": row["id"],
-                    "vector": row["vector"],
+                    "vector": shorten_vector(row["vector"], length),
                     "payload": sanitize_relational_payload(serialize_data(row["payload"])),
                 }
-                for row in validate_raw_vector_points(points, vector_size).values()
+                for row in validate_raw_vector_points(points, vector_size, length).values()
             ),
             key=lambda row: _row_order(row["id"]),
         )
 
         if not await self.has_collection(collection_name):
             await self.create_collection(collection_name, payload_schema=payload_schema)
+        await self._require_length(collection_name)
 
         await self._write_rows(collection_name, rows, self._raw_vector_upsert_sql)
 
@@ -1411,6 +1513,7 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         if not ids:
             return []
         table = await self.get_table(collection_name)
+        query_vector = query_for_collection(collection_name, query_vector, table.c.vector.type.dim)
         scores = []
         async with self.get_async_session() as session:
             for start in range(0, len(ids), QUERY_BATCH_SIZE):
@@ -1426,6 +1529,27 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                 )
         return scores
 
+    async def scoring_tables(
+        self, collection_names: list[str], query_vector: list[float]
+    ) -> dict[str, tuple[str, str, Sequence[float]]]:
+        """What a statement of this database needs to score rows of the collections
+        itself: ``{collection: (table, cast_type, vector)}``, for those that exist.
+
+        ``table`` is the collection's table as SQL, named with its schema when pinned.
+        ``cast_type`` is the SQL type of its vector column (``HALFVEC(384)``, or
+        ``VECTOR(384)`` for a collection of an earlier release). ``vector`` is the query
+        vector at the length the collection holds, to be cast to that type.
+        """
+        tables = {}
+        for name in await self.existing_collections(collection_names):
+            column = (await self.get_table(name)).c.vector
+            tables[name] = (
+                self._qualified_table(name),
+                column.type.compile(dialect=postgresql.dialect()),
+                query_for_collection(name, query_vector, column.type.dim),
+            )
+        return tables
+
     async def score_by_ids_batch(
         self, collection_name: str, data_point_ids: list[str], query_vectors: list[list[float]]
     ) -> list[list[ScoredResult]]:
@@ -1440,7 +1564,9 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             return [[] for _ in query_vectors]
         table = await self.get_table(collection_name)
         distances = [
-            table.c.vector.cosine_distance(query_vector).label(f"distance_{index}")
+            table.c.vector.cosine_distance(
+                query_for_collection(collection_name, query_vector, table.c.vector.type.dim)
+            ).label(f"distance_{index}")
             for index, query_vector in enumerate(query_vectors)
         ]
         scores: list[list[ScoredResult]] = [[] for _ in query_vectors]
@@ -1478,6 +1604,9 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
 
         # Get PGVectorDataPoint Table from database
         PGVectorDataPoint = await self.get_table(collection_name)
+        # The column was sized for the collection in create_collection.
+        dimensions = PGVectorDataPoint.c.vector.type.dim
+        query_vector = query_for_collection(collection_name, query_vector, dimensions)
 
         # A search without a limit wants every row. The approximate index does not
         # guarantee that, so it keeps the exact scan whatever the row count turns out to be.
@@ -1492,9 +1621,6 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         if limit <= 0:
             return []
 
-        # NOTE: This needs to be initialized in case search doesn't return a value
-        closest_items = []
-
         # Never select the vector column: results carry only id, payload and distance,
         # and the distance is computed in the database. Fetching vectors made a
         # limit=None search (node-set filtered retrieval reads whole collections)
@@ -1504,84 +1630,106 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             if include_payload
             else [PGVectorDataPoint.c.id]
         )
-        # Use async session to connect to the database
-        async with self.get_async_session() as session:
-            # The column was sized by this engine in create_collection.
-            dimensions = self.embedding_engine.get_vector_size()
-            await self._pgvector_version(session)  # fails fast on an outdated pgvector
-            # The collection's own column type: one created as ``vector`` keeps it.
-            column_type = _stored_type(PGVectorDataPoint.c.vector)
-            indexed_type = _indexed_type(dimensions, column_type)
-            use_index = (
-                indexed_type is not None
-                and not node_name
-                and not exact_scan_required
-                and limit <= _HNSW_MAX_EF_SEARCH
-            )
-            if indexed_type == column_type and not use_index:
-                # When the index is on the column itself (every indexed halfvec column, a
-                # vector column up to 2,000 dimensions), Postgres would also pick it for
-                # an exact ORDER BY and return at most hnsw.ef_search rows, before any
-                # node-set filter is applied. Searches that must be exact keep the full
-                # scan.
-                await session.execute(text("SET LOCAL enable_indexscan = off"))
-            if node_name:
-                if node_name_filter_operator == "AND":
-                    filter_operator = "?&"
+
+        async def nearest_rows(index_allowed: bool) -> list:
+            """The rows nearest the query: candidates from the 1-bit index when it can serve
+            the search and ``index_allowed``, the exact scan otherwise."""
+            # Use async session to connect to the database
+            async with self.get_async_session() as session:
+                await self._pgvector_version(session)  # fails fast on an outdated pgvector
+                candidates = (
+                    None
+                    if exact_scan_required or node_name or not index_allowed
+                    else index_candidates(limit)
+                )
+                use_index = candidates is not None
+                if not use_index:
+                    # A collection created by an earlier release can have a full-precision
+                    # index on the column, which Postgres would also pick for an exact ORDER
+                    # BY and then return at most hnsw.ef_search rows, before any node-set
+                    # filter is applied. Searches that must be exact keep the full scan.
+                    await session.execute(text("SET LOCAL enable_indexscan = off"))
+                if node_name:
+                    if node_name_filter_operator == "AND":
+                        filter_operator = "?&"
+                    else:
+                        filter_operator = "?|"
+
+                    from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TEXT
+
+                    target = bindparam("target", value=node_name, type_=ARRAY(TEXT()))
+                    query = (
+                        select(
+                            *select_columns,
+                            PGVectorDataPoint.c.vector.cosine_distance(query_vector).label(
+                                "similarity"
+                            ),
+                        )
+                        .where(
+                            cast(PGVectorDataPoint.c.payload, JSONB)
+                            .op("->")("belongs_to_set")
+                            .op(filter_operator)(target)
+                        )
+                        .order_by("similarity")
+                    )
+                elif use_index:
+                    # The settings of the iterative index scan, in one statement (one round trip).
+                    await session.execute(
+                        select(
+                            *[
+                                func.set_config(name, value, True)
+                                for name, value in scan_settings(candidates).items()
+                            ]
+                        )
+                    )
+                    # The candidates come from the 1-bit index, ordered by the indexed
+                    # expression so the index serves the scan (the planner underestimates a
+                    # full scan of TOASTed vectors and is steered off it); they are then
+                    # ordered by the exact distance of the stored vectors.
+                    candidate_rows = (
+                        select(*select_columns, PGVectorDataPoint.c.vector)
+                        .order_by(
+                            _binary_distance(PGVectorDataPoint.c.vector, query_vector, dimensions)
+                        )
+                        .limit(candidates)
+                        .subquery("candidates")
+                    )
+                    query = select(
+                        *(candidate_rows.c[index] for index in range(len(select_columns))),
+                        candidate_rows.c.vector.cosine_distance(query_vector).label("similarity"),
+                    ).order_by("similarity")
                 else:
-                    filter_operator = "?|"
-
-                from sqlalchemy import bindparam, cast
-                from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TEXT
-
-                target = bindparam("target", value=node_name, type_=ARRAY(TEXT()))
-                query = (
-                    select(
+                    query = select(
                         *select_columns,
                         PGVectorDataPoint.c.vector.cosine_distance(query_vector).label(
                             "similarity"
                         ),
-                    )
-                    .where(
-                        cast(PGVectorDataPoint.c.payload, JSONB)
-                        .op("->")("belongs_to_set")
-                        .op(filter_operator)(target)
-                    )
-                    .order_by("similarity")
-                )
-            else:
-                query = select(
-                    *select_columns,
-                    PGVectorDataPoint.c.vector.cosine_distance(query_vector).label("similarity"),
-                )
-                if use_index:
-                    # Order by the indexed expression so the HNSW index serves the scan.
-                    # The planner underestimates a full scan of TOASTed vectors and picks
-                    # it even when the index exists, so it is steered off it here; the
-                    # returned similarity stays the exact cosine distance, and the rows are
-                    # re-sorted by it below.
-                    query = query.order_by(
-                        _indexed_distance(
-                            PGVectorDataPoint.c.vector, query_vector, indexed_type, dimensions
-                        )
-                    )
-                    await session.execute(text("SET LOCAL enable_seqscan = off"))
-                    await session.execute(
-                        text(f"SET LOCAL hnsw.ef_search = {max(limit, _HNSW_DEFAULT_EF_SEARCH)}")
-                    )
-                else:
-                    query = query.order_by("similarity")
+                    ).order_by("similarity")
 
-            if limit > 0:
-                query = query.limit(limit)
+                if limit > 0:
+                    query = query.limit(limit)
 
-            # Find closest vectors to query_vector
-            closest_items = await session.execute(query)
+                # Find closest vectors to query_vector
+                return (await session.execute(query)).all()
+
+        try:
+            closest_items = await nearest_rows(index_allowed=True)
+        except DBAPIError as error:
+            if not _is_vacuumed_element_error(error):
+                raise
+            # The exact scan reads no index, so it cannot meet the error, and it returns
+            # the rows the search asked for: slower, for this one search.
+            logger.warning(
+                "pgvector failed an iterative index scan of '%s' while the index was being "
+                "vacuumed; the search was run again as an exact scan",
+                collection_name,
+            )
+            closest_items = await nearest_rows(index_allowed=False)
 
         vector_list = []
 
         # Extract distances and find min/max for normalization
-        for vector in closest_items.all():
+        for vector in closest_items:
             vector_list.append(
                 {
                     "id": parse_id(str(vector.id)),
@@ -1593,8 +1741,6 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         if len(vector_list) == 0:
             return []
 
-        # An index scan returns rows in the index's order (half precision through a
-        # halfvec cast); callers expect them sorted by the distance they carry.
         vector_list.sort(key=lambda row: row["_distance"])
 
         # Return backend raw cosine distance as score (lower is better)
@@ -1851,7 +1997,8 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         await self.delete_database()
 
     async def run_migrations(self):
-        """Build the HNSW index of any collection that is missing it.
+        """Build the 1-bit HNSW index of any collection that is missing it, and drop the
+        full-precision index an earlier release built once the 1-bit one is valid.
 
         The runner calls this on every cognee version change. The
         ``pgvector_hnsw_indexes`` migration builds the indexes once, and logs and skips
@@ -1866,8 +2013,8 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             await self._pgvector_version(connection)  # fails fast on an outdated pgvector
 
         indexed, failed = [], []
-        for table_name, column_type, dimensions in collections:
-            statement = hnsw_index_statement(table_name, dimensions, column_type=column_type)
+        for table_name, _column_type, dimensions in collections:
+            statement = hnsw_index_statement(table_name, dimensions)
             if statement is None:
                 continue
             try:
@@ -1881,6 +2028,15 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                     )
                     await connection.execute(text(_SERIAL_BUILD_SQL))
                     await connection.execute(text(statement))
+                    valid = (
+                        await connection.execute(
+                            text(_INDEX_IS_VALID_SQL), {"name": hnsw_index_name(table_name)}
+                        )
+                    ).scalar()
+                    if valid:
+                        await connection.execute(
+                            text(f'DROP INDEX IF EXISTS "{full_precision_index_name(table_name)}"')
+                        )
                 indexed.append(table_name)
             except SQLAlchemyError as error:
                 failed.append(table_name)
