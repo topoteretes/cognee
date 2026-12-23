@@ -214,8 +214,9 @@ Capture defaults to metadata only. Set `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true` t
 scrubbed prompts, inputs, and outputs. Set `LLM_CALL_CAPTURE_SCRUB_CONTENT=false` to store
 included content as raw text.
 
-Install the local English name detection model during setup with
-`python -m spacy download en_core_web_sm`. The writer uses Presidio and that model offline.
+Scrubbing needs the `capture-scrub` extra (`pip install "cognee[capture-scrub]"`) and the local
+English name detection model (`python -m spacy download en_core_web_sm`); the root Docker image
+includes both. The writer uses Presidio and that model offline.
 Faker gives a detected name a consistent alias within a call, and other detected identifiers
 get placeholders. Each detected value is replaced wherever it appears in the call's prompt,
 input, and output, in any letter case, including ids such as `first_last`. A name's single

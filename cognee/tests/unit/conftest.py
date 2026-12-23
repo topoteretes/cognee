@@ -140,7 +140,9 @@ async def enola_serve_sandbox(monkeypatch, tmp_path):
 
 @pytest.fixture
 def presidio_spacy_model(monkeypatch):
-    import spacy
+    for dependency in ("faker", "presidio_analyzer"):
+        pytest.importorskip(dependency, reason="needs the capture-scrub extra")
+    spacy = pytest.importorskip("spacy", reason="needs the capture-scrub extra")
 
     from cognee.modules.observability.llm_calls.scrubber import _get_scrubber
 

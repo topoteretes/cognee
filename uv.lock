@@ -28,11 +28,11 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "2026-12-17T17:06:49.269807Z"
+exclude-newer = "2026-12-21T04:46:53.631052Z"
 exclude-newer-span = "P2D"
 
 [options.exclude-newer-package]
-enola-cli = { timestamp = "2026-12-19T17:06:49.269968Z", span = "PT0S" }
+enola-cli = { timestamp = "2026-12-23T04:46:53.631058Z", span = "PT0S" }
 
 [manifest]
 constraints = [
@@ -1424,7 +1424,6 @@ dependencies = [
     { name = "dateparser" },
     { name = "dlt", extra = ["sqlalchemy"] },
     { name = "enola-cli" },
-    { name = "faker" },
     { name = "fakeredis", extra = ["lua"] },
     { name = "fastapi" },
     { name = "fastapi-users", extra = ["sqlalchemy"] },
@@ -1451,8 +1450,6 @@ dependencies = [
     { name = "openai" },
     { name = "packaging" },
     { name = "pandas" },
-    { name = "presidio-analyzer", version = "2.2.365", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "presidio-analyzer", version = "2.2.366", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "psutil" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
@@ -1462,7 +1459,6 @@ dependencies = [
     { name = "python-dotenv" },
     { name = "python-multipart" },
     { name = "rdflib" },
-    { name = "spacy" },
     { name = "sqlalchemy" },
     { name = "starlette" },
     { name = "structlog" },
@@ -1489,6 +1485,12 @@ azure = [
 ]
 baml = [
     { name = "baml-py" },
+]
+capture-scrub = [
+    { name = "faker" },
+    { name = "presidio-analyzer", version = "2.2.365", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "presidio-analyzer", version = "2.2.366", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "spacy" },
 ]
 debug = [
     { name = "debugpy" },
@@ -1690,7 +1692,7 @@ requires-dist = [
     { name = "docling-slim", extras = ["convert-core", "format-pdf", "format-office", "format-opendocument", "format-html", "format-email", "format-markdown", "format-latex"], marker = "extra == 'docling'", specifier = ">=2.116,<3" },
     { name = "enola-cli", specifier = "==0.5.9" },
     { name = "evernote-plus", marker = "extra == 'evernote'", specifier = "==1.28.1.dev2" },
-    { name = "faker", specifier = ">=40.39.0,<41" },
+    { name = "faker", marker = "extra == 'capture-scrub'", specifier = ">=40.39.0,<41" },
     { name = "fakeredis", extras = ["lua"], specifier = ">=2.32.0" },
     { name = "fastapi", specifier = ">=0.116.2,<1.0.0" },
     { name = "fastapi-users", extras = ["sqlalchemy"], specifier = ">=15.0.2" },
@@ -1760,7 +1762,7 @@ requires-dist = [
     { name = "plotly", marker = "extra == 'evals'", specifier = ">=6.0.0,<7" },
     { name = "posthog", marker = "extra == 'posthog'", specifier = ">=3.5.0,<4" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4.0.1,<5" },
-    { name = "presidio-analyzer", specifier = ">=2.2.365,<3" },
+    { name = "presidio-analyzer", marker = "extra == 'capture-scrub'", specifier = ">=2.2.365,<3" },
     { name = "protego", marker = "extra == 'scraping'", specifier = ">=0.1" },
     { name = "protobuf", marker = "extra == 'gliner'", specifier = ">=5.29.6" },
     { name = "protobuf", marker = "extra == 'gliner-remote-grpc'", specifier = ">=5.29.6" },
@@ -1787,7 +1789,7 @@ requires-dist = [
     { name = "s3fs", marker = "extra == 'aws'", specifier = "==2026.9.0" },
     { name = "scikit-learn", marker = "extra == 'evals'", specifier = ">=1.6.1,<2" },
     { name = "sentencepiece", marker = "extra == 'gliner'", specifier = ">=0.2.0" },
-    { name = "spacy", specifier = ">=3.8,<4" },
+    { name = "spacy", marker = "extra == 'capture-scrub'", specifier = ">=3.8,<4" },
     { name = "sqlalchemy", specifier = ">=2.0.39,<3.0.0" },
     { name = "starlette", specifier = ">=0.48" },
     { name = "structlog", specifier = ">=25.2.0,<26" },
@@ -1806,7 +1808,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.34.0,<1.0.0" },
     { name = "websockets", specifier = ">=15.0.1,<16.0.0" },
 ]
-provides-extras = ["api", "scraping", "fastembed", "neo4j", "postgres", "postgres-binary", "turso", "notebook", "langchain", "llama-index", "huggingface", "ollama", "mistral", "anthropic", "azure", "deepeval", "posthog", "groq", "llama-cpp", "docs", "codegraph", "evals", "aws", "dlt", "evernote", "gmail", "google-drive", "google-calendar", "baml", "instructor", "dev", "debug", "redis", "tracing", "ontology", "docling", "docling-full", "gliner", "gliner-remote-grpc", "gliner-remote-amqp", "remote-worker-amqp", "rapidocr"]
+provides-extras = ["api", "scraping", "fastembed", "neo4j", "postgres", "postgres-binary", "turso", "notebook", "langchain", "llama-index", "huggingface", "ollama", "mistral", "anthropic", "azure", "deepeval", "posthog", "groq", "llama-cpp", "docs", "codegraph", "evals", "aws", "dlt", "evernote", "gmail", "google-drive", "google-calendar", "baml", "instructor", "dev", "debug", "redis", "tracing", "ontology", "docling", "docling-full", "capture-scrub", "gliner", "gliner-remote-grpc", "gliner-remote-amqp", "remote-worker-amqp", "rapidocr"]
 
 [package.metadata.requires-dev]
 dev = [

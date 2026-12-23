@@ -243,7 +243,8 @@ jobs:
       # pull) was the only leg with these, and four test files importorskip on
       # them. Resolved from the existing lock on 3.10. evernote: the Evernote client test
       # that maps the real Thrift error classes importorskips on it.
-      extra-dependencies: 'postgres aws langchain dlt evernote'
+      # capture-scrub: the LLM call capture scrubber tests importorskip on it.
+      extra-dependencies: 'postgres aws langchain dlt evernote capture-scrub'
     secrets: inherit
 
   different-os-tests-extended:

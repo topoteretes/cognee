@@ -149,9 +149,6 @@ dependencies = [
     "dlt[sqlalchemy]>=1.9.0,<1.31",
     # dlt's filesystem read_csv reader requires pandas but does not declare it
     "pandas>=2.2.2,<4.0.0",
-    "faker>=40.39.0,<41",
-    "presidio-analyzer>=2.2.365,<3",
-    "spacy>=3.8,<4",
 ]
 
 [project.optional-dependencies]
@@ -310,6 +307,8 @@ docling-full = ["docling>=2.116,<3", "transformers>=4.55"]
 # ("Could not find DebertaV2Model"). Core holds transformers at 4.x through its
 # huggingface-hub and tokenizers ranges; raise this bound together with a move to
 # transformers 5.
+# Scrubs captured LLM call content (LLM_CALL_CAPTURE_SCRUB_CONTENT); also needs spaCy's en_core_web_sm model.
+capture-scrub = ["faker>=40.39.0,<41", "presidio-analyzer>=2.2.365,<3", "spacy>=3.8,<4"]
 gliner = ["gliner2[local]>=2.0.0,<3", "torch>=2.1,<2.16", "protobuf>=5.29.6", "sentencepiece>=0.2.0"]
 # Remote GLiNER worker transports (COGNEE_GLINER_TRANSPORT, gliner_demo/remote). HTTP needs
 # no extra (httpx is a core dependency); neither needs torch or gliner2.
