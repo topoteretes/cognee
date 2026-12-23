@@ -3,6 +3,7 @@
     {
       "schema_version": 2,
       "event_id": "e48be6bc-84fd-4237-b38d-31cb31cb0993",
+      "tenant_id": "0b0f6f0e-5a0c-4c53-9a53-2f4f1c0b7a11",
       "started_at": "2026-11-29T12:00:00Z",
       "duration_ms": 250.0,
       "stage": "extraction",
@@ -28,6 +29,7 @@
     {
       "schema_version": 2,
       "event_id": "bb89d2dd-8a4f-4783-9553-9966a0c69450",
+      "tenant_id": "0b0f6f0e-5a0c-4c53-9a53-2f4f1c0b7a11",
       "started_at": "2026-11-29T12:00:01Z",
       "duration_ms": 17.0,
       "stage": "extraction",
