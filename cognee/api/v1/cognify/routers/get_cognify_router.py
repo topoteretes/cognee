@@ -179,6 +179,13 @@ def get_cognify_router() -> APIRouter:
         - **ontology_key** (Optional[List[str]]): Reference to one or more previously uploaded ontology files to use for knowledge graph construction.
         - **chunks_per_batch** (Optional[int]): Number of chunks to process per task batch in Cognify. Uses the pipeline default when omitted.
         - **data_per_batch** (Optional[int]): Maximum number of data items to process concurrently within a dataset. Defaults to 20.
+        - **codegraphConfig** (Optional[dict]): Options for the code files and repositories this run
+          builds: 'index_vectors' (also embed the code facts; default false, since code search reads
+          the graph) and 'batch_size' (nodes per graph write, default 2000). The keys the add route
+          reads are accepted and ignored. An unknown key or a mistyped value is a 400.
+        - **dataIds** (Optional[List[UUID]]): Build only these data items in exactly one dataset. An
+          empty selection, or an id that is not a data item of that dataset, is rejected with HTTP
+          422.
 
         ## Response
         - **Blocking execution**: Complete pipeline run information with entity counts, processing duration, and success/failure status
