@@ -14,6 +14,7 @@ from datetime import datetime
 from uuid import UUID
 
 from cognee.infrastructure.databases.graph import get_graph_engine
+from cognee.modules.graph.utils.fact_conflicts import CONFLICT_ABOUT
 from cognee.modules.pipelines.models import PipelineContext
 from cognee.modules.provenance.edge_evidence.lookup import (
     get_entity_evidence,
@@ -40,7 +41,7 @@ class ReviewBatch:
 
     index: int
     entity_ids: list[str]
-    # The stored conflicts whose subject is gone. The run's first batch drops them.
+    # Drop a merged subject's conflicts where all of its moved facts are read together.
     conflict_ids_to_drop: list[str] = field(default_factory=list)
     # Earlier batches sharing a stored conflict or a live fact with this one.
     waits_for: set[int] = field(default_factory=set)
@@ -57,10 +58,11 @@ class ReviewPlan:
     stored_conflicts: StoredConflicts
     batches: list[ReviewBatch]
     batch_of: dict[str, int]  # entity id -> the index of its batch
+    cleanup_only: set[str] = field(default_factory=set)
 
     async def read_batch(self, batch: ReviewBatch) -> ReviewScope:
         """Read the batch's facts as the graph holds them now."""
-        return await read_batch_facts(
+        scope = await read_batch_facts(
             batch.entity_ids,
             dataset_id=self.dataset_id,
             dataset_node_ids=self.dataset_node_ids,
@@ -68,6 +70,11 @@ class ReviewPlan:
             stored_conflicts=self.stored_conflicts,
             conflict_ids_to_drop=batch.conflict_ids_to_drop,
         )
+        # A scoped run may need these facts solely to remove obsolete marks. Do not
+        # send another subject to the LLM just because its facts needed cleanup.
+        for entity_id in scope.entities.keys() & self.cleanup_only:
+            del scope.entities[entity_id]
+        return scope
 
     def keep_conflict_changes(self, scope: ReviewScope, finalized: ConflictsToFinalize) -> None:
         """Show later batches the conflicts a finished batch wrote or dropped.
@@ -134,7 +141,11 @@ def _pack_batches(
 
 
 async def _moved_entities(
-    graph_engine, dataset_id: str, rows: dict[str, int], evidence_rows_per_batch: int
+    graph_engine,
+    dataset_id: str,
+    rows: dict[str, int],
+    evidence_rows_per_batch: int,
+    merged_subjects: dict[str, str],
 ) -> dict[str, str]:
     """Recover current endpoints when consolidation removed an evidence endpoint.
 
@@ -142,14 +153,19 @@ async def _moved_entities(
     those edges (including the citing chunk for statements) only for missing ids.
     Ordinary runs need only paged existence checks, with no neighborhoods here.
     """
+    # A stored conflict can already identify the survivor. Only other missing
+    # endpoints need a search through the neighborhoods of their values.
     missing = set(rows)
-    async for node in read_nodes_in_pages(graph_engine, list(rows)):
+    missing.difference_update(merged_subjects)
+    async for node in read_nodes_in_pages(graph_engine, list(missing)):
         missing.discard(node["id"])
 
-    moved: dict[str, str] = {}
+    moved = dict(merged_subjects)
     for group in _pack_batches(sorted(missing), rows, evidence_rows_per_batch):
         endpoints = await get_evidence_endpoints(UUID(dataset_id), group)
-        anchors = {node for pair in endpoints.values() for node in pair} - missing
+        anchors = {
+            merged_subjects.get(node, node) for pair in endpoints.values() for node in pair
+        } - missing
         for page in _pack_batches(sorted(anchors), rows, evidence_rows_per_batch):
             _, edges = await graph_engine.get_neighborhood(page, depth=1)
             for source, target, _, properties in edges:
@@ -162,18 +178,48 @@ async def _moved_entities(
     return moved
 
 
+async def _merged_subjects(
+    graph_engine, stored: StoredConflicts, evidence_rows_per_batch: int
+) -> dict[str, str]:
+    """Follow repointed subject links even if both ends of a claim were merged.
+
+    The conflict's about_id stays unchanged. Its conflict_about link moves with
+    its facts, including facts that no evidence row points to anymore.
+    """
+    merged = {}
+    for page in _pack_batches(stored.ids_to_drop, {}, evidence_rows_per_batch):
+        _, links = await graph_engine.get_neighborhood(page, depth=1, edge_types=[CONFLICT_ABOUT])
+        requested = set(page)
+        for source, target, relationship, _ in links:
+            if relationship != CONFLICT_ABOUT or str(source) not in requested:
+                continue
+            old = str(stored.by_id[str(source)]["about_id"])
+            if old != str(target):
+                merged[old] = str(target)
+    return merged
+
+
 def _order_conflict_repairs(
-    batches: list[ReviewBatch], batch_of: dict[str, int], stored: StoredConflicts
+    batches: list[ReviewBatch],
+    batch_of: dict[str, int],
+    stored: StoredConflicts,
+    moved: dict[str, str],
 ) -> None:
     """Keep the owner and each value of an existing conflict in plan order.
 
     A value's prompt mentions the conflict even after its linking fact disappears.
     The earlier batch must finish before the later one reads, whichever owns the
-    conflict. The first batch handles drops for subjects that no longer exist.
+    conflict. A drop belongs to the surviving subject, or to batch zero when
+    no facts survived. The writer clears the marks before deleting the node.
     """
     dropping = set(stored.ids_to_drop)
     for conflict_id, conflict in stored.by_id.items():
-        owner = 0 if conflict_id in dropping else batch_of.get(str(conflict["about_id"]))
+        subject = str(conflict["about_id"])
+        if conflict_id in dropping:
+            owner = batch_of.get(moved.get(subject, subject), 0)
+            batches[owner].conflict_ids_to_drop.append(conflict_id)
+            continue
+        owner = batch_of.get(subject)
         if owner is None:
             continue
         for value_id in conflict["values"]:
@@ -203,12 +249,25 @@ async def plan_review(
     dataset_node_ids = await read_dataset_node_ids(graph_engine, dataset_id)
     stored_conflicts = await read_stored_conflicts(graph_engine, dataset_id, dataset_node_ids)
     repair_subject_ids = stored_conflicts.collect_subject_ids_to_review()
+    dropped_subjects = {
+        str(stored_conflicts.by_id[cid]["about_id"]) for cid in stored_conflicts.ids_to_drop
+    }
+    merged = await _merged_subjects(graph_engine, stored_conflicts, evidence_rows_per_batch)
     # A run that names its entities reads evidence for the subjects it repairs too, so
     # they are sized and ordered like the rest: a large one is a batch alone.
-    evidence_ids = None if entity_ids is None else {*map(str, entity_ids), *repair_subject_ids}
+    evidence_ids = None
+    if entity_ids is not None:
+        evidence_ids = {
+            *map(str, entity_ids),
+            *repair_subject_ids,
+            *dropped_subjects,
+            *merged.values(),
+        }
     evidence = await get_entity_evidence(UUID(dataset_id), evidence_ids)
 
-    moved = await _moved_entities(graph_engine, dataset_id, evidence.rows, evidence_rows_per_batch)
+    moved = await _moved_entities(
+        graph_engine, dataset_id, evidence.rows, evidence_rows_per_batch, merged
+    )
     if entity_ids is None:
         selected = set(evidence.rows)
         selected.update(str(conflict["about_id"]) for conflict in stored_conflicts.by_id.values())
@@ -219,8 +278,10 @@ async def plan_review(
         selected = {moved.get(node, node) for node in selected}
         rows = dict(rows)
         for old, current in moved.items():
-            rows[current] = rows.get(current, 0) + rows.pop(old)
+            rows[current] = rows.get(current, 0) + rows.pop(old, 0)
     selected |= repair_subject_ids
+    cleanup_only = {moved[old] for old in dropped_subjects if old in moved} - selected
+    selected |= cleanup_only
     if dataset_node_ids is not None:
         selected &= dataset_node_ids
 
@@ -233,8 +294,7 @@ async def plan_review(
     batches = [ReviewBatch(index, group) for index, group in enumerate(groups)]
     batch_of = {entity_id: batch.index for batch in batches for entity_id in batch.entity_ids}
     if batches:
-        batches[0].conflict_ids_to_drop = list(stored_conflicts.ids_to_drop)
-        _order_conflict_repairs(batches, batch_of, stored_conflicts)
+        _order_conflict_repairs(batches, batch_of, stored_conflicts, moved)
     logger.info(
         "Conflict review planned %d entities in %d batches for dataset %s",
         len(selected),
@@ -248,4 +308,5 @@ async def plan_review(
         stored_conflicts=stored_conflicts,
         batches=batches,
         batch_of=batch_of,
+        cleanup_only=cleanup_only,
     )

@@ -19,6 +19,7 @@ import pytest
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
 from cognee.modules.engine.models import FactConflict
 from cognee.modules.engine.utils.generate_edge_object_id import generate_edge_object_id
+from cognee.modules.graph.utils.fact_conflicts import fact_status
 from cognee.modules.pipelines.models import PipelineContext
 from cognee.modules.provenance.edge_evidence.lookup import EdgeEvidenceRecord, EntityEvidence
 from cognee.tasks.memify.consolidate_entities import plan_edge_repointing
@@ -444,7 +445,7 @@ class WordTokenizer:
         return len(text.split())
 
 
-def build_run(monkeypatch, delay_seed):
+def build_run(monkeypatch, delay_seed, extra_citations=0):
     """Companies and people who each claim the other, in batches a claim often links.
 
     A company names two CEOs and a person is named by several companies, so one claim
@@ -469,9 +470,17 @@ def build_run(monkeypatch, delay_seed):
             claim = graph.edge(company, person, "has_ceo", edge_text=f"claim {index}.{offset}")
             facts[claim] = (company, person)
             claims.append((company, person))
-            records.append(EdgeEvidenceRecord(UUID(claim), uuid4(), UUID(chunk), 0, "doc"))
+            # Extra chunks can put the two claims on opposite sides of a batch boundary.
+            data_id = uuid4()
+            chunks = [chunk]
+            if index == 0 and offset == 0:
+                chunks.extend(
+                    graph.node(f"extra {i}", "DocumentChunk") for i in range(extra_citations)
+                )
+            for i, source in enumerate(chunks):
+                records.append(EdgeEvidenceRecord(UUID(claim), data_id, UUID(source), i, "doc"))
             for entity in (company, person):
-                rows[entity] = rows.get(entity, 0) + 1
+                rows[entity] = rows.get(entity, 0) + len(chunks)
 
     async def get_entity_evidence(asked_dataset_id, entity_ids=None):
         linked = {}
@@ -594,9 +603,10 @@ async def test_value_waits_for_conflict_repair_after_its_link_was_removed(monkey
     assert len([n for n in graph.nodes.values() if n["type"] == "FactConflict"]) == 2
 
 
-async def review_whole_graph(monkeypatch, concurrent_batches, delay_seed=0):
-    graph, ctx = build_run(monkeypatch, delay_seed)
-    plan = await plan_review.plan_review([{}], evidence_rows_per_batch=6, ctx=ctx)
+async def run_review(ctx, rows, concurrent_batches, entity_ids=None):
+    plan = await plan_review.plan_review(
+        [{}], evidence_rows_per_batch=rows, entity_ids=entity_ids, ctx=ctx
+    )
     failed, skipped, in_flight = [], [], []
     original_read = plan.read_batch
 
@@ -609,7 +619,124 @@ async def review_whole_graph(monkeypatch, concurrent_batches, delay_seed=0):
     async for item in review_batches.review_batches(plan, failed, skipped, concurrent_batches):
         await write_conflicts.write_conflicts([item], ctx)
     assert (failed, skipped) == ([], [])
+    return plan, in_flight
+
+
+async def review_whole_graph(monkeypatch, concurrent_batches, delay_seed=0):
+    graph, ctx = build_run(monkeypatch, delay_seed)
+    plan, in_flight = await run_review(ctx, 6, concurrent_batches)
     return graph, plan, in_flight
+
+
+@pytest.mark.asyncio
+async def test_oversized_subject_keeps_both_claims_and_every_citation(monkeypatch):
+    async def review(rows):
+        graph, ctx = build_run(monkeypatch, delay_seed=0, extra_citations=999)
+        plan, _ = await run_review(ctx, rows, 8)
+        company = next(k for k, node in graph.nodes.items() if node["name"] == "Company 0")
+        if rows == 1_000:
+            assert plan.batches[plan.batch_of[company]].entity_ids == [company]
+        else:
+            assert len(plan.batches) == 1
+        conflicts = {
+            key: (node["status"], node["values"], node["sources"])
+            for key, node in graph.nodes.items()
+            if node["type"] == "FactConflict"
+        }
+        (conflict_id,) = (k for k, node in graph.nodes.items() if node.get("about_id") == company)
+        assert len(conflicts[conflict_id][1]) == 2
+        assert len(conflicts[conflict_id][2]) == 1_001
+        marks = {
+            key: sorted((mark["conflict_id"], mark["status"]) for mark in props["conflict_marks"])
+            for key, props in graph.edges.items()
+            if key[2] == "has_ceo"
+        }
+        return conflicts, marks
+
+    assert await review(1_000) == await review(5_000)
+
+
+async def merge_reviewed_company(monkeypatch):
+    graph, ctx = build_run(monkeypatch, delay_seed=0)
+    await run_review(ctx, 1_000, 1)
+    duplicate = next(k for k, node in graph.nodes.items() if node["name"] == "Company 17")
+    canonical = graph.node("Company-17")
+    (conflict_id,) = (k for k, node in graph.nodes.items() if node.get("about_id") == duplicate)
+    edges = [(*key, props) for key, props in graph.edges.items()]
+    await graph.add_edges(plan_edge_repointing(edges, {duplicate: canonical}))
+    await graph.delete_nodes([duplicate])
+    # The scripted reviewer knows only the original company. It won't create a
+    # replacement conflict on the canonical, so the old marks must disappear.
+    return graph, ctx, canonical, conflict_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows", [2, 6, 1_000])
+@pytest.mark.parametrize("concurrent_batches", [1, 8])
+async def test_merged_subjects_marks_are_removed_in_any_batch(
+    monkeypatch, rows, concurrent_batches
+):
+    graph, ctx, canonical, conflict_id = await merge_reviewed_company(monkeypatch)
+
+    def statuses():
+        return [
+            fact_status(props)
+            for (source, _, rel), props in graph.edges.items()
+            if source == canonical and rel == "has_ceo"
+        ]
+
+    assert statuses() == ["conflicting", "conflicting"]
+    plan, _ = await run_review(ctx, rows, concurrent_batches)
+    if rows < 1_000:
+        assert plan.batch_of[canonical] > 0
+    assert conflict_id not in graph.nodes
+    assert statuses() == [None, None]
+    assert not any(node.get("write_pending") for node in graph.nodes.values())
+    await run_review(ctx, rows, concurrent_batches)
+    assert statuses() == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_scoped_cleanup_survives_an_interrupted_write_and_keeps_other_marks(monkeypatch):
+    graph, ctx, canonical, conflict_id = await merge_reviewed_company(monkeypatch)
+    shared = next(key for key in graph.edges if key[0] == canonical and key[2] == "has_ceo")
+    other = {
+        "conflict_id": str(uuid4()),
+        "dataset_id": str(uuid4()),
+        "status": "current",
+        "resolution_source": "user",
+    }
+    graph.edges[shared]["conflict_marks"].append(other)
+    # No requested entities or evidence endpoints. The repointed conflict_about
+    # link still identifies the subject whose marks need clearing.
+    monkeypatch.setattr(
+        plan_review, "get_entity_evidence", AsyncMock(return_value=EntityEvidence({}, {}))
+    )
+    ask = AsyncMock()
+    monkeypatch.setattr(review_entities, "_ask_llm", ask)
+    add_edges = graph.add_edges
+
+    async def interrupt(items):
+        if any(rel == "has_ceo" for _, _, rel, _ in items):
+            await add_edges(items[:1])
+            raise RuntimeError("interrupted")
+        await add_edges(items)
+
+    with monkeypatch.context() as fail:
+        fail.setattr(graph, "add_edges", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await run_review(ctx, 2, 8, entity_ids=[])
+    assert graph.nodes[conflict_id]["write_pending"]
+
+    await run_review(ctx, 2, 8, entity_ids=[])
+    ask.assert_not_awaited()
+    assert conflict_id not in graph.nodes
+    assert graph.edges[shared]["conflict_marks"] == [other]
+    assert not any(
+        mark["conflict_id"] == conflict_id
+        for props in graph.edges.values()
+        for mark in props.get("conflict_marks", [])
+    )
 
 
 @pytest.mark.asyncio
