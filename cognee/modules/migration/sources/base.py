@@ -8,6 +8,18 @@ any MemorySource instance and routes it through the migration loader, so
 
 works the same way as remembering text, with the provider specifics fully
 encapsulated in the source object.
+
+A new source only has to translate its system's data into COGX records. The
+shared import flow (``import_memory_source``) handles the rest. It runs the
+data-migration gate before writing and stores content-bearing records
+(documents, episodes, memories, memory blocks) through ``add()``, tagged with
+the node set ``import:<source_system>`` unless the caller passes ``node_set``.
+In ``"preserve"`` and ``"hybrid"`` modes it writes entities, facts and raw
+nodes into the graph through a ``migration_import_pipeline`` run. Each
+record's memory identifier derives from ``external_system`` and
+``external_id``, so re-running an interrupted or repeated import reports
+unchanged records as ``unchanged`` instead of duplicating them, and a changed
+record replaces the item imported before.
 """
 
 from abc import ABC, abstractmethod
@@ -23,7 +35,8 @@ IMPORT_MODES = ("re-derive", "preserve", "hybrid")
 def read_export_file(path: str | Path) -> str:
     """Read an export file through the local-path allowlist.
 
-    Export paths can arrive from outside the SDK (CLI arguments, callers
+    File-based sources call this to read their export as UTF-8 text. Export
+    paths can arrive from outside the SDK (CLI arguments, callers
     forwarding request data), so they take the same containment check as
     ingestion's local-file reads: symlink-safe resolution, confined to
     ``COGNEE_ALLOWED_LOCAL_FILE_ROOTS`` when that allowlist is set (unset by
@@ -37,15 +50,28 @@ def read_export_file(path: str | Path) -> str:
 class MemorySource(ABC):
     """An async stream of COGX records read from an external memory system.
 
+    Subclasses set ``source_system`` (a short name such as ``"mem0"``),
+    implement :meth:`records`, and pass ``mode`` to ``super().__init__``. The
+    import uses ``source_system`` in the default node set, in deterministic
+    ids and in telemetry. The value ``"cognee"`` keeps UUID entity ids from
+    the source verbatim instead of deriving them from entity names.
+
     Args:
         mode: Import fidelity mode.
             - ``"re-derive"`` (default): ingest raw content (episodes,
               documents, memories) and run Cognee's own extraction (cognify).
-              Costs LLM tokens; the source system's derived graph is ignored.
+              Costs LLM tokens. The source system's derived graph is not
+              stored as a graph: entity descriptions and facts are rendered
+              into digest documents that cognify re-extracts, and raw nodes
+              are dropped.
             - ``"preserve"``: map the source's already-extracted entities and
               facts directly into the graph with zero LLM calls; raw content
-              is stored as data items but not cognified.
+              is stored as data items but not cognified, so a later cognify
+              can still process it.
             - ``"hybrid"``: preserve the source graph and cognify raw content.
+
+    Raises:
+        ValueError: If ``mode`` is not one of ``IMPORT_MODES``.
     """
 
     source_system: str = "unknown"
@@ -98,7 +124,13 @@ class MemorySource(ABC):
 
     @abstractmethod
     def records(self) -> AsyncIterator[COGXRecord]:
-        """Yield COGX records from the source."""
+        """Yield COGX records from the source.
+
+        Content records (documents, episodes, memories, memory blocks) become
+        stored data items. Entities, facts and raw nodes are handled according
+        to ``mode`` (see the class docstring). Return a fresh iterator on each call when
+        ``replayable`` is True.
+        """
 
     async def memories(self) -> AsyncIterator[OMPMemory]:
         """Yield the source's content as OMP memory objects.

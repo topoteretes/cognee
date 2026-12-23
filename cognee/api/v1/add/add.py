@@ -33,6 +33,7 @@ from cognee.shared.pipeline_names import ADD_PIPELINE_NAME
 from cognee.tasks.code_graph.config import (
     CodeGraphConfig,
     add_codegraph_options,
+    apply_branch_argument,
     validate_codegraph_config,
 )
 from cognee.tasks.ingestion import ingest_data, resolve_data_directories
@@ -114,8 +115,8 @@ async def add(
         - Then ``cognify()`` (or ``remember()``) to make the data searchable.
 
     While connected to a running instance through ``cognee.serve()``, add() forwards
-    only ``data`` and ``dataset_name`` to that server, and the other options are not
-    sent (``branch`` raises instead of being dropped).
+    only ``data``, ``dataset_name`` and ``codegraph_config`` (its branch included) to
+    that server, and the other options are not sent.
 
     add() creates documents; it never updates one. A file that already exists in
     the dataset (the same path, or the same filename for an upload) with different
@@ -146,8 +147,8 @@ async def add(
           code-repo item that cognify runs through the enola code graph pipeline
           (cross-file edges), plus the repo's documents; same as adding a local code
           project directory. Requires git on PATH, and ALLOW_HTTP_REQUESTS=true on
-          the server for API calls. Pass
-          ``branch`` to clone a branch other than the remote's default.
+          the server for API calls. Pass ``codegraph_config={"branch": ...}`` to
+          clone a branch other than the remote's default.
         - **Database connection strings**: "postgresql://...", "mysql://...",
           "sqlite:///path/to/file.db" and the other schemes in
           ``create_dlt_source.DB_CONNECTION_PATTERNS`` are read through dlt, with
@@ -230,7 +231,13 @@ async def add(
         codegraph_config: Options for code repositories (``CodeGraphConfig``).
                  ``repo_credentials``: a token used to clone private GitHub/GitLab
                  repository URLs in ``data``. It reaches git only through environment
-                 config, never the URL or the stored rows. ``include_documents``
+                 config, never the URL or the stored rows. ``branch``: the branch to
+                 clone for the repository URLs in ``data`` instead of the remote's
+                 default; each branch gets its own clone directory. A dataset holds one
+                 branch of a URL at a time: adding it on another branch re-indexes the
+                 code graph, but documents from the previous branch stay. A missing
+                 branch raises ``CodeRepositoryError``; a local path rejects it.
+                 ``include_documents``
                  (default True): set it False to index a repository's code graph
                  only, leaving its README and docs un-ingested. ``repo_credentials``
                  or ``include_documents=False`` requires ``data`` to hold a
@@ -252,12 +259,10 @@ async def add(
         extraction_rules / tavily_config / soup_crawler_config: accepted and ignored.
                            Pass extraction rules through ``preferred_loaders`` (above);
                            Tavily is configured by ``TAVILY_API_KEY``.
-        branch: Branch to clone for the GitHub/GitLab repository URL(s) in ``data``, instead of
-                the remote's default. Each branch is cloned into its own directory, so adds on
-                different branches never touch each other's clone. A dataset holds one branch of
-                a URL at a time: adding it on another branch re-indexes the code graph, but the
-                documents ingested from the previous branch stay. A missing branch raises
-                ``CodeRepositoryError``; not supported while connected to a remote instance.
+        branch: Deprecated: pass ``codegraph_config={"branch": ...}``. Still accepted, with a
+                ``FutureWarning``, and acts exactly as that key, except that in-process
+                a local directory in ``data`` is read from its current checkout with a
+                warning, as before, instead of raising; passing both raises.
         reserved_run: An add run recorded as started before this call
                 (``reserve_pipeline_run``), which this call's run continues instead of
                 starting its own, under the same run id and ownership lock. ``remember()``
@@ -362,23 +367,26 @@ async def add(
     # Route to remote instance if connected via serve()
     from cognee.api.v1.serve.state import get_remote_client
 
-    codegraph_config = validate_codegraph_config(codegraph_config)
+    # The deprecated branch argument becomes codegraph_config["branch"]; nothing
+    # below reads the argument. Validation also checks the name, before git sees it.
+    codegraph_config = validate_codegraph_config(apply_branch_argument(codegraph_config, branch))
+    repo_branch = codegraph_config.get("branch")
 
     client = get_remote_client()
+    if repo_branch is not None:
+        from cognee.tasks.code_graph.code_repo import refuse_branch_for_local_directories
+
+        # A local directory is read from its checkout, so the branch cannot apply.
+        # Only the deprecated argument, in-process, keeps doing that, with a warning:
+        # connected, the client refused any branch until now.
+        refuse_branch_for_local_directories(data, warn_only=branch is not None and client is None)
     if client is not None:
         if reserved_run is not None:
             raise ValueError(
                 "reserved_run is not supported while connected to a remote Cognee instance: "
                 "the remote runs the pipeline and records its own run."
             )
-        if branch is not None:
-            # client.add() sends only the data and the dataset name, so the remote would
-            # clone the default branch instead.
-            raise ValueError(
-                "branch is not supported while connected to a remote Cognee instance. "
-                "Call cognee.disconnect() to clone the branch locally."
-            )
-        # Only what add would do differently: the client refuses a server that
+        # Only what add would do differently (a branch included): the client refuses a server that
         # predates the field, which a config restating the defaults (or holding
         # only cognify()'s keys) must not trip.
         result = await client.add(
@@ -388,12 +396,6 @@ async def add(
         from types import SimpleNamespace
 
         return SimpleNamespace(**result)
-
-    if branch is not None:
-        from cognee.tasks.code_graph.resolve_repo import check_branch_name
-
-        # Before anything is written, and before the name can reach git.
-        check_branch_name(branch)
 
     from cognee.tasks.web_scraper.ssrf_protection import require_http_requests_allowed_for
 
@@ -478,7 +480,7 @@ async def add(
         Task(
             resolve_data_directories,
             include_subdirectories=True,
-            branch=branch,
+            branch=repo_branch,
             needs_llm=False,
         ),
         Task(
@@ -508,7 +510,7 @@ async def add(
             credentials=codegraph_config.get("repo_credentials"),
             include_documents=include_documents,
             treat_as_repository=treat_as_repository,
-            branch=branch,
+            branch=repo_branch,
         )
         repositories = [
             item
@@ -585,7 +587,7 @@ async def add(
         skip_connection_test=skip_connection_test,
         reserved_run=reserved_run,
         # run_tasks resolves repository URLs itself, before this task list runs.
-        extras={"repo_branch": branch},
+        extras={"repo_branch": repo_branch},
     )
 
     # run_pipeline_blocking returns {dataset_id: PipelineRunInfo} but callers

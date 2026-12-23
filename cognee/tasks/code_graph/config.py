@@ -1,7 +1,10 @@
 """Per-call options for the code graph routes (CODE and CODE_REPO)."""
 
+import warnings
 from collections.abc import Mapping
 from typing import TypedDict, cast
+
+from cognee.tasks.code_graph.resolve_repo import check_branch_name
 
 # DataPoints per snapshot batch and edges per write when ``batch_size`` is absent.
 DEFAULT_CODE_GRAPH_BATCH_SIZE = 2000
@@ -11,7 +14,7 @@ class CodeGraphConfig(TypedDict, total=False):
     """Options for code files and code repositories, passed as ``codegraph_config``.
 
     ``cognify()`` reads ``batch_size`` and ``index_vectors``; ``add()`` reads
-    ``include_documents``, ``repo_credentials`` and ``treat_as_repository``. Each
+    ``include_documents``, ``repo_credentials``, ``branch`` and ``treat_as_repository``. Each
     accepts the whole dict and takes what it reads, so one dict serves both.
     """
 
@@ -33,6 +36,10 @@ class CodeGraphConfig(TypedDict, total=False):
     # installation token). It reaches git only through environment config,
     # never the URL, so nothing stored or logged carries it.
     repo_credentials: str
+    # Branch to clone for each GitHub/GitLab repository URL in the call's data,
+    # instead of the remote's default. Each branch gets its own clone directory.
+    # A local repository path rejects it: check the branch out there instead.
+    branch: str
     # Every item in the call's data IS a repository spec (a local directory or a
     # git remote), not something to detect. Off by default: add() recognises a
     # GitHub/GitLab URL and a directory with a project marker on its own, which
@@ -46,6 +53,10 @@ class CodeGraphConfig(TypedDict, total=False):
 
 
 CODEGRAPH_CONFIG_KEYS = frozenset(CodeGraphConfig.__annotations__)
+BRANCH_ARGUMENT_DEPRECATION_MESSAGE = (
+    "The branch argument is deprecated: pass codegraph_config={'branch': ...} instead. "
+    "The call behaves the same."
+)
 _POSITIVE_INT_KEYS = ("batch_size",)
 _BOOL_KEYS = ("index_vectors", "include_documents", "treat_as_repository")
 
@@ -95,14 +106,35 @@ def validate_codegraph_config(codegraph_config: CodeGraphConfig | None) -> CodeG
                 "codegraph_config['repo_credentials'] must be a non-blank token without "
                 "surrounding whitespace."
             )
+    if "branch" in config:
+        # Rejects a non-str, a blank and anything git would read as an option.
+        check_branch_name(config["branch"])
     return cast(CodeGraphConfig, config)
+
+
+def apply_branch_argument(
+    codegraph_config: CodeGraphConfig | dict | None, branch: str | None
+) -> CodeGraphConfig | dict | None:
+    """Fold the deprecated ``branch`` argument of add()/remember() into the config.
+
+    Without the argument the config is returned as given. With it, a
+    ``FutureWarning`` names the replacement and the validated config gets
+    ``branch``; a config that already names one raises, so no value wins silently.
+    """
+    if branch is None:
+        return codegraph_config
+    warnings.warn(BRANCH_ARGUMENT_DEPRECATION_MESSAGE, FutureWarning, stacklevel=3)
+    config = validate_codegraph_config(codegraph_config)
+    if "branch" in config:
+        raise ValueError("Pass the branch once: as codegraph_config['branch'], not also as branch.")
+    return validate_codegraph_config({**config, "branch": branch})
 
 
 def add_codegraph_options(codegraph_config: Mapping[str, object] | None) -> CodeGraphConfig:
     """The keys ``add()`` reads, where they ask for anything beyond the defaults.
 
-    The defaults are ``include_documents=True``, no ``repo_credentials`` and
-    ``treat_as_repository=False``. What a remote instance is sent for an add:
+    The defaults are ``include_documents=True``, no ``repo_credentials``, no
+    ``branch`` and ``treat_as_repository=False``. What a remote instance is sent for an add:
     a config that only restates them, or sets only keys ``cognify()`` reads,
     is empty here, so it does not trip the check that refuses a server older
     than the field.
@@ -113,6 +145,8 @@ def add_codegraph_options(codegraph_config: Mapping[str, object] | None) -> Code
         options["include_documents"] = False
     if config.get("repo_credentials"):
         options["repo_credentials"] = config["repo_credentials"]
+    if config.get("branch"):
+        options["branch"] = config["branch"]
     if config.get("treat_as_repository", False):
         options["treat_as_repository"] = True
     return cast(CodeGraphConfig, options)
