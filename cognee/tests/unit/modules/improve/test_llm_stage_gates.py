@@ -21,6 +21,7 @@ import cognee.infrastructure.session.get_session_manager  # bind the real submod
 import cognee.infrastructure.session.session_agent_trace as trace_module
 import cognee.modules.improve.stages as stages_module
 from cognee import __file__ as cognee_package_file
+from cognee.modules.improve import GraphCapabilities
 from cognee.modules.improve.stages import (
     REASON_NO_LLM_CONFIGURED,
     REASON_TURNED_OFF,
@@ -43,6 +44,7 @@ def _inputs(**overrides):
     return SimpleNamespace(
         **{
             "review_conflicts": True,
+            "capabilities": GraphCapabilities.assume_supported(),
             "config": SimpleNamespace(coding_distillation=False),
             **overrides,
         }

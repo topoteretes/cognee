@@ -52,6 +52,9 @@ class FullAdapter(GraphDBInterface):
     async def set_node_truth_state(self, node_truth_state: dict[str, dict[str, Any]]):
         return {}
 
+    async def delete_edge_triples(self, edges):
+        pass
+
 
 @_concrete
 class ExplicitFlagAdapter(GraphDBInterface):
@@ -70,6 +73,7 @@ def test_interface_stubs_do_not_count_as_support():
     caps = probe_graph_capabilities(StubAdapter())
     assert caps.supports_feedback_weights is False
     assert caps.supports_truth_state is False
+    assert caps.supports_edge_triple_deletion is False
     assert caps.adapter == "StubAdapter"
 
 
@@ -88,6 +92,7 @@ def test_full_adapter_supports_everything():
     assert caps == GraphCapabilities(
         supports_feedback_weights=True,
         supports_truth_state=True,
+        supports_edge_triple_deletion=True,
         adapter="FullAdapter",
     )
 
@@ -145,6 +150,7 @@ def test_probe_resolves_through_the_engine_handle():
     caps = probe_graph_capabilities(handle)
     assert caps.supports_feedback_weights is True
     assert caps.supports_truth_state is True
+    assert caps.supports_edge_triple_deletion is True
     assert caps.adapter == "FullAdapter"
 
 
