@@ -85,12 +85,15 @@ async def build_document_index(
     # between the node write and its embedding, is written again: compared by
     # text alone it would stay unembedded, unreachable by vector search, and the
     # routing mirror below, which copies its vector, would fail on every run.
-    embedded = await embedded_context_ids(unified_engine.vector, list(desired))
-    unembedded = [
+    # Only a node stored with current text can be in that state, so the store is
+    # asked about those alone: a first build, which has none, asks nothing.
+    current = [
         node_id
         for node_id, summary in desired.items()
-        if node_id not in embedded and data.existing_summary_texts.get(node_id) == summary.text
+        if data.existing_summary_texts.get(node_id) == summary.text
     ]
+    embedded = await embedded_context_ids(unified_engine.vector, current)
+    unembedded = {node_id for node_id in current if node_id not in embedded}
     if unembedded:
         logger.warning(
             "Global context index of dataset %s: %d node(s) have no vector in %s; "
@@ -102,7 +105,7 @@ async def build_document_index(
     changed = [
         summary
         for node_id, summary in desired.items()
-        if data.existing_summary_texts.get(node_id) != summary.text or node_id not in embedded
+        if data.existing_summary_texts.get(node_id) != summary.text or node_id in unembedded
     ]
     # A changed summary keeps its id (derived from the dataset and document, not
     # the text), and the vector stores keep a conflicting row's stored vector

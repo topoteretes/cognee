@@ -399,6 +399,51 @@ async def test_a_node_with_current_text_but_no_vector_is_embedded_again(monkeypa
     assert "2 node(s) have no vector in GlobalContextSummary_text" in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_a_first_build_does_not_read_the_vector_collection(monkeypatch):
+    """Nothing is stored yet, so nothing can be missing its vector: the collection
+    does not exist before the first write, and not every store answers a read of it."""
+    content = two_document_content()  # no stored summaries
+    asked = []
+
+    async def fake_engine():
+        return SimpleNamespace(graph="graph", vector="vector")
+
+    async def record_ids(vector_engine, ids):
+        asked.append(list(ids))
+        return set()
+
+    async def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(build_document_index_module, "get_unified_engine", fake_engine)
+    monkeypatch.setattr(build_document_index_module, "embedded_context_ids", record_ids)
+    for name in (
+        "delete_context_index_nodes",
+        "safe_delete_context_vectors",
+        "persist_context_summaries",
+        "persist_context_index_edges",
+        "sync_dataset_routes",
+    ):
+        monkeypatch.setattr(build_document_index_module, name, noop)
+
+    changed = await build_document_index_module.build_document_index(content)
+
+    assert len(changed) == 3
+    assert asked == [[]]
+
+
+@pytest.mark.asyncio
+async def test_no_summary_is_embedded_when_the_vector_collection_does_not_exist():
+    from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
+
+    class StoreWithoutTheCollection:
+        async def retrieve(self, collection_name, data_point_ids):
+            raise CollectionNotFoundError("GlobalContextSummary_text does not exist")
+
+    assert await persist_module.embedded_context_ids(StoreWithoutTheCollection(), ["a"]) == set()
+
+
 class _InMemoryVectorStore:
     """A vector store holding rows by id; enough for the index and the routing mirror."""
 

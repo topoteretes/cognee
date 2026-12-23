@@ -95,10 +95,9 @@ async def _rebuild_root(dataset_id: str, user) -> GlobalContextSummary | None:
     except Exception:
         # The node is written before its text is embedded, and the edges after
         # both, so a failure can leave a root with no vector or no bucket
-        # edges. The build compares text, and this root's text is the one it
-        # computes, so it would leave such a root as it is: unembedded, the
-        # mirror cannot copy its vector and every later build fails. Take the
-        # root out again, and the next build writes it as one that was missing.
+        # edges. The build embeds a root that has no vector again, but it links
+        # the buckets only to a root that was missing. Take the root out again,
+        # and the next build writes it as one that was missing, edges included.
         await delete_context_index_nodes(unified_engine, [root_id])
         raise
     logger.info("Global context index: root of dataset %s rebuilt after a deletion", dataset_id)
