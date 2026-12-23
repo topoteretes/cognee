@@ -11,7 +11,9 @@ the dataset.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from os.path import basename
 from typing import Any
 from uuid import UUID
 
@@ -55,15 +57,21 @@ async def load_dataset_content(
         # write a parallel index that no later run can recognize.
         raise ValueError("The global context index requires a dataset context.")
 
-    # Usually the graph holds this dataset alone. When datasets share one database
-    # (backend access control off), its documents are the ones it has records for.
     if documents_per_page is None:
         documents_per_page = get_improve_config().index_documents_per_page
     if documents_per_page < 1:
         # A negative size reads no page at all: the content comes back empty and the
         # build that follows deletes the whole index.
         raise ValueError(f"documents_per_page must be >= 1, got {documents_per_page}.")
-    document_ids = {str(data_item.id) for data_item in await get_dataset_data(UUID(dataset_id))}
+
+    # The dataset's rows scope a shared graph and give the published names.
+    # An update can leave old names on kept chunks and write the document
+    # node before it publishes. Use the same display name as the chunkers.
+    published_names = {
+        str(item.id): _normalized_text(item.name or basename(str(item.raw_data_location or "")))
+        for item in await get_dataset_data(UUID(dataset_id))
+    }
+    document_ids = published_names.keys()
     graph_engine = await get_graph_engine()
 
     document_names: dict[str, str] = {}
@@ -75,8 +83,9 @@ async def load_dataset_content(
     async for page_nodes, page_edges in _read_document_pages(
         graph_engine, dataset_id, document_ids, documents_per_page
     ):
-        for document_id, name in page_nodes.document_names.items():
-            document_names.setdefault(document_id, name)
+        for document_id in set(page_nodes.document_by_chunk.values()):
+            if name := published_names[document_id]:
+                document_names[document_id] = name
         document_by_chunk.update(page_nodes.document_by_chunk)
         entity_names.update(page_nodes.entity_names)
         for entity_id, chunk_ids in page_edges.chunks_by_entity.items():
@@ -120,7 +129,7 @@ async def load_dataset_content(
 
 
 async def _read_document_pages(
-    graph_engine, dataset_id: str, document_ids: set[str], documents_per_page: int
+    graph_engine, dataset_id: str, document_ids: AbstractSet[str], documents_per_page: int
 ) -> AsyncIterator[tuple[_GraphNodes, _GraphEdges]]:
     """Yield what the index names of ``documents_per_page`` documents at a time.
 
@@ -166,7 +175,7 @@ async def _read_page(
     chunk_ids: list[str],
     typed_entity_ids: set[str],
     dataset_id: str,
-    document_ids: set[str],
+    document_ids: AbstractSet[str],
 ) -> tuple[_GraphNodes, _GraphEdges]:
     """The chunks of one page with their entities, reduced to what the index names.
 
@@ -193,16 +202,14 @@ def _ids_of_type(nodes: list[Node], node_type: str) -> list[str]:
 class _GraphNodes:
     """The node half of a dataset's content. ``entity_type_names`` only serves ``is_a`` edges."""
 
-    document_names: dict[str, str]
     document_by_chunk: dict[str, str]
     entity_names: dict[str, str]
     entity_type_names: dict[str, str]
     existing_summary_texts: dict[str, str]
 
 
-def _parse_nodes(nodes: list[Node], dataset_id: str, document_ids: set[str]) -> _GraphNodes:
+def _parse_nodes(nodes: list[Node], dataset_id: str, document_ids: AbstractSet[str]) -> _GraphNodes:
     """The rows this index can name, by node type. A row it cannot use is skipped."""
-    document_names: dict[str, str] = {}
     document_by_chunk: dict[str, str] = {}
     entity_names: dict[str, str] = {}
     entity_type_names: dict[str, str] = {}
@@ -217,12 +224,9 @@ def _parse_nodes(nodes: list[Node], dataset_id: str, document_ids: set[str]) -> 
         if node_type == "DocumentChunk":
             # A chunk with no document, or with another dataset's, counts nowhere.
             document_id = _normalized_text(attributes.get("document_id"))
-            if document_id not in document_ids:
+            if document_id is None or document_id not in document_ids:
                 continue
             document_by_chunk[node_id] = document_id
-            document_name = _normalized_text(attributes.get("document_name"))
-            if document_name:
-                document_names.setdefault(document_id, document_name)
         elif node_type == "Entity":
             name = _normalized_text(attributes.get("name"), ENTITY_NAME_MAX_CHARS)
             if name:
@@ -239,7 +243,6 @@ def _parse_nodes(nodes: list[Node], dataset_id: str, document_ids: set[str]) -> 
                 existing_summary_texts[node_id] = str(attributes.get("text") or "")
 
     return _GraphNodes(
-        document_names=document_names,
         document_by_chunk=document_by_chunk,
         entity_names=entity_names,
         entity_type_names=entity_type_names,

@@ -88,7 +88,7 @@ class DatasetContent:
     existing_summary_texts: dict[str, str]  # index node id -> text; only the write reads it
 
     def document_name(self, document_id: str) -> str:
-        """A document with no name on its chunks renders as its id."""
+        """A document with no published display name renders as its id."""
         return self.document_names.get(document_id, document_id)
 
 
