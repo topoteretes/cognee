@@ -24,6 +24,7 @@ _STOP = object()
 _CAPTURE_FIELDS = {
     "schema_version",
     "event_id",
+    "tenant_id",
     "started_at",
     "duration_ms",
     "stage",

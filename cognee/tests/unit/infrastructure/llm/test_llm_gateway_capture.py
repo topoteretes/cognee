@@ -26,9 +26,11 @@ from cognee.modules.observability.llm_calls import (
     flush_llm_call_capture,
     get_llm_call_capture_config,
 )
+from cognee.modules.observability.llm_calls import writer as writer_module
 from cognee.shared.data_models import Edge, KnowledgeGraph, Node
 
 llm_gateway_module = sys.modules["cognee.infrastructure.llm.LLMGateway"]
+TENANT_ID = "22222222-2222-4222-8222-222222222222"
 
 
 class Person(BaseModel):
@@ -61,6 +63,8 @@ def gateway(monkeypatch, tmp_path):
 
     def configure(client=None, **capture_env):
         capture_env.setdefault("DIRECTORY", str(tmp_path))
+        if capture_env.get("SINK") == "proxy":
+            capture_env.setdefault("TENANT_ID", TENANT_ID)
         for key in (
             "ENABLED",
             "INCLUDE_CONTENT",
@@ -68,6 +72,7 @@ def gateway(monkeypatch, tmp_path):
             "DIRECTORY",
             "SINK",
             "PROXY_URL",
+            "TENANT_ID",
         ):
             monkeypatch.delenv(f"LLM_CALL_CAPTURE_{key}", raising=False)
         for key, value in capture_env.items():
@@ -213,6 +218,7 @@ async def test_gateway_exports_schema_v2(
     success, failure = json.loads(requests[2][2])["records"]
     for record in (success, failure):
         assert record["schema_version"] == 2
+        assert record["tenant_id"] == TENANT_ID
         assert str(UUID(record["event_id"])) == record["event_id"]
         assert record["started_at"].endswith("Z")
         datetime.fromisoformat(record["started_at"].replace("Z", "+00:00"))
@@ -310,6 +316,56 @@ async def test_invalid_proxy_url_leaves_the_call_unchanged(gateway, monkeypatch,
     assert await LLMGateway.acreate_structured_output("text", "prompt", Person) is answer
     assert llm_calls._writer is None
     assert "LLM_CALL_CAPTURE_PROXY_URL" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tenant_id", ["", "acme"])
+async def test_proxy_capture_needs_a_tenant_uuid(gateway, monkeypatch, caplog, tenant_id):
+    monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
+    answer = Person(name="answer")
+    gateway(
+        FakeClient(result=answer),
+        ENABLED="true",
+        SINK="proxy",
+        PROXY_URL="http://127.0.0.1/capture",
+        TENANT_ID=tenant_id,
+    )
+    assert await LLMGateway.acreate_structured_output("text", "prompt", Person) is answer
+    assert llm_calls._writer is None
+    assert "LLM_CALL_CAPTURE_TENANT_ID" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_full_scrub_backlog_sends_metadata_only_to_the_proxy(
+    gateway, capture_receiver, monkeypatch
+):
+    url, requests, received, release, _ = capture_receiver
+    monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
+    monkeypatch.setattr(writer_module, "MAX_DEFERRED_RECORDS", 1)
+    monkeypatch.setattr(
+        llm_calls,
+        "scrub_llm_call_content",
+        lambda *_: {"system_prompt": "[scrubbed]", "text_input": "[scrubbed]", "output": None},
+    )
+    gateway(
+        FakeClient(result=Person(name="answer")),
+        ENABLED="true",
+        SINK="proxy",
+        PROXY_URL=url,
+        INCLUDE_CONTENT="true",
+    )
+    await LLMGateway.acreate_structured_output("text", "prompt", Person)
+    assert await asyncio.to_thread(received.wait, 4)
+    for _ in range(2):
+        await LLMGateway.acreate_structured_output("text", "prompt", Person)
+    release.set()
+    assert await asyncio.to_thread(flush_llm_call_capture)
+
+    waiting, over_limit = json.loads(requests[-1][2])["records"]
+    assert waiting["text_input"] == "[scrubbed]"
+    assert over_limit["content_included"] is False and over_limit["text_input"] is None
 
 
 @pytest.mark.asyncio

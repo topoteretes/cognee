@@ -119,7 +119,9 @@ def _as_text(output: Any) -> str | None:
 
 def _record_json(record: LLMCallRecord) -> str:
     """The record as one JSON line, omitting optional fields when unused."""
-    omitted = {name for name in ("chunk_id", "caller") if getattr(record, name) is None}
+    omitted = {
+        name for name in ("tenant_id", "chunk_id", "caller") if getattr(record, name) is None
+    }
     if not record.content_scrubbed:
         omitted.add("content_scrubbed")
     return record.model_dump_json(exclude=omitted or None)
@@ -166,6 +168,7 @@ def capture_llm_call(
         run_id = get_parent_run_id()
         chunk_id = current_chunk_id.get()
         output_text = _as_text(output)
+        tenant_id = UUID(config.tenant_id) if proxy else None
         serialize = proxy_record if proxy else _record_json
 
         def render_record(include_content: bool, scrub_content: bool) -> str | dict[str, Any]:
@@ -174,6 +177,7 @@ def capture_llm_call(
                 system_prompt=system_prompt,
                 text_input=text_input,
                 output=output_text,
+                tenant_id=tenant_id,
                 started_at=started_at,
                 duration_ms=duration_ms,
                 stage=stage,

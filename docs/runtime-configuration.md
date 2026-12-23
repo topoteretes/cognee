@@ -243,7 +243,9 @@ For OpenAI, Azure OpenAI and LiteLLM proxy requests, an endpoint that accepts co
 #### Proxy LLM call capture
 
 Set `LLM_CALL_CAPTURE_ENABLED=true`, `LLM_CALL_CAPTURE_SINK=proxy`, and
-`LLM_CALL_CAPTURE_PROXY_URL` to the full HTTP(S) `/capture` URL. Proxy mode sends
+`LLM_CALL_CAPTURE_PROXY_URL` to the full HTTP(S) `/capture` URL. Set
+`LLM_CALL_CAPTURE_TENANT_ID` to the UUID of the customer this server belongs to. Every
+record is sent with it, and without it nothing is captured. Proxy mode sends
 schema-v2 records in the background and follows the product telemetry opt-out.
 The content fields default to null. With `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true`,
 the worker scrubs the system prompt, input, and output together for each call.

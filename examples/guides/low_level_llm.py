@@ -11,6 +11,7 @@ To also export LLM call records to a local capture receiver, set these variables
     LLM_CALL_CAPTURE_ENABLED=true
     LLM_CALL_CAPTURE_SINK=proxy
     LLM_CALL_CAPTURE_PROXY_URL=http://127.0.0.1:8080/capture
+    LLM_CALL_CAPTURE_TENANT_ID=11111111-1111-4111-8111-111111111111
 
 The receiver should accept POST /capture and acknowledge the batch with a 2xx.
 Proxy mode sends schema-v2 metadata by default. Set LLM_CALL_CAPTURE_INCLUDE_CONTENT=true

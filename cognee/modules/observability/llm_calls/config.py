@@ -6,6 +6,7 @@
     LLM_CALL_CAPTURE_DIRECTORY=             # default <DATA_ROOT_DIRECTORY>/llm_calls
     LLM_CALL_CAPTURE_SINK=file              # file or proxy
     LLM_CALL_CAPTURE_PROXY_URL=             # required full /capture URL in proxy mode
+    LLM_CALL_CAPTURE_TENANT_ID=             # required in proxy mode: UUID of the customer this server belongs to
 
 Capture is off by default. With content off (the default) a record keeps the
 call's metadata (model, response type, stage, run, tokens, timing, lengths and
@@ -15,6 +16,7 @@ a hash of the system prompt) and none of its text.
 import os
 from functools import lru_cache
 from typing import Literal
+from uuid import UUID
 
 from pydantic import HttpUrl
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -33,6 +35,7 @@ class LLMCallCaptureConfig(BaseSettings):
     directory: str = ""
     sink: Literal["file", "proxy"] = "file"
     proxy_url: str = ""
+    tenant_id: str = ""
 
     model_config = SettingsConfigDict(env_prefix="LLM_CALL_CAPTURE_", extra="ignore")
 
@@ -40,7 +43,8 @@ class LLMCallCaptureConfig(BaseSettings):
 @lru_cache
 def get_llm_call_capture_config() -> LLMCallCaptureConfig:
     """Validate the enabled sink. File capture needs an absolute local directory,
-    including when the data root uses s3:// or az://. Proxy capture needs only a URL.
+    including when the data root uses s3:// or az://. Proxy capture needs a URL and
+    the tenant ID that every record is sent under.
     """
     config = LLMCallCaptureConfig()
     if not config.enabled:
@@ -58,6 +62,12 @@ def get_llm_call_capture_config() -> LLMCallCaptureConfig:
                 "LLM_CALL_CAPTURE_PROXY_URL must be an HTTP(S) /capture URL"
             )
         config.proxy_url = str(url)
+        try:
+            config.tenant_id = str(UUID(config.tenant_id))
+        except ValueError:
+            raise CaptureDestinationError(
+                "LLM_CALL_CAPTURE_TENANT_ID must be the customer's tenant UUID in proxy mode"
+            ) from None
         return config
 
     if not config.directory:
