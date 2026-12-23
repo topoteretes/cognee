@@ -33,11 +33,6 @@ from .read_facts import (
 
 logger = get_logger("review_conflicts")
 
-# Evidence rows a batch's entities may be named by together. It sets how many facts a
-# run holds at once, and drops none: an entity named by more rows is a batch alone,
-# because a conflict is judged with all of its subject's facts in view.
-BATCH_EVIDENCE_ROWS = 1_000
-
 
 @dataclass
 class ReviewBatch:
@@ -113,18 +108,22 @@ def _order_linked_together(entity_ids: Collection[str], linked: dict[str, set[st
     return ordered
 
 
-def _pack_batches(ordered: list[str], rows: dict[str, int]) -> list[list[str]]:
-    """Cut the ordered ids into batches of at most BATCH_EVIDENCE_ROWS evidence rows.
+def _pack_batches(
+    ordered: list[str], rows: dict[str, int], evidence_rows_per_batch: int
+) -> list[list[str]]:
+    """Cut the ordered ids into batches of at most ``evidence_rows_per_batch`` evidence rows.
 
-    An entity without evidence counts as one row, so a batch never holds more entities
-    than rows. An entity above the limit is a batch alone.
+    The size sets how many facts a run holds at once, and drops none: an entity named
+    by more rows is a batch alone, because a conflict is judged with all of its
+    subject's facts in view. An entity without evidence counts as one row, so a batch
+    never holds more entities than rows.
     """
     batches: list[list[str]] = []
     batch: list[str] = []
     used = 0
     for entity_id in ordered:
         size = max(rows.get(entity_id, 0), 1)
-        if batch and used + size > BATCH_EVIDENCE_ROWS:
+        if batch and used + size > evidence_rows_per_batch:
             batches.append(batch)
             batch, used = [], 0
         batch.append(entity_id)
@@ -134,7 +133,9 @@ def _pack_batches(ordered: list[str], rows: dict[str, int]) -> list[list[str]]:
     return batches
 
 
-async def _moved_entities(graph_engine, dataset_id: str, rows: dict[str, int]) -> dict[str, str]:
+async def _moved_entities(
+    graph_engine, dataset_id: str, rows: dict[str, int], evidence_rows_per_batch: int
+) -> dict[str, str]:
     """Recover current endpoints when consolidation removed an evidence endpoint.
 
     A merge keeps the original edge id and citations. Look up the other end of
@@ -146,10 +147,10 @@ async def _moved_entities(graph_engine, dataset_id: str, rows: dict[str, int]) -
         missing.discard(node["id"])
 
     moved: dict[str, str] = {}
-    for group in _pack_batches(sorted(missing), rows):
+    for group in _pack_batches(sorted(missing), rows, evidence_rows_per_batch):
         endpoints = await get_evidence_endpoints(UUID(dataset_id), group)
         anchors = {node for pair in endpoints.values() for node in pair} - missing
-        for page in _pack_batches(sorted(anchors), rows):
+        for page in _pack_batches(sorted(anchors), rows, evidence_rows_per_batch):
             _, edges = await graph_engine.get_neighborhood(page, depth=1)
             for source, target, _, properties in edges:
                 original = endpoints.get(str(properties.get("edge_object_id")))
@@ -182,7 +183,12 @@ def _order_conflict_repairs(
 
 
 async def plan_review(
-    data, entity_ids=None, since=None, ctx: PipelineContext | None = None
+    data,
+    entity_ids=None,
+    since=None,
+    *,
+    evidence_rows_per_batch: int,
+    ctx: PipelineContext | None = None,
 ) -> ReviewPlan:
     """Choose the entities this run reviews and cut them into batches.
 
@@ -202,7 +208,7 @@ async def plan_review(
     evidence_ids = None if entity_ids is None else {*map(str, entity_ids), *repair_subject_ids}
     evidence = await get_entity_evidence(UUID(dataset_id), evidence_ids)
 
-    moved = await _moved_entities(graph_engine, dataset_id, evidence.rows)
+    moved = await _moved_entities(graph_engine, dataset_id, evidence.rows, evidence_rows_per_batch)
     if entity_ids is None:
         selected = set(evidence.rows)
         selected.update(str(conflict["about_id"]) for conflict in stored_conflicts.by_id.values())
@@ -218,7 +224,9 @@ async def plan_review(
     if dataset_node_ids is not None:
         selected &= dataset_node_ids
 
-    groups = _pack_batches(_order_linked_together(selected, evidence.linked), rows)
+    groups = _pack_batches(
+        _order_linked_together(selected, evidence.linked), rows, evidence_rows_per_batch
+    )
     if stored_conflicts.ids_to_drop and not groups:
         # Nothing to review, but the conflicts of deleted subjects still have to go.
         groups = [[]]

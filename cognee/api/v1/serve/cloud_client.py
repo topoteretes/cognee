@@ -409,8 +409,8 @@ class CloudClient:
             payload["review_conflicts"] = kwargs["review_conflicts"]
         if kwargs.get("feedback_alpha") is not None:
             payload["feedback_alpha"] = kwargs["feedback_alpha"]
-        if kwargs.get("review_concurrent_batches") is not None:
-            payload["review_concurrent_batches"] = kwargs["review_concurrent_batches"]
+        if kwargs.get("review_conflicts_config"):
+            payload["review_conflicts_config"] = kwargs["review_conflicts_config"]
         if kwargs.get("checkout"):
             payload["checkout"] = kwargs["checkout"]
         # Deprecated custom tasks (SDK-1115): the /improve DTO takes registry task

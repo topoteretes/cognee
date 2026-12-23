@@ -14,6 +14,8 @@ from cognee.modules.improve.watermarks import StageWatermark
 from cognee.tasks.memify.review_conflicts.read_facts import StoredConflicts
 
 module = importlib.import_module("cognee.modules.improve.review_conflicts")
+# The call's options go to the pipeline as given: it fills the keys left out.
+CONFIG = {"concurrent_batches": 3}
 
 
 @pytest.fixture
@@ -51,9 +53,7 @@ def selection(monkeypatch):
     monkeypatch.setattr(module, "set_database_global_context_variables", context)
 
     async def review(watermark):
-        return await module.review_conflicts(
-            watermark, dataset=dataset, user=user, concurrent_batches=3
-        )
+        return await module.review_conflicts(watermark, dataset=dataset, user=user, config=CONFIG)
 
     return SimpleNamespace(
         review=review,
@@ -71,9 +71,7 @@ def selection(monkeypatch):
 @pytest.mark.asyncio
 async def test_first_review_reads_all_entities_without_precheck(selection):
     await selection.review(None)
-    selection.pipeline.assert_awaited_once_with(
-        selection.dataset.id, selection.user, concurrent_batches=3
-    )
+    selection.pipeline.assert_awaited_once_with(selection.dataset.id, selection.user, config=CONFIG)
     selection.touched.assert_not_awaited()
     selection.to_repair.assert_not_awaited()
 
@@ -88,7 +86,7 @@ async def test_touched_entities_skip_graph_precheck(selection):
         selection.user,
         entity_ids=["a", "b"],
         since=since,
-        concurrent_batches=3,
+        config=CONFIG,
     )
     selection.touched.assert_awaited_once_with(selection.dataset.id, since)
     selection.to_repair.assert_not_awaited()
@@ -132,7 +130,7 @@ async def test_previous_failures_are_reviewed_again_without_new_writes(selection
         selection.user,
         entity_ids=["alice"],
         since=None,  # alice's older facts were never judged, so nothing is narrowed
-        concurrent_batches=3,
+        config=CONFIG,
     )
     selection.to_repair.assert_not_awaited()
 

@@ -682,7 +682,7 @@ class ReviewConflictsStage(BaseStage):
             watermark,
             dataset=inputs.dataset,
             user=inputs.user,
-            concurrent_batches=inputs.review_concurrent_batches,
+            config=inputs.review_conflicts_config,
         )
         if review is None:
             result = _already_completed(self.name, REASON_NO_NEW_FACTS)

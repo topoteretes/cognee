@@ -517,7 +517,6 @@ def build_run(monkeypatch, delay_seed):
     monkeypatch.setattr(plan_review, "get_graph_engine", AsyncMock(return_value=graph))
     monkeypatch.setattr(plan_review, "get_entity_evidence", get_entity_evidence)
     monkeypatch.setattr(plan_review, "get_evidence_endpoints", AsyncMock(return_value=facts))
-    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 6)
     monkeypatch.setattr(read_facts, "get_graph_engine", AsyncMock(return_value=graph))
     monkeypatch.setattr(read_facts, "backend_access_control_enabled", lambda: True)
     monkeypatch.setattr(read_facts, "get_edge_sources", get_edge_sources)
@@ -543,7 +542,7 @@ async def test_first_review_follows_cited_facts_after_consolidation(monkeypatch)
     await graph.add_edges(plan_edge_repointing(edges, {duplicate: canonical}))
     await graph.delete_nodes([duplicate])
 
-    plan = await plan_review.plan_review(None, ctx=ctx)
+    plan = await plan_review.plan_review(None, evidence_rows_per_batch=6, ctx=ctx)
     assert duplicate not in plan.batch_of
     batch = plan.batches[plan.batch_of[canonical]]
     scope = await plan.read_batch(batch)
@@ -572,8 +571,9 @@ async def test_value_waits_for_conflict_repair_after_its_link_was_removed(monkey
         sources=[str(uuid4())],
     )
     await graph.add_nodes([stored])
-    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 2)
-    plan = await plan_review.plan_review(None, entity_ids=[owner, value], ctx=ctx)
+    plan = await plan_review.plan_review(
+        None, entity_ids=[owner, value], evidence_rows_per_batch=2, ctx=ctx
+    )
     assert len(plan.batches) == 2
     assert str(stored.id) in plan.stored_conflicts.ids_to_review
     prompts = {}
@@ -596,7 +596,7 @@ async def test_value_waits_for_conflict_repair_after_its_link_was_removed(monkey
 
 async def review_whole_graph(monkeypatch, concurrent_batches, delay_seed=0):
     graph, ctx = build_run(monkeypatch, delay_seed)
-    plan = await plan_review.plan_review([{}], ctx=ctx)
+    plan = await plan_review.plan_review([{}], evidence_rows_per_batch=6, ctx=ctx)
     failed, skipped, in_flight = [], [], []
     original_read = plan.read_batch
 
