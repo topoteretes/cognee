@@ -49,7 +49,9 @@ def test_a_batch_size_below_one_is_rejected(value):
         validate_codegraph_config({"batch_size": value})
 
 
-@pytest.mark.parametrize("key", ["index_vectors", "include_documents", "treat_as_repository"])
+@pytest.mark.parametrize(
+    "key", ["index_vectors", "include_documents", "treat_as_repository", "extract_first_lessons"]
+)
 def test_a_flag_that_is_not_a_bool_is_rejected(key):
     # "false" is truthy: accepting a string would invert the flag.
     with pytest.raises(TypeError, match=rf"codegraph_config\['{key}'\] must be a bool"):
@@ -142,6 +144,8 @@ def test_only_what_cognify_would_do_differently_requests_options():
     assert requests_codegraph_options({"batch_size": 1}) is True
     assert requests_codegraph_options({"index_vectors": False}) is False
     assert requests_codegraph_options({"index_vectors": True}) is True
+    assert requests_codegraph_options({"extract_first_lessons": False}) is False
+    assert requests_codegraph_options({"extract_first_lessons": True}) is True
     # add() reads these; a cognify handed the same dict does nothing with them.
     assert (
         requests_codegraph_options(
@@ -160,6 +164,7 @@ def test_each_call_is_handed_only_what_it_would_do_differently():
         "repo_credentials": "tok",
         "branch": "dev",
         "index_vectors": True,
+        "extract_first_lessons": True,
         "batch_size": 5,
     }
     assert add_codegraph_options(everything) == {
@@ -169,12 +174,17 @@ def test_each_call_is_handed_only_what_it_would_do_differently():
         "branch": "dev",
     }
     # A cognify clones nothing, so the token and branch are not its to carry.
-    assert cognify_codegraph_options(everything) == {"index_vectors": True, "batch_size": 5}
+    assert cognify_codegraph_options(everything) == {
+        "index_vectors": True,
+        "extract_first_lessons": True,
+        "batch_size": 5,
+    }
 
     defaults = {
         "include_documents": True,
         "treat_as_repository": False,
         "index_vectors": False,
+        "extract_first_lessons": False,
         "batch_size": DEFAULT_CODE_GRAPH_BATCH_SIZE,
     }
     assert add_codegraph_options(defaults) == {}
@@ -215,7 +225,7 @@ async def test_a_remote_instance_is_sent_only_what_cognify_would_do_differently(
     assert result == {"remote": True}
     assert client.cognify.await_args.kwargs["codegraph_config"] is None
 
-    for options in ({"batch_size": 1}, {"index_vectors": True}):
+    for options in ({"batch_size": 1}, {"index_vectors": True}, {"extract_first_lessons": True}):
         await cognify_module.cognify(codegraph_config=options)
         assert client.cognify.await_args.kwargs["codegraph_config"] == options
 

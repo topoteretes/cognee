@@ -11,6 +11,7 @@ from cognee.exceptions import CogneeApiError
 from cognee.modules.improve import ImproveResult
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
+from cognee.shared.distillation import DistillationMode
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.usage_logger import log_usage
 from cognee.shared.utils import send_telemetry
@@ -36,6 +37,7 @@ class ImprovePayloadDTO(InDTO):
     build_global_context_index: bool | None = Field(default=None)
     build_truth_subspace: bool | None = Field(default=False)
     review_conflicts: bool | None = None
+    distillation_mode: DistillationMode | None = None
     # Learning rate for the feedback-weight stage. Omitted (None) means the
     # server's IMPROVE_FEEDBACK_ALPHA applies; the stage's formula is fixed,
     # only the rate is tunable.
@@ -95,8 +97,10 @@ def get_improve_router() -> APIRouter:
           feedback-weight stage. Omitted means the server's `IMPROVE_FEEDBACK_ALPHA`.
         - **sessionIds** (Optional[List[str]]): Session identifiers whose cached memory
           is bridged into the permanent graph.
+        - **distillation_mode** (Optional[str]): Choose `coding` or `default` for this run.
+          Omitted or null follows the server's `DISTILLATION_MODE`.
         - **checkout** (Optional[str]): Path of the project's checkout folder on the server.
-          With `DISTILLATION_MODE=coding`, when enola can read it, the lessons of the run
+          In coding mode, when enola can read it, the lessons of the run
           are held to the quality gate and stored with stamps of the code they name, and
           the `distill_sessions` stage reports the stored and rejected lessons in `lessons`.
           Ignored when the server does not accept local file paths.
@@ -144,6 +148,8 @@ def get_improve_router() -> APIRouter:
             improve_kwargs = {}
             if payload.feedback_alpha is not None:
                 improve_kwargs["feedback_alpha"] = payload.feedback_alpha
+            if payload.distillation_mode is not None:
+                improve_kwargs["distillation_mode"] = payload.distillation_mode
 
             # model_dump, not attribute access: reading a deprecated field warns.
             legacy = {
