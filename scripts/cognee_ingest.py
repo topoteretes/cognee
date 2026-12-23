@@ -528,7 +528,15 @@ def _options_from_args(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _add_option_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--documents-only", action="store_true", help="Only .md/.mdx/.html files.")
+    parser.add_argument(
+        "--documents-only",
+        "--no-documents-only",
+        dest="documents_only",
+        action=argparse.BooleanOptionalAction,
+        default=os.getenv("COGNEE_DOCUMENTS_ONLY", "").strip().lower()
+        in {"1", "true", "yes", "on"},
+        help="Ingest only .md/.mdx/.html files.",
+    )
     parser.add_argument("--processing-mode", choices=PROCESSING_MODES, default=None)
     parser.add_argument("--data-per-batch", type=positive_int, default=None)
     parser.add_argument("--chunks-per-batch", type=positive_int, default=None)
@@ -851,7 +859,11 @@ def main() -> int:
     )
     parser.add_argument(
         "--documents-only",
-        action="store_true",
+        "--no-documents-only",
+        dest="documents_only",
+        action=argparse.BooleanOptionalAction,
+        default=os.getenv("COGNEE_DOCUMENTS_ONLY", "").strip().lower()
+        in {"1", "true", "yes", "on"},
         help="Ingest only .md, .mdx, and .html files from the repository.",
     )
     parser.add_argument(

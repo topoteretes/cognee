@@ -64,6 +64,7 @@ def test_compose_pins_fr0032_preflight_scheduler_and_slot_hosts() -> None:
     compose = load_compose()
     cognee_env = env_to_dict(compose["services"]["cognee"]["environment"])
 
+    assert cognee_env["COGNEE_DOCUMENTS_ONLY"] == "true"
     assert cognee_env["COGNEE_INGEST_PREFLIGHT"] == "gitleaks"
     assert cognee_env["COGNEE_GITLEAKS_IGNORE_FILE"] == "/state/gitleaks.ignore"
     assert cognee_env["INTEGRATIONS_SYNC_SCHEDULER_ENABLED"] == "true"

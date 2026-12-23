@@ -11,7 +11,7 @@ PROCESSING_MODES = ("parallel", "sequential")
 
 @dataclass
 class LocalFolderOptions:
-    documents_only: bool = False
+    documents_only: bool | None = None
     processing_mode: str | None = None
     data_per_batch: int | None = None
     chunks_per_batch: int | None = None
@@ -61,7 +61,7 @@ class LocalFolderOptions:
     def from_dict(cls, raw: dict | None) -> "LocalFolderOptions":
         raw = raw or {}
         return cls(
-            documents_only=bool(raw.get("documents_only", False)),
+            documents_only=(bool(raw["documents_only"]) if "documents_only" in raw else None),
             processing_mode=raw.get("processing_mode"),
             data_per_batch=raw.get("data_per_batch"),
             chunks_per_batch=raw.get("chunks_per_batch"),
@@ -76,7 +76,11 @@ class LocalFolderOptions:
         """Stored values merged over server defaults — what a run record stores."""
         merged = dict(server_defaults)
         merged.update({k: v for k, v in self.to_dict().items() if v not in (None, [], False)})
-        merged["documents_only"] = self.documents_only
+        merged["documents_only"] = (
+            self.documents_only
+            if self.documents_only is not None
+            else bool(server_defaults.get("documents_only", False))
+        )
         merged["exclude"] = list(self.exclude)
         merged["cogneeignore_choice"] = self.cogneeignore_choice
         merged["cogneeignore_template_version"] = self.cogneeignore_template_version

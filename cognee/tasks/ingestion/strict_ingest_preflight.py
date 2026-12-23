@@ -34,7 +34,10 @@ from cognee.tasks.ingestion.ignore import (
     scoped_reconcile_options,
 )
 from cognee.tasks.ingestion.resolve_data_directories import (
+    DOCUMENTS_ONLY_ENV,
     _resolve_existing_local_path,
+    is_document_extension,
+    is_documents_only_enabled,
     refuse_denied_named_file,
 )
 
@@ -58,11 +61,24 @@ def enforce_upload_filename_policy(filename: Any) -> None:
         )
 
 
+def enforce_documents_only_filename(filename: Any) -> None:
+    """Refuse a named upload or DataItem replacement outside the document ceiling."""
+    if not is_documents_only_enabled() or not isinstance(filename, str) or not filename:
+        return
+    if not is_document_extension(filename):
+        raise IngestionError(
+            message=f"Non-document input is refused by {DOCUMENTS_ONLY_ENV}=true.",
+            status_code=400,
+        )
+
+
 def _preflight_string(item: str, strict: bool) -> None:
     if "\n" in item or "\r" in item:
         return  # multi-line text is never a path
     if urlparse(item).scheme in _NOT_LOCAL_SCHEMES:
         return  # web pages, git URLs and S3 keys are not local paths
+    if is_documents_only_enabled():
+        enforce_documents_only_filename(item)
     local_path = _resolve_existing_local_path(item)  # 400 outside roots / managed roots
     if local_path is not None and local_path.is_dir():
         # FR-0033 gate runs here too, so a refusal leaves no dataset behind.
@@ -72,6 +88,7 @@ def _preflight_string(item: str, strict: bool) -> None:
         )
         return  # directory walks filter their own files
     if local_path is not None and local_path.is_file():
+        enforce_documents_only_filename(local_path.name)
         refuse_denied_named_file(local_path)
         return
     if strict and is_path_shaped_ingest_input(item):
@@ -97,8 +114,13 @@ def preflight_strict_ingest(data: Any) -> None:
         if isinstance(item, DataItem):
             if item.literal_text:
                 continue  # stored verbatim as text, never read as a path (DataItem.literal_text)
+            if is_documents_only_enabled():
+                filename_hint = getattr(item, "filename", None) or getattr(item, "name", None)
+                if filename_hint:
+                    enforce_documents_only_filename(filename_hint)
             preflight_strict_ingest(item.data)
         elif hasattr(item, "file"):
+            enforce_documents_only_filename(getattr(item, "filename", None))
             enforce_upload_filename_policy(getattr(item, "filename", None))
         elif isinstance(item, str):
             _preflight_string(item, strict)
@@ -110,6 +132,11 @@ def preflight_strict_code_repos(repo_specs: Any) -> None:
     Remote git URLs are not local paths and pass. A relative local spec is
     anchored to the working directory first, so it meets the same root policy.
     """
+    if is_documents_only_enabled():
+        raise IngestionError(
+            message="Codegraph repository ingestion is refused by COGNEE_DOCUMENTS_ONLY=true.",
+            status_code=400,
+        )
     if not is_strict_ingest_paths_enabled():
         return
     # Deferred: code_graph reaches back into this package.

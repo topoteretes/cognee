@@ -70,6 +70,17 @@ async def test_passing_hook_allows_the_ingest(tmp_path, monkeypatch):
     await preflight_ingest_data(str(target))
 
 
+def test_documents_pin_requires_gitleaks_preflight(monkeypatch):
+    from cognee.modules.integrations.local_folder import preflight
+
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    monkeypatch.delenv("COGNEE_INGEST_PREFLIGHT", raising=False)
+    preflight._loaded_from_env = False
+    with pytest.raises(RuntimeError, match="requires COGNEE_INGEST_PREFLIGHT=gitleaks"):
+        preflight.validate_preflight_configuration()
+    preflight._loaded_from_env = False
+
+
 def test_unknown_hook_name_fails_closed(monkeypatch):
     monkeypatch.setenv("COGNEE_INGEST_PREFLIGHT", "bogus")
     from cognee.modules.integrations.local_folder import preflight

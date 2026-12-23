@@ -111,6 +111,32 @@ def test_documents_only_limits_the_set(tmp_path):
     assert set(listing.listed) == {"a.md", "c.html"}
 
 
+def test_documents_pin_limits_explicit_false_to_document_ceiling(tmp_path, monkeypatch):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.md").write_text("a")
+    (root / "b.txt").write_text("b")
+    (root / "c.py").write_text("print('c')")
+    (root / "d.pdf").write_bytes(b"%PDF")
+    listing = list_source_files(root, LocalFolderOptions(documents_only=False))
+    assert set(listing.listed) == {"a.md", "b.txt", "d.pdf"}
+    assert ("c.py", "non-document") in listing.skipped
+
+
+def test_documents_pin_defaults_source_to_prose_and_reports_skip_reason(tmp_path, monkeypatch):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.md").write_text("a")
+    (root / "b.py").write_text("print('b')")
+    (root / "c.txt").write_text("c")
+    listing = list_source_files(root, LocalFolderOptions(documents_only=None))
+    assert set(listing.listed) == {"a.md"}
+    assert ("b.py", "documents-only") in listing.skipped
+    assert ("c.txt", "documents-only") in listing.skipped
+
+
 def test_root_overlap_predicate():
     from pathlib import Path
 
