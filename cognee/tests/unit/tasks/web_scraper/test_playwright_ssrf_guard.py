@@ -7,9 +7,15 @@ the handler. The guard fetches through an HTTPX client; here its transport is a
 mock that refuses internal hosts the way PublicHTTPTransport does when it connects
 (test_public_http_transport covers that transport). A response's ``navigates_to``
 stands in for a page whose JavaScript navigates. Like Chromium, the fake page
-leaves the fragment out of a request's URL and percent-encodes ``'``.
+leaves the fragment out of a request's URL and percent-encodes ``'``, and starts
+a page's subresource requests at the same time. Subresources are requested as
+``fetch`` requests, and ``images`` as image requests.
 """
 
+import asyncio
+import socket
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from urllib.parse import urldefrag, urlparse
 
@@ -31,6 +37,7 @@ class Page:
     body: str = ""
     subresources: list[str] = field(default_factory=list)
     navigates_to: str | None = None
+    images: list[str] = field(default_factory=list)
 
 
 SITE = {
@@ -57,6 +64,15 @@ SITE = {
     ),
     f"{PUBLIC}/img-hop": Page(status=302, location=f"{PUBLIC}/img.png"),
     f"{PUBLIC}/img.png": Page(body="png"),
+    f"{PUBLIC}/with-photo": Page(body="<p>public page</p>", images=[f"{PUBLIC}/img.png"]),
+    f"{PUBLIC}/with-large-script": Page(
+        body="<p>public page</p>", subresources=[f"{PUBLIC}/large.js"]
+    ),
+    f"{PUBLIC}/large.js": Page(body="x" * 100),
+    f"{PUBLIC}/many-parts": Page(
+        body="<p>public page</p>", subresources=[f"{PUBLIC}/part-{i}.js" for i in range(6)]
+    ),
+    **{f"{PUBLIC}/part-{i}.js": Page(body="part") for i in range(6)},
     f"{PUBLIC}/js-redirect": Page(body="<p>start</p>", navigates_to=f"{PUBLIC}/hop"),
     f"{INTERNAL}/internal": Page(body="<p>internal page</p>"),
     f"{INTERNAL}/img.png": Page(body="png"),
@@ -68,11 +84,20 @@ class FakePlaywrightError(Exception):
 
 
 class FakeRequest:
-    def __init__(self, url: str, navigation: bool, method="GET", frame=None, post_data=None):
+    def __init__(
+        self,
+        url: str,
+        navigation: bool,
+        method="GET",
+        frame=None,
+        post_data=None,
+        resource_type=None,
+    ):
         self.url = url
         self.method = method
         self.frame = frame
         self.post_data_buffer = post_data
+        self.resource_type = resource_type or ("document" if navigation else "fetch")
         self._navigation = navigation
 
     def is_navigation_request(self) -> bool:
@@ -106,9 +131,13 @@ class FakePage:
         self._html = ""
         self.main_frame = object()
 
-    async def _request(self, url: str, navigation: bool) -> FakeRoute:
+    async def _request(self, url: str, navigation: bool, resource_type=None) -> FakeRoute:
         chromium_url = urldefrag(url).url.replace("'", "%27")
-        route = FakeRoute(FakeRequest(chromium_url, navigation, frame=self.main_frame))
+        route = FakeRoute(
+            FakeRequest(
+                chromium_url, navigation, frame=self.main_frame, resource_type=resource_type
+            )
+        )
         self._context.routes.append(route)
         await self._context.handler(route)
         return route
@@ -127,8 +156,13 @@ class FakePage:
         else:
             raise FakePlaywrightError(f"net::ERR_TOO_MANY_REDIRECTS at {url}")
         self._html = served.body
-        for subresource in served.subresources:
-            await self._request(subresource, navigation=False)
+        await asyncio.gather(
+            *(self._request(subresource, navigation=False) for subresource in served.subresources),
+            *(
+                self._request(image, navigation=False, resource_type="image")
+                for image in served.images
+            ),
+        )
         if served.navigates_to:
             # A navigation the page starts itself does not fail goto(); if it is
             # stopped, the page stays where it is.
@@ -346,13 +380,54 @@ async def test_see_other_redirect_after_post_is_fetched_with_get(fake_playwright
     client = await crawler_module._browser_http_client(timeout=5)
     request = FakeRequest(f"{PUBLIC}/form", True, method="POST", post_data=b"a=1")
 
-    response = await crawler_module._fetch_for_browser(client, request)
+    response, body = await crawler_module._fetch_for_browser(client, request)
 
-    assert response.text == "<p>public page</p>"
+    assert body == b"<p>public page</p>"
+    assert str(response.url) == f"{PUBLIC}/page"
     assert [(method, url) for method, url, _ in fake_playwright.sent] == [
         ("POST", f"{PUBLIC}/form"),
         ("GET", f"{PUBLIC}/page"),
     ]
+
+
+class CountingStream(httpx.AsyncByteStream):
+    """A response body that records how much of it was read."""
+
+    def __init__(self, chunk: bytes, count: int):
+        self.chunk = chunk
+        self.count = count
+        self.read = 0
+
+    async def __aiter__(self):
+        for _ in range(self.count):
+            self.read += len(self.chunk)
+            yield self.chunk
+
+
+@pytest.mark.asyncio
+async def test_redirect_body_is_not_read():
+    # HTTPX reads every redirect's whole body when it follows redirects itself, so
+    # a large (or gzip-bomb) 302 body would get past max_bytes.
+    redirect_body = CountingStream(b"x" * 1024, 1024)
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/big-redirect":
+            return httpx.Response(302, headers={"location": f"{PUBLIC}/page"}, stream=redirect_body)
+        return httpx.Response(200, content=b"<p>public page</p>")
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(serve),
+        follow_redirects=True,
+        max_redirects=crawler_module.MAX_REDIRECTS,
+    )
+    request = FakeRequest(f"{PUBLIC}/big-redirect", True)
+
+    response, body = await crawler_module._fetch_for_browser(client, request, max_bytes=1024)
+
+    assert body == b"<p>public page</p>"
+    assert str(response.url) == f"{PUBLIC}/page"
+    assert [hop.status_code for hop in response.history] == [302]
+    assert redirect_body.read == 0
 
 
 @pytest.mark.asyncio
@@ -380,7 +455,7 @@ def test_decoded_response_drops_its_encoding_and_keeps_repeated_headers():
         content=b"<p>x</p>",
     )
 
-    fulfillment = crawler_module._fulfillment(response)
+    fulfillment = crawler_module._fulfillment(response, response.content)
 
     assert fulfillment["status"] == 200
     assert fulfillment["body"] == b"<p>x</p>"
@@ -435,3 +510,136 @@ async def test_websockets_are_closed_before_they_connect(fake_playwright):
     await handler(websocket)
 
     assert websocket.closed
+
+
+@pytest.mark.asyncio
+async def test_images_are_aborted_without_a_fetch(fake_playwright):
+    html = await _crawler()._render_with_playwright(f"{PUBLIC}/with-photo", js_wait=0)
+
+    assert html == "<p>public page</p>"
+    image = fake_playwright.routes[1]
+    assert image.request.resource_type == "image"
+    assert image.outcome == "abort:blockedbyclient"
+    assert fake_playwright.sent_urls == [f"{PUBLIC}/with-photo"]
+
+
+@pytest.mark.asyncio
+async def test_response_over_the_cap_is_aborted_not_truncated(fake_playwright):
+    crawler = DefaultUrlCrawler(max_retries=0, max_browser_response_bytes=50)
+
+    html = await crawler._render_with_playwright(f"{PUBLIC}/with-large-script", js_wait=0)
+
+    assert html == "<p>public page</p>"
+    script = fake_playwright.routes[1]
+    assert script.outcome == "abort:None"
+    assert script.fulfilled is None
+
+
+@pytest.mark.asyncio
+async def test_route_slot_is_held_until_the_body_is_handed_to_the_browser(
+    fake_playwright, monkeypatch
+):
+    # A body counts from the moment it is fetched until fulfill() returns, so the
+    # slot limit also bounds how many bodies of a page are held in memory.
+    held = peak = 0
+    serve = fake_playwright.serve
+
+    def counting_serve(request):
+        nonlocal held, peak
+        response = serve(request)
+        if "/part-" in request.url.path:
+            held += 1
+            peak = max(peak, held)
+        return response
+
+    async def slow_fulfill(self, status, headers, body):
+        nonlocal held
+        await asyncio.sleep(0.01)
+        if "/part-" in self.request.url:
+            held -= 1
+        self.outcome = "fulfill"
+        self.fulfilled = {"status": status, "headers": headers, "body": body}
+
+    monkeypatch.setattr(fake_playwright, "serve", counting_serve)
+    monkeypatch.setattr(FakeRoute, "fulfill", slow_fulfill)
+    crawler = DefaultUrlCrawler(max_retries=0, browser_route_concurrency=2)
+
+    await crawler._render_with_playwright(f"{PUBLIC}/many-parts", js_wait=0)
+
+    assert [route.outcome for route in fake_playwright.routes] == ["fulfill"] * 7
+    assert peak == 2
+
+
+def test_browser_limits_default_and_overrides(monkeypatch):
+    monkeypatch.delenv("WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES", raising=False)
+    crawler = DefaultUrlCrawler(concurrency=3)
+    assert crawler.max_browser_response_bytes == 26214400
+    assert crawler.browser_route_concurrency == 3
+    assert DefaultUrlCrawler(browser_route_concurrency=16).browser_route_concurrency == 16
+
+    monkeypatch.setenv("WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES", "1024")
+    assert DefaultUrlCrawler().max_browser_response_bytes == 1024
+    assert DefaultUrlCrawler(max_browser_response_bytes=2048).max_browser_response_bytes == 2048
+    with pytest.raises(ValueError):
+        DefaultUrlCrawler(max_browser_response_bytes=0)
+    with pytest.raises(ValueError):
+        DefaultUrlCrawler(browser_route_concurrency=0)
+
+
+@pytest.mark.asyncio
+async def test_render_runs_on_its_own_thread(monkeypatch):
+    caller = threading.get_ident()
+
+    async def render(self, *args):
+        assert threading.get_ident() != caller
+        return "rendered"
+
+    monkeypatch.setattr(DefaultUrlCrawler, "_render_browser", render)
+    crawler = DefaultUrlCrawler()
+    try:
+        assert await crawler._render_with_playwright(f"{PUBLIC}/page") == "rendered"
+    finally:
+        await crawler.close()
+
+
+@pytest.mark.asyncio
+async def test_renders_leave_the_default_executor_free_for_dns_and_can_be_cancelled(
+    monkeypatch,
+):
+    loop = asyncio.get_running_loop()
+    previous = loop._default_executor
+    pool = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    entered = [asyncio.Event(), asyncio.Event()]
+    stopped = [asyncio.Event(), asyncio.Event()]
+
+    async def render(self, url, *args):
+        index = int(url)
+        loop.call_soon_threadsafe(entered[index].set)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            loop.call_soon_threadsafe(stopped[index].set)
+
+    monkeypatch.setattr(DefaultUrlCrawler, "_render_browser", render)
+    crawler = DefaultUrlCrawler(concurrency=2)
+    tasks = [asyncio.create_task(crawler._render_with_playwright(str(i))) for i in range(2)]
+    try:
+        await asyncio.wait_for(asyncio.gather(*(e.wait() for e in entered)), 2)
+        # Both renders are running and the default executor has one thread: DNS
+        # still resolves.
+        assert await asyncio.wait_for(
+            loop.getaddrinfo("localhost", 443, type=socket.SOCK_STREAM), 2
+        )
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        # Cancelling the caller also stops the render on its own loop.
+        await asyncio.wait_for(asyncio.gather(*(e.wait() for e in stopped)), 2)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await crawler.close()
+        loop._default_executor = previous
+        pool.shutdown(wait=False)

@@ -409,3 +409,52 @@ run handoff without waiting for one. A full dataset delete checks the physical
 Postgres stores afresh and skips per-item graph/vector cleanup if storage is
 missing. It still removes ownership records, files, registry entries and any
 remaining stores. Connection and permission failures still abort deletion.
+
+### Outbound URL and Git connections (CLO-1742)
+
+URL fetches, robots.txt and every Playwright request connect only to an address
+that was checked when the connection opened (`PublicHTTPTransport`). The default
+fetch does not follow redirects. A Playwright render follows them through the
+same transport, so each hop is checked, and closes each redirect without reading
+its body. Service workers, workers and WebSockets are blocked in the browser. A
+URL refused by the SSRF check is not retried; in a multi-URL fetch it comes back
+as empty content and is logged.
+
+Playwright renders run on their own thread and event loop. Image, media and font
+requests are aborted. Every other response is read into Python before Playwright
+gets it. `WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES` caps one response at 25 MiB
+(26214400 bytes) decoded by default; a larger response fails that request and is
+never truncated. `browser_route_concurrency` (default: the crawler's
+`concurrency`, 5) is per page: a request keeps its slot until the browser has the
+body, so a page holds at most that many bodies, plus the response of a redirected
+page navigation, kept until the page moves to its final URL. Concurrent pages
+multiply this. Playwright base64- and JSON-encodes each body while holding the
+GIL, so a large body briefly pauses the process; lower the cap if that matters
+for your deployment.
+
+GitHub and GitLab URLs are normalized before validation (`www.`, HTTP and
+GitLab's missing `.git`), so they need no redirect. Every other Git redirect is
+refused: HTTP-to-HTTPS and `www.` on other hosts, and renamed or transferred
+repositories on any host. Supply the canonical URL. HTTP(S) Git hosts must be
+ASCII; use the IDNA (punycode) form of an internationalized hostname. Git keeps
+credential helpers, CA and client-certificate settings and `safe.directory` from
+system and global configuration, and never copies another checkout's local
+settings.
+
+Clones live under a URL-hash parent and keep their historical directory name, so
+code-graph identity is unchanged. A clone made by an older release at the old
+path is moved into the new one on its next use when its origin is the same URL.
+The path changes, so that repository's code graph is rebuilt once (no LLM calls).
+Clones are shared by the datasets of one tenant (or of one user outside a
+tenant). Other datasets that hold the same URL still record the old path; after
+upgrading, re-add the repository in each of them. Nothing is deleted.
+Clones of a different spelling of the URL (for example a GitLab URL without
+`.git`) are cloned again, and the old directory is left alone; operators may
+remove those after checking no process uses them.
+
+`WEB_SCRAPER_PROXY_URL` hands destination enforcement to the configured proxy,
+which then resolves and connects; cognee still refuses URLs it can see are
+internal and logs a warning. Keep it unset, or record the proxy's policy as SSRF
+evidence: a proxy deployment does not get the socket-pinning guarantee.
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` are not used. SSH repositories are not
+validated or pinned; hosted callers must reject them before they reach the SDK.

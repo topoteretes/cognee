@@ -127,15 +127,12 @@ def require_http_requests_allowed_for(data) -> None:
         require_http_requests_allowed()
 
 
-def is_blocked_ip(ip: ipaddress._BaseAddress) -> bool:
-    """Return True if ``ip`` is not a routable, public address.
+# NAT64 prefixes (RFC 6052 well-known, RFC 8215 local-use). The last 32 bits are
+# the IPv4 address a NAT64 gateway connects to.
+_NAT64_NETWORKS = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
 
-    An IPv4-mapped IPv6 address is judged as its IPv4 address. ``is_global`` adds
-    what the named ranges miss: the carrier-grade NAT range ``100.64.0.0/10``,
-    which is neither private nor public.
-    """
-    if ip.version == 6 and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+
+def _is_non_public(ip: ipaddress._BaseAddress) -> bool:
     return (
         not ip.is_global
         or ip.is_private
@@ -147,6 +144,31 @@ def is_blocked_ip(ip: ipaddress._BaseAddress) -> bool:
         # IPv6 site-local (deprecated).
         or getattr(ip, "is_site_local", False)
     )
+
+
+def is_blocked_ip(ip: ipaddress._BaseAddress) -> bool:
+    """Return True if ``ip`` is not a routable, public address.
+
+    An IPv4-mapped IPv6 address is judged as its IPv4 address. Teredo addresses
+    are always blocked. A NAT64 or 6to4 address is blocked if the IPv6 address
+    is not public or if the IPv4 address it carries is not public; ``ipaddress``
+    alone misses the second case on some Python versions. ``is_global`` adds what
+    the named ranges miss: the carrier-grade NAT range ``100.64.0.0/10``, which
+    is neither private nor public.
+    """
+    if ip.version == 6:
+        if ip.teredo is not None:
+            # A tunnel through a relay, never a server to fetch from.
+            return True
+        if ip.ipv4_mapped is not None:
+            return _is_non_public(ip.ipv4_mapped)
+        if ip.sixtofour is not None and _is_non_public(ip.sixtofour):
+            return True
+        if any(ip in network for network in _NAT64_NETWORKS) and _is_non_public(
+            ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        ):
+            return True
+    return _is_non_public(ip)
 
 
 async def _resolve_host_ips(host: str) -> list:
