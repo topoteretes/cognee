@@ -42,10 +42,20 @@ Update the proxy to accept the new format and the MotherDuck loader to store it 
 
 1. Check every record against the tables above, including field types, UUID and timestamp format. Reject the whole batch if any record is invalid.
 2. Drop fields the proxy does not recognize, keep the record, and log how many were dropped. A newer SDK must not lose records because the proxy is older.
-3. Keep text by default when `content_included` and `content_scrubbed` are both true. Customers whose agreement rules out text collection go on an exclusion list. If the flags are not both true, `tenant_id` is missing, or the customer is on that list, set the text fields to null and both flags to false, and store the rest of the record.
+3. Keep text by default when `content_included` and `content_scrubbed` are both true. If the flags are not both true, `tenant_id` is missing, or the customer is excluded (see below), set the text fields to null and both flags to false, and store the rest of the record.
 4. Report success only after the whole batch is saved and can survive a proxy restart.
 
 In the first version the proxy trusts the `tenant_id` in the record. Planned: the Cloud exporter also sends a secret shared with the proxy, and the proxy rejects requests without it. Until then, anyone who can reach the endpoint can submit records under any customer ID.
+
+## Whose text is excluded
+
+The [Cognee Cloud Terms of Use](https://www.cognee.ai/terms-of-use) allow scrubbed content from self-service plans to be used to improve Cognee Cloud. Store records without text for:
+
+- customers with a signed order
+- customers who turned off this use in their account settings
+- customers who connected a Google or Slack account, because a record does not say which source its text came from
+
+The [Privacy Notice](https://www.cognee.ai/privacy-notice) limits de-identified training data to 5 years after collection, so stored text needs a matching retention limit.
 
 ## What happens on a retry
 
