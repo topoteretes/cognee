@@ -40,6 +40,10 @@ from cognee.infrastructure.files.utils.get_file_metadata import (
         ("file:///home/user/Annual%20Report%202025.txt", "Annual Report 2025"),
         ("file:///C:/Users/me/annual_report.pdf", "annual_report"),
         ("file:///C:/Users/me/Quarterly%20Report.pdf", "Quarterly Report"),
+        # %5C is a literal backslash in a POSIX filename (as_uri() never emits "\\"
+        # as a separator), so it must survive into the name. Regression for #7002.
+        ("file:///tmp/Region%5CFrance.txt", r"Region\France"),
+        ("file:///C:/Users/me/Region%5CFrance.txt", r"Region\France"),
         # Raw filesystem paths -- OS-agnostic (backslashes resolved even off-Windows).
         ("/home/user/report.pdf", "report"),
         (r"C:\Users\me\report.pdf", "report"),
