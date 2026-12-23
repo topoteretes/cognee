@@ -59,6 +59,10 @@ async def load_dataset_content(
     # (backend access control off), its documents are the ones it has records for.
     if documents_per_page is None:
         documents_per_page = get_improve_config().index_documents_per_page
+    if documents_per_page < 1:
+        # A negative size reads no page at all: the content comes back empty and the
+        # build that follows deletes the whole index.
+        raise ValueError(f"documents_per_page must be >= 1, got {documents_per_page}.")
     document_ids = {str(data_item.id) for data_item in await get_dataset_data(UUID(dataset_id))}
     graph_engine = await get_graph_engine()
 
@@ -125,9 +129,11 @@ async def _read_document_pages(
     entity's types are read with the first page that reaches it, so an entity many
     documents mention is typed once.
 
-    The three reads are neighbourhood reads from ids, so none of them scans the graph:
-    the documents' chunks, the chunks' entities, the entities' types. Each returns every
-    edge among the nodes it reached, whatever the edge types that led to them.
+    The three reads are neighbourhood reads from ids, never reads by type: the
+    documents' chunks, the chunks' entities, the entities' types. Each returns every
+    edge among the nodes it reached, whatever the edge types that led to them. What a
+    read costs beyond the nodes it reaches is the adapter's: it has to find its seeds
+    by id through an index, or every page scans the graph.
 
     No raw row is held here or handed on. Each read's rows stay inside the call that made
     it, so the first read's chunks are gone before the second loads them again, and a

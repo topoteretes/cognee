@@ -320,6 +320,47 @@ def test_improve_payload_takes_the_index_config_and_refuses_what_it_cannot_apply
             payload_type.model_validate(
                 {"datasetName": "docs", "globalContextIndexConfig": refused}
             )
+    field = payload_type.model_json_schema()["properties"]["globalContextIndexConfig"]
+    assert "snake_case" in field["description"]
     schema = payload_type.model_json_schema()["$defs"]["GlobalContextIndexConfig"]
     assert sorted(schema["properties"]) == ["documents_per_page", "rows_per_write"]
     assert schema["additionalProperties"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote", [False, True])
+async def test_a_bad_index_config_is_refused_before_anything_is_sent_or_written(
+    monkeypatch, remote
+):
+    resolved = SimpleNamespace(id=uuid4(), name="new_name", owner_id=uuid4())
+    improve_module = _stub_orchestrator(monkeypatch, resolved)
+    startup = import_module("cognee.modules.migrations.startup")
+    opened, telemetry = [], []
+
+    @asynccontextmanager
+    async def record_operation(name):
+        from cognee.modules.operations.record_operation import OperationContext
+
+        opened.append(name)
+        yield OperationContext(name)
+
+    monkeypatch.setattr(improve_module, "record_operation", record_operation)
+    monkeypatch.setattr(
+        improve_module, "_send_improve_telemetry", lambda *args, **kwargs: telemetry.append(args)
+    )
+    client = SimpleNamespace(improve=AsyncMock())
+    monkeypatch.setattr(improve_module, "get_remote_client", lambda: client if remote else None)
+
+    with pytest.raises(ValueError):
+        await improve_module.improve(
+            dataset="new_name",
+            user=SimpleNamespace(id="user-id"),
+            global_context_index_config={"documents_per_page": 0},
+        )
+
+    # The name was never resolved, so no dataset was created for it, the database was not
+    # migrated, no improve was recorded as failed and nothing went to a remote server.
+    improve_module.resolve_authorized_user_datasets.assert_not_awaited()
+    startup.run_migrations_and_block.assert_not_awaited()
+    client.improve.assert_not_awaited()
+    assert (opened, telemetry) == ([], [])

@@ -75,3 +75,17 @@ async def test_a_write_size_left_out_is_the_setting(writes, monkeypatch):
     await persist_module.persist_context_summaries(summaries(12, dataset_id), ctx)
 
     assert [len(batch) for batch, _ in writes] == [5, 5, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows_per_write", [0, -1])
+async def test_a_write_size_below_one_is_refused_and_writes_nothing(writes, rows_per_write):
+    dataset_id = str(uuid4())
+    ctx = PipelineContext(dataset=SimpleNamespace(id=dataset_id))
+
+    with pytest.raises(ValueError, match="rows_per_write must be >= 1"):
+        await persist_module.persist_context_summaries(
+            summaries(4, dataset_id), ctx, rows_per_write=rows_per_write
+        )
+
+    assert writes == []

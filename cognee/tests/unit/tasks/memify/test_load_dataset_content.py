@@ -470,3 +470,25 @@ async def test_the_rows_of_a_read_are_let_go_before_the_next_read(monkeypatch):
     assert all(count > 0 for read, count in held if read == "is_a")
     assert any(read == "is_a" for read, _ in held)
     assert len(content.document_by_chunk) == 14
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("documents_per_page", [0, -1])
+async def test_a_page_size_below_one_is_refused_before_any_read(monkeypatch, documents_per_page):
+    nodes, edges, document_ids = company_dataset()
+    graph = Graph(nodes, edges)
+
+    # A negative size would read no page: an empty content, and a build that then deletes
+    # the whole index.
+    with pytest.raises(ValueError, match="documents_per_page must be >= 1"):
+        await load(
+            monkeypatch,
+            nodes,
+            edges,
+            dataset_id=str(uuid4()),
+            document_ids=document_ids,
+            graph=graph,
+            documents_per_page=documents_per_page,
+        )
+
+    assert graph.neighborhood_reads == [] and graph.typed_reads == []

@@ -115,6 +115,9 @@ async def persist_context_summaries(
     """
     if rows_per_write is None:
         rows_per_write = get_improve_config().index_rows_per_write
+    if rows_per_write < 1:
+        # A negative size would write nothing and say nothing.
+        raise ValueError(f"rows_per_write must be >= 1, got {rows_per_write}.")
     storage_ctx = ensure_global_context_storage_context(ctx)
     for start in range(0, len(summary_datapoints), rows_per_write):
         await add_data_points(summary_datapoints[start : start + rows_per_write], ctx=storage_ctx)
