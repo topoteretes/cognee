@@ -185,9 +185,9 @@ def test_instructor_mode_table_and_adapter_wiring():
         get_instructor_mode,
     )
 
-    # Table values match the historical per-adapter defaults.
     assert get_instructor_mode("openai") == "json_schema_mode"
-    assert get_instructor_mode("anthropic") == "anthropic_tools"
+    assert get_instructor_mode("anthropic") == "tool_call"
+    assert get_instructor_mode("mistral") == "tool_call"
     # ollama DELIBERATELY diverges from its historical "json_mode" default.
     # json_mode sends response_format=json_object, so the pydantic schema reaches
     # the model as prompt text only and never as a decoder constraint. Measured

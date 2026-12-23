@@ -316,7 +316,8 @@ def get_remember_router() -> APIRouter:
                 "Set to 'skills' to ingest SKILL.md files as dataset-scoped Skill nodes, "
                 "or 'code' to index whole code repositories (pass git URLs or server-local "
                 "repo paths via 'raw_data') as an architectural code graph through the "
-                "enola-backed pipeline. "
+                "enola-backed pipeline. 'code' is deprecated: send codegraph_config="
+                '{"treat_as_repository": true, "include_documents": false} instead. '
                 "Leave empty for normal ingestion."
             ),
         ),
@@ -425,9 +426,10 @@ def get_remember_router() -> APIRouter:
         - **content_type** (Optional[str]): Set to "skills" to ingest SKILL.md files as
           Skill nodes, or "code" to index whole repositories — each raw_data entry is
           then a git URL or server-local repo path and one code graph is built per
-          entry (poll progress via GET /v1/datasets/status?pipeline=cognify_pipeline);
+          entry (poll progress via GET /api/v1/datasets/status?pipeline=cognify_pipeline);
           each repository is one data item, its id on the result item;
-          omit for normal ingestion.
+          omit for normal ingestion. "code" is deprecated: send
+          `codegraph_config={"treat_as_repository": true, "include_documents": false}`.
         - **codegraph_config** (Optional[str]): JSON object of options for code repositories:
           `include_documents`, `treat_as_repository`, `repo_credentials`, `index_vectors`,
           `batch_size`. With `treat_as_repository` each raw_data entry is a git URL or

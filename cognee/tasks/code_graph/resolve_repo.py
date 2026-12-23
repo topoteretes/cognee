@@ -390,7 +390,8 @@ async def resolve_repo_source(
         if branch is not None:
             raise CodeRepositoryError(
                 message=f"branch is only supported for remote repositories, but '{spec}' is a "
-                "local path. Check the branch out in that directory instead."
+                "local path. Check the branch out in that directory instead.",
+                status_code=status.HTTP_400_BAD_REQUEST,  # a caller mistake, not a failure
             )
         from cognee.infrastructure.files.utils.local_path_safety import resolve_local_path
 

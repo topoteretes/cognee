@@ -29,7 +29,7 @@ class MistralTokenizer(TokenizerInterface):
         self.max_completion_tokens = max_completion_tokens
 
         # Import here to make it an optional dependency
-        from mistral_common.tokens.tokenizers.mistral import (  # ty:ignore[unresolved-import]
+        from mistral_common.tokens.tokenizers.mistral import (  # ty:ignore[import-not-found]
             MistralTokenizer,
         )
 
@@ -49,13 +49,13 @@ class MistralTokenizer(TokenizerInterface):
 
             - List[Any]: A list of extracted tokens.
         """
-        from mistral_common.protocol.instruct.messages import (  # ty:ignore[unresolved-import]
+        from mistral_common.protocol.instruct.messages import (  # ty:ignore[import-not-found]
             UserMessage,
         )
-        from mistral_common.protocol.instruct.request import (  # ty:ignore[unresolved-import]
+        from mistral_common.protocol.instruct.request import (  # ty:ignore[import-not-found]
             ChatCompletionRequest,
         )
-        from mistral_common.tokens.tokenizers.base import Tokenized  # ty:ignore[unresolved-import]
+        from mistral_common.tokens.tokenizers.base import Tokenized  # ty:ignore[import-not-found]
 
         encoding: Tokenized = self.tokenizer.encode_chat_completion(
             ChatCompletionRequest(

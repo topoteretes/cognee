@@ -141,7 +141,8 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
         self._client = AsyncOpenAI(
             api_key=self.api_key,
             base_url=base,
-            timeout=self.http_timeout,
+            # OpenAI 2.x expects httpx.Timeout and 3.x expects httpx2.Timeout.
+            timeout=openai.Timeout(**self.http_timeout.as_dict()),
             max_retries=0,
         )
 

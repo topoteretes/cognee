@@ -17,7 +17,7 @@ share a clones directory still race.
 
 import os
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -37,7 +37,7 @@ def _get_lock(directory: str | Path) -> LoopAgnosticLock:
 
 
 @asynccontextmanager
-async def repo_clone_lock(directory: str | Path) -> AsyncIterator[None]:
+async def repo_clone_lock(directory: str | Path) -> AsyncGenerator[None]:
     """Hold the clone directory's lock for the duration of the block."""
     async with _get_lock(directory):
         yield

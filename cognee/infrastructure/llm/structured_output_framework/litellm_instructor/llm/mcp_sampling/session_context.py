@@ -33,7 +33,7 @@ def _client_granted_sampling(session: Any) -> bool:
     if check is None:
         return True
 
-    from mcp.types import ClientCapabilities, SamplingCapability  # ty:ignore[unresolved-import]
+    from mcp.types import ClientCapabilities, SamplingCapability  # ty:ignore[import-not-found]
 
     return bool(check(ClientCapabilities(sampling=SamplingCapability())))
 
@@ -52,7 +52,7 @@ def get_sampling_session() -> Any | None:
     """
     if importlib.util.find_spec("fastmcp") is None:
         return None
-    from fastmcp.server.dependencies import get_context  # ty:ignore[unresolved-import]
+    from fastmcp.server.dependencies import get_context  # ty:ignore[import-not-found]
 
     try:
         session = get_context().session

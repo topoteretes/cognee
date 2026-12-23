@@ -59,12 +59,12 @@ def _install_docling_ibm_models_stubs() -> None:
     list_marker_processor = types.ModuleType(
         "docling_ibm_models.list_item_normalizer.list_marker_processor"
     )
-    list_marker_processor.ListItemMarkerProcessor = _unavailable("ListItemMarkerProcessor")  # ty: ignore[unresolved-attribute]
+    list_marker_processor.ListItemMarkerProcessor = _unavailable("ListItemMarkerProcessor")  # ty: ignore[missing-attribute]
     reading_order = types.ModuleType("docling_ibm_models.reading_order")
     reading_order.__path__ = []
     reading_order_rb = types.ModuleType("docling_ibm_models.reading_order.reading_order_rb")
-    reading_order_rb.PageElement = _unavailable("PageElement")  # ty: ignore[unresolved-attribute]
-    reading_order_rb.ReadingOrderPredictor = _unavailable("ReadingOrderPredictor")  # ty: ignore[unresolved-attribute]
+    reading_order_rb.PageElement = _unavailable("PageElement")  # ty: ignore[missing-attribute]
+    reading_order_rb.ReadingOrderPredictor = _unavailable("ReadingOrderPredictor")  # ty: ignore[missing-attribute]
 
     for module in (
         pkg,
@@ -78,12 +78,12 @@ def _install_docling_ibm_models_stubs() -> None:
 
 def _import_document_converter():
     try:
-        from docling.document_converter import DocumentConverter  # ty:ignore[unresolved-import]
+        from docling.document_converter import DocumentConverter  # ty:ignore[import-not-found]
     except ModuleNotFoundError as e:
         if not (e.name or "").startswith("docling_ibm_models"):
             raise
         _install_docling_ibm_models_stubs()
-        from docling.document_converter import DocumentConverter  # ty:ignore[unresolved-import]
+        from docling.document_converter import DocumentConverter  # ty:ignore[import-not-found]
 
     return DocumentConverter
 
@@ -106,7 +106,7 @@ def _get_docling_supported_extensions() -> set[str]:
     Returns extensions without leading dots (e.g. 'pdf', 'docx').
     """
     try:
-        from docling.datamodel.base_models import FormatToExtensions  # ty:ignore[unresolved-import]
+        from docling.datamodel.base_models import FormatToExtensions  # ty:ignore[import-not-found]
     except ImportError:
         return set()
 
@@ -133,7 +133,7 @@ def docling_text(file_path: str, content: bytes | None = None) -> str:
 
     source: Any = file_path
     if content is not None:
-        from docling.datamodel.base_models import DocumentStream  # ty:ignore[unresolved-import]
+        from docling.datamodel.base_models import DocumentStream  # ty:ignore[import-not-found]
 
         source = DocumentStream(name=os.path.basename(file_path), stream=BytesIO(content))
 
@@ -155,7 +155,7 @@ def docling_text(file_path: str, content: bytes | None = None) -> str:
             raise
         raise RuntimeError(f"{e} Reason: {e.__cause__}") from e
 
-    from docling.datamodel.base_models import ConversionStatus  # ty:ignore[unresolved-import]
+    from docling.datamodel.base_models import ConversionStatus  # ty:ignore[import-not-found]
 
     if conv_result.status != ConversionStatus.SUCCESS:
         # convert() raises on a failed conversion but returns a partial one, in which the

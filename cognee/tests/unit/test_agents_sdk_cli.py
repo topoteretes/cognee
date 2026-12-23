@@ -480,3 +480,34 @@ async def test_resolve_cli_user_non_strict_falls_back(monkeypatch):
 
     resolved = await user_resolution.resolve_cli_user(str(uuid4()))
     assert resolved is sentinel
+
+
+@pytest.mark.asyncio
+async def test_create_grants_agent_only_the_access_its_owner_holds(monkeypatch):
+    from cognee.modules.users.exceptions import PermissionDeniedError
+
+    parent = _make_user()
+    writable, read_only = uuid4(), uuid4()
+
+    async def fake_create_agent(name, parent_user):
+        info = _make_agent_info(parent_user.id, slug="bot")
+        return info.user, "key"
+
+    async def fake_get_authorized_dataset(user, ds_id, permission="read"):
+        if permission == "write" and ds_id == read_only:
+            raise PermissionDeniedError("no write")
+        return SimpleNamespace(id=ds_id)
+
+    granted = []
+
+    async def fake_give_permission_on_dataset(user, ds_id, permission):
+        granted.append((ds_id, permission))
+
+    _patch(monkeypatch, "create_agent", fake_create_agent)
+    _patch(monkeypatch, "get_authorized_dataset", fake_get_authorized_dataset)
+    _patch(monkeypatch, "give_permission_on_dataset", fake_give_permission_on_dataset)
+
+    await agents.create("Bot", datasets=[writable, read_only], user=parent)
+
+    assert sorted(p for d, p in granted if d == writable) == ["read", "write"]
+    assert [p for d, p in granted if d == read_only] == ["read"]

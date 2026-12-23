@@ -8,7 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from cognee.shared.overload_policy import OverloadPolicy, PacingBudget
 
 try:
-    from baml_py import ClientRegistry  # ty:ignore[unresolved-import]
+    from baml_py import ClientRegistry  # ty:ignore[import-not-found]
 except ImportError:
     ClientRegistry = None
 

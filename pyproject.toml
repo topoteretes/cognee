@@ -1,7 +1,7 @@
 [project]
 name = "cognee"
 
-version = "1.6.17"
+version = "1.6.19"
 description = "Cognee - is a library for enriching LLM context with a semantic layer for better understanding and reasoning."
 authors = [
     { name = "Vasilije Markovic" },
@@ -195,12 +195,11 @@ anthropic = ["anthropic>=0.27"]
 # azure-identity: managed identity for Azure OpenAI. adlfs: Azure Blob Storage
 # (STORAGE_BACKEND=azure).
 azure = ["azure-identity>=1.15.0,<2", "adlfs>=2026.8.0,<2027"]
-deepeval = ["deepeval>=3.0.1,<4"]
-posthog = ["posthog>=3.5.0,<4"]
+deepeval = ["deepeval>=4.3.7,<5"]
 groq = ["groq>=0.8.0,<1.0.0"]
 # The llama.cpp adapter lives on the legacy instructor path (STRUCTURED_OUTPUT_FRAMEWORK=instructor),
 # so the extra carries instructor with it.
-llama-cpp = ["llama-cpp-python[server]>=0.3.0,<1.0.0", "instructor>=1.9.1,<1.15.3"]
+llama-cpp = ["llama-cpp-python[server]>=0.3.0,<1.0.0", "cognee[instructor]"]
 # Office, OpenDocument, HTML, e-mail and EPUB files are read with docling. `docs` is
 # the older name of the `docling` extra.
 docs = [
@@ -247,12 +246,12 @@ google-calendar = [
     "google-auth-oauthlib>=1.1.0,<2",
 ]
 baml = ["baml-py (==0.206.0)"]
-# The legacy structured-output framework (STRUCTURED_OUTPUT_FRAMEWORK=instructor). Not in
-# the default call path, and it caps openai at <3, so it stays out of the core install.
-instructor = ["instructor>=1.9.1,<1.15.3"]
+# The legacy structured-output framework. Instructor 1.18 supports OpenAI 2.x and 3.x
+# and lets the Anthropic adapter select the provider when patching messages.create.
+instructor = ["instructor>=1.18.0,<2"]
 dev = [
     # The legacy LLM adapters' unit tests build the instructor client.
-    "instructor>=1.9.1,<1.15.3",
+    "cognee[instructor]",
     # The Azure Blob Storage unit tests and type checks import adlfs and azure-core.
     "cognee[azure]",
     "pytest>=8.2,<9",
@@ -275,10 +274,11 @@ debug = ["debugpy>=1.8.9,<2.0.0"]
 redis = ["redis>=5.0.3,<6.0.0"]
 
 tracing = [
-    "opentelemetry-api>=1.20.0,<2",
-    "opentelemetry-sdk>=1.20.0,<2",
-    "opentelemetry-exporter-otlp-proto-grpc>=1.20.0,<2",
-    "opentelemetry-exporter-otlp-proto-http>=1.20.0,<2",
+    "opentelemetry-api>=1.46.2,<2",
+    "opentelemetry-sdk>=1.46.2,<2",
+    "opentelemetry-instrumentation-logging>=0.67b2,<1",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.46.2,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.2,<2",
 ]
 
 # OWL-RL reasoning over the loaded ontology (ONTOLOGY_REASONING=owl_rl). owlrl 7.6+
@@ -386,6 +386,9 @@ constraint-dependencies = [
 # cognee-connectors and each plugin under cognee-integrations have their own
 # pyproject and suite. See cognee/tests/README.md for layout and credentials.
 testpaths = ["cognee/tests"]
+# The optional eval engine is called through our adapter, not DeepEval's pytest runner.
+# Do not initialize its telemetry/plugin in unrelated Cognee test sessions.
+addopts = ["-p", "no:deepeval"]
 markers = [
     "deployment: smoke tests against a deployed cognee instance (cognee/tests/deployment/)",
 ]
