@@ -2,8 +2,8 @@
 
 ``review_batches`` is the task between the plan and the writer. Each batch is read,
 reviewed by ``review_entities`` and written before its facts are let go, so a run holds
-only the batches in flight. With ``IMPROVE_REVIEW_CONCURRENT_BATCHES`` above 1 the reads
-and LLM calls of several batches wait at the same time. Only the waiting is shared: every
+only the batches in flight. With ``concurrent_batches`` above 1 the reads and LLM calls
+of several batches wait at the same time. Only the waiting is shared: every
 item still leaves through this task's one stream, so the writer handles one at a time
 and no two writes overlap.
 
@@ -18,7 +18,6 @@ import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 
-from cognee.modules.improve.config import get_improve_config
 from cognee.shared.logging_utils import get_logger
 
 from .facts import get_endpoints
@@ -78,9 +77,13 @@ def _find_earlier_batches_to_wait_for(
 
 
 async def review_batches(
-    plan: ReviewPlan, failed_entity_ids: list[str], skipped_entity_ids: list[str]
+    plan: ReviewPlan,
+    failed_entity_ids: list[str],
+    skipped_entity_ids: list[str],
+    concurrent_batches: int,
 ) -> AsyncIterator[ConflictsToWrite | ConflictsToFinalize]:
-    """Review the plan's batches and yield each call's conflicts to the writer.
+    """Review the plan's batches, ``concurrent_batches`` at a time, and yield each call's
+    conflicts to the writer.
 
     A batch's items come in the order ``review_entities`` yields them, its
     ``ConflictsToFinalize`` last, so the writer finalizes a batch's conflicts as soon as
@@ -88,7 +91,6 @@ async def review_batches(
     written, as within one batch today. The subjects the run failed to review or
     skipped are added to the caller's two lists.
     """
-    concurrent_batches = get_improve_config().review_concurrent_batches
     waiting = list(plan.batches)  # in plan order
     finished: dict[int, int] = {}  # batch index -> how many batches finished before it
     lanes: list[_Lane] = []

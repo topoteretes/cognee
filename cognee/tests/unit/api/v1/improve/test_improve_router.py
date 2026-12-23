@@ -105,6 +105,7 @@ def test_forwards_every_option_to_improve(client, improve_stub):
             "buildTruthSubspace": True,
             "reviewConflicts": True,
             "feedbackAlpha": 0.25,
+            "reviewConcurrentBatches": 4,
             "runInBackground": True,
             "checkout": "/work/shop",
         },
@@ -119,6 +120,7 @@ def test_forwards_every_option_to_improve(client, improve_stub):
     assert kwargs["build_truth_subspace"] is True
     assert kwargs["review_conflicts"] is True
     assert kwargs["feedback_alpha"] == 0.25
+    assert kwargs["review_concurrent_batches"] == 4
     assert kwargs["run_in_background"] is True
     assert kwargs["user"] is MOCK_USER
 
@@ -131,6 +133,8 @@ def test_defaults_leave_feedback_alpha_to_the_server_config(client, improve_stub
     assert resp.status_code == 200
     kwargs = improve_stub.call_args.kwargs
     assert "feedback_alpha" not in kwargs
+    # Left to the server's IMPROVE_REVIEW_CONCURRENT_BATCHES in the same way.
+    assert "review_concurrent_batches" not in kwargs
     assert not {"data", "node_name", "extraction_tasks", "enrichment_tasks"} & set(kwargs)
     # None, not False: the server's IMPROVE_GLOBAL_CONTEXT_INDEX decides.
     assert kwargs["build_global_context_index"] is None
@@ -182,6 +186,14 @@ def test_null_deprecated_fields_are_not_forwarded(client, improve_stub):
 @pytest.mark.parametrize("alpha", [0, -0.1, 1.5])
 def test_rejects_feedback_alpha_outside_unit_interval(client, improve_stub, alpha):
     resp = client.post("/improve", json={"datasetName": "docs", "feedbackAlpha": alpha})
+
+    assert resp.status_code == 422
+    improve_stub.assert_not_called()
+
+
+@pytest.mark.parametrize("batches", [0, -2])
+def test_rejects_fewer_than_one_review_batch_at_a_time(client, improve_stub, batches):
+    resp = client.post("/improve", json={"datasetName": "docs", "reviewConcurrentBatches": batches})
 
     assert resp.status_code == 422
     improve_stub.assert_not_called()

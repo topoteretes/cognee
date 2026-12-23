@@ -40,6 +40,9 @@ class ImprovePayloadDTO(InDTO):
     # server's IMPROVE_FEEDBACK_ALPHA applies; the stage's formula is fixed,
     # only the rate is tunable.
     feedback_alpha: float | None = Field(default=None, gt=0, le=1)
+    # How many conflict review batches are in flight at once. Omitted (None)
+    # means the server's IMPROVE_REVIEW_CONCURRENT_BATCHES applies.
+    review_concurrent_batches: int | None = Field(default=None, ge=1)
     # Session IDs to bridge into the permanent graph. Without them the
     # session-kind stages (feedback weights, Q&A / trace persistence,
     # distillation, preferences, truth subspace) are skipped with
@@ -93,6 +96,10 @@ def get_improve_router() -> APIRouter:
           backend with truth state).
         - **feedback_alpha** (Optional[float]): Learning rate in (0, 1] for the
           feedback-weight stage. Omitted means the server's `IMPROVE_FEEDBACK_ALPHA`.
+        - **review_concurrent_batches** (Optional[int]): How many conflict review batches
+          are in flight at once, at least 1. Their LLM calls wait together and the stored
+          result is the same. Omitted means the server's
+          `IMPROVE_REVIEW_CONCURRENT_BATCHES` (default 1).
         - **sessionIds** (Optional[List[str]]): Session identifiers whose cached memory
           is bridged into the permanent graph.
         - **checkout** (Optional[str]): Path of the project's checkout folder on the server.
@@ -144,6 +151,8 @@ def get_improve_router() -> APIRouter:
             improve_kwargs = {}
             if payload.feedback_alpha is not None:
                 improve_kwargs["feedback_alpha"] = payload.feedback_alpha
+            if payload.review_concurrent_batches is not None:
+                improve_kwargs["review_concurrent_batches"] = payload.review_concurrent_batches
 
             # model_dump, not attribute access: reading a deprecated field warns.
             legacy = {

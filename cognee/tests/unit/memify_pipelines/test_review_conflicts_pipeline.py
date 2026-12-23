@@ -39,12 +39,15 @@ async def test_wrapper_passes_work_to_memify_and_reports_failed_entities(monkeyp
         assert write.task_config["batch_size"] == 1
         assert write.needs_llm is False
         assert write.default_params["kwargs"] == {}  # the writer keeps nothing across items
+        assert review.default_params["kwargs"]["concurrent_batches"] == 3
         review.default_params["kwargs"]["failed_entity_ids"].extend(["b", "a", "b"])
         review.default_params["kwargs"]["skipped_entity_ids"].extend(["d", "c", "d"])
         return {dataset_id: result}
 
     monkeypatch.setattr(module, "run_memify_tasks", memify)
-    returned = await module.review_conflicts_pipeline("test", user, entity_ids=[], since=since)
+    returned = await module.review_conflicts_pipeline(
+        "test", user, entity_ids=[], since=since, concurrent_batches=3
+    )
     assert returned.run_result[dataset_id] is result
     assert returned.failed_entity_ids == ["a", "b"]
     assert returned.skipped_entity_ids == ["c", "d"]
@@ -57,5 +60,7 @@ async def test_wrapper_checks_write_access_before_running(monkeypatch):
     memify = AsyncMock()
     monkeypatch.setattr(module, "run_memify_tasks", memify)
     with pytest.raises(CogneeValidationError, match="No write access"):
-        await module.review_conflicts_pipeline("missing", SimpleNamespace(id=uuid4()))
+        await module.review_conflicts_pipeline(
+            "missing", SimpleNamespace(id=uuid4()), concurrent_batches=1
+        )
     memify.assert_not_awaited()

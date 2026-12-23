@@ -53,7 +53,7 @@ class ImproveConfig(BaseSettings):
     # batches are in flight at once: their reads and LLM calls wait together, their
     # writes stay one at a time, and a batch that shares a fact with an earlier one
     # still runs after it, so the result is that of 1. Each batch in flight holds its
-    # own facts in memory.
+    # own facts in memory. improve(review_concurrent_batches=...) overrides it per call.
     review_concurrent_batches: int = 1
     # Debounce for automatic improves (plan item B6). The defaults mean "no
     # debounce": every trigger runs, exactly as today. With debounce_seconds

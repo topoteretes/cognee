@@ -33,6 +33,8 @@ class ImproveRunInputs:
     build_global_context_index: bool = False
     build_truth_subspace: bool = False
     review_conflicts: bool = True
+    # How many conflict review batches are in flight at once.
+    review_concurrent_batches: int = 1
     # The folder of the project's checkout on this machine, for the stages that hold
     # coding lessons to the quality gate (``session_distillation.lesson_gate``).
     checkout: str | None = None
@@ -46,6 +48,8 @@ class ImproveRunInputs:
     legacy_memify: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        if self.review_concurrent_batches < 1:
+            raise ValueError("review_concurrent_batches must be >= 1")
         if self.legacy_memify is not None and not isinstance(self.legacy_memify, MappingProxyType):
             object.__setattr__(self, "legacy_memify", MappingProxyType(dict(self.legacy_memify)))
         if not isinstance(self.session_ids, tuple):

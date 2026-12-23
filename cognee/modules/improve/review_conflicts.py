@@ -68,7 +68,7 @@ async def _has_conflicts_to_repair(dataset: Dataset) -> bool:
 
 
 async def review_conflicts(
-    watermark: StageWatermark | None, *, dataset: Dataset, user: User
+    watermark: StageWatermark | None, *, dataset: Dataset, user: User, concurrent_batches: int
 ) -> ConflictReviewResult | None:
     """Review the entities changed since the last review, those it left to retry, and repairs.
 
@@ -76,7 +76,9 @@ async def review_conflicts(
     """
     if watermark is None:
         # Nothing has been reviewed yet, so review every entity.
-        return await review_conflicts_pipeline(dataset.id, user)
+        return await review_conflicts_pipeline(
+            dataset.id, user, concurrent_batches=concurrent_batches
+        )
     retry_ids = _parse_retry_entity_ids(watermark)
     # An entity the last review could not review is touched by no later write, so
     # only its stamped id selects it again.
@@ -87,4 +89,10 @@ async def review_conflicts(
     # An entity to retry missed its last review, so its older facts were never
     # judged: a run that retries one shows every subject whole.
     since = None if retry_ids else watermark.started_at
-    return await review_conflicts_pipeline(dataset.id, user, entity_ids=entity_ids, since=since)
+    return await review_conflicts_pipeline(
+        dataset.id,
+        user,
+        entity_ids=entity_ids,
+        since=since,
+        concurrent_batches=concurrent_batches,
+    )

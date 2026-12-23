@@ -678,7 +678,12 @@ class ReviewConflictsStage(BaseStage):
             REVIEW_WATERMARK_KEY,
             exclude_operation_id=inputs.improve_operation_id,
         )
-        review = await review_conflicts(watermark, dataset=inputs.dataset, user=inputs.user)
+        review = await review_conflicts(
+            watermark,
+            dataset=inputs.dataset,
+            user=inputs.user,
+            concurrent_batches=inputs.review_concurrent_batches,
+        )
         if review is None:
             result = _already_completed(self.name, REASON_NO_NEW_FACTS)
         else:

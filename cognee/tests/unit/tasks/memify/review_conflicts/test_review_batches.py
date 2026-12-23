@@ -60,7 +60,6 @@ class Script:
         )
         monkeypatch.setattr(plan_review, "read_batch_facts", self.read)
         monkeypatch.setattr(review_batches, "review_entities", self.review)
-        self.monkeypatch = monkeypatch
 
     def index_of(self, scope):
         return self.plan.batch_of[next(iter(scope.entities))]
@@ -101,12 +100,7 @@ class Script:
 
     async def run(self, concurrent_batches, write=None):
         """Drive the stream as the pipeline runner does: one item at a time to the writer."""
-        self.monkeypatch.setattr(
-            review_batches,
-            "get_improve_config",
-            lambda: SimpleNamespace(review_concurrent_batches=concurrent_batches),
-        )
-        async for item in review_batches.review_batches(self.plan, [], []):
+        async for item in review_batches.review_batches(self.plan, [], [], concurrent_batches):
             name = item.dropped_conflict_ids[0]
             self.log.append(("write", name))
             if write is not None:
@@ -299,12 +293,7 @@ async def test_an_error_in_one_batch_stops_the_others_and_leaves_nothing_running
 @pytest.mark.asyncio
 async def test_closing_the_stream_stops_every_batch(monkeypatch):
     script = Script(monkeypatch, [["a"], ["b"]], calls_per_batch=2)
-    monkeypatch.setattr(
-        review_batches,
-        "get_improve_config",
-        lambda: SimpleNamespace(review_concurrent_batches=2),
-    )
-    stream = review_batches.review_batches(script.plan, [], [])
+    stream = review_batches.review_batches(script.plan, [], [], 2)
 
     await finish(anext(stream))
     await finish(stream.aclose())
@@ -328,12 +317,7 @@ async def test_a_later_batch_reads_the_conflicts_an_earlier_one_wrote(monkeypatc
             yield ConflictsToFinalize()
 
     monkeypatch.setattr(review_batches, "review_entities", review)
-    monkeypatch.setattr(
-        review_batches,
-        "get_improve_config",
-        lambda: SimpleNamespace(review_concurrent_batches=2),
-    )
-    async for item in review_batches.review_batches(script.plan, [], []):
+    async for item in review_batches.review_batches(script.plan, [], [], 2):
         if isinstance(item, ConflictsToWrite):
             # What the writer does once the conflict is stored.
             item.scope.conflicts["about-a"] = {"id": "about-a", "about_id": "a"}
@@ -356,13 +340,8 @@ async def test_failed_and_skipped_entities_of_every_batch_reach_the_callers_list
         yield ConflictsToFinalize()
 
     monkeypatch.setattr(review_batches, "review_entities", review)
-    monkeypatch.setattr(
-        review_batches,
-        "get_improve_config",
-        lambda: SimpleNamespace(review_concurrent_batches=2),
-    )
     failed, skipped = [], []
-    _ = [item async for item in review_batches.review_batches(script.plan, failed, skipped)]
+    _ = [item async for item in review_batches.review_batches(script.plan, failed, skipped, 2)]
 
     assert sorted(failed) == ["a", "b"]
     assert sorted(skipped) == ["skipped with a", "skipped with b"]
@@ -554,11 +533,6 @@ def build_run(monkeypatch, delay_seed):
 
 async def review_whole_graph(monkeypatch, concurrent_batches, delay_seed=0):
     graph, ctx = build_run(monkeypatch, delay_seed)
-    monkeypatch.setattr(
-        review_batches,
-        "get_improve_config",
-        lambda: SimpleNamespace(review_concurrent_batches=concurrent_batches),
-    )
     plan = await plan_review.plan_review([{}], ctx=ctx)
     failed, skipped, in_flight = [], [], []
     original_read = plan.read_batch
@@ -569,7 +543,7 @@ async def review_whole_graph(monkeypatch, concurrent_batches, delay_seed=0):
         return scope
 
     plan.read_batch = read_batch
-    async for item in review_batches.review_batches(plan, failed, skipped):
+    async for item in review_batches.review_batches(plan, failed, skipped, concurrent_batches):
         await write_conflicts.write_conflicts([item], ctx)
     assert (failed, skipped) == ([], [])
     return graph, plan, in_flight

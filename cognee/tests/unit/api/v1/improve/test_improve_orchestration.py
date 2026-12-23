@@ -621,6 +621,23 @@ async def test_feedback_alpha_kwarg_overrides_config(harness):
 
 
 @pytest.mark.asyncio
+async def test_review_concurrent_batches_kwarg_overrides_config(harness):
+    stage = FakeStage("a")
+    harness.use_stages([stage])
+    harness.set_config(review_concurrent_batches=2)
+
+    await harness.improve()
+    assert stage.seen_inputs[0].review_concurrent_batches == 2
+
+    await harness.improve(review_concurrent_batches=6)
+    assert stage.seen_inputs[1].review_concurrent_batches == 6
+
+    with pytest.raises(ValueError, match="review_concurrent_batches must be >= 1"):
+        await harness.improve(review_concurrent_batches=0)
+    assert len(stage.seen_inputs) == 2  # refused before any stage ran
+
+
+@pytest.mark.asyncio
 async def test_deprecated_custom_tasks_run_last_and_fill_memify_run(harness, monkeypatch):
     """Deprecated for one release (SDK-1115): custom tasks still run, after the
     stages, scoped by node_name / data, and their raw return is memify_run."""

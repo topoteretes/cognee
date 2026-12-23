@@ -64,12 +64,14 @@ async def review_conflicts_pipeline(
     *,
     entity_ids: list[str] | None = None,
     since: datetime | None = None,
+    concurrent_batches: int,
 ) -> ConflictReviewResult:
     """Plan the entities to review in batches, then read, review and write one batch at a time.
 
     ``entity_ids=None`` reviews every entity that can be a subject. Each batch's facts
     are read when its turn comes and let go once its conflicts are written, so a run's
     memory follows the batches in flight and not the size of the graph.
+    ``concurrent_batches`` is how many are in flight at once.
     """
     dataset_id = await _resolve_writable_dataset_id(dataset, user)
     # The runner returns only the run's status, so the reviewer reports the subjects
@@ -83,6 +85,7 @@ async def review_conflicts_pipeline(
                 review_batches,
                 failed_entity_ids=failed_entity_ids,
                 skipped_entity_ids=skipped_entity_ids,
+                concurrent_batches=concurrent_batches,
             ),
             Task(write_conflicts, batch_size=1, needs_llm=False),
         ],
