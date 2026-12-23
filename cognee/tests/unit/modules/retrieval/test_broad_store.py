@@ -77,6 +77,24 @@ def test_sixty_four_bit_ids_stay_distinct_in_sql(store):
     assert store.run("SELECT DISTINCT order_id FROM orders")[1] == [(9007199254740993,)]
 
 
+def test_a_cell_with_thousands_of_digits_loads_as_text(store):
+    huge = "9" * 5000
+    assert _number(huge) is None
+
+    ids = [str(i) for i in range(60)] + [huge]
+    store.add_document("users.csv", "\n".join(["uid,name"] + [f"{uid},Ann" for uid in ids]))
+
+    assert store.run("SELECT COUNT(*), MAX(length(uid)) FROM users")[1] == [(61, 5000)]
+
+
+def test_integers_beyond_64_bits_make_the_column_text_and_stay_distinct(store):
+    ids = [str(i) for i in range(60)] + ["18446744073709551614", "18446744073709551615"]
+    store.add_document("users.csv", "\n".join(["uid,name"] + [f"{uid},Ann" for uid in ids]))
+
+    assert store.tables["users"].types[0] == "TEXT"
+    assert store.run("SELECT COUNT(DISTINCT uid) FROM users")[1] == [(62,)]
+
+
 def test_a_dlt_row_gives_its_table_and_fields():
     text = "Table: orders\nRow Data:\n  id: 7\n  customer_id: 3"
 
