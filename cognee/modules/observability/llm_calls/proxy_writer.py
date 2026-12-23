@@ -1,24 +1,43 @@
-"""Render and send batches of LLM call records from a worker thread."""
+"""Export LLM call records to the proxy through the shared batch sender.
+
+The limits below are ours to change; the proxy runs on Vercel, which rejects a
+request body over 4.5 MB (https://vercel.com/docs/functions/limitations).
+"""
 
 import atexit
 import os
-import queue
 import threading
 from collections.abc import Callable
 from typing import Any
 
-import httpx
-from tenacity import Retrying, retry_if_result, stop_when_event_set, wait_exponential_jitter
-
 from cognee.shared.logging_utils import get_logger
-from cognee.shared.telemetry_sender import BATCH_SIZE, telemetry_opted_out
+from cognee.shared.telemetry_sender import (
+    BATCH_SIZE,
+    FLUSH_INTERVAL_SECONDS,
+    SenderSettings,
+    TelemetrySender,
+    telemetry_opted_out,
+)
 
+from . import writer
 from .record import SCHEMA_VERSION, LLMCallRecord
-from .writer import ScrubBacklog
 
 logger = get_logger("llm_call_capture")
-_STOP = object()
 
+# A request body stays within this, except that a larger record is sent alone.
+MAX_REQUEST_BYTES = 3_000_000
+# The proxy answers only after it saved the whole batch.
+REQUEST_TIMEOUT_SECONDS = 30.0
+# Records in memory during an outage; the oldest are dropped and counted.
+MAX_QUEUED_RECORDS = 10_000
+# Ten attempts wait about three minutes in total, then the batch is discarded.
+DELIVERY_ATTEMPTS = 10
+RETRY_INITIAL_SECONDS = 2.0
+RETRY_MAX_SECONDS = 30.0
+RETRY_STATUSES = frozenset({408, 429})
+CLOSE_TIMEOUT_SECONDS = 5.0
+# While closing, a batch collects records for this long, so slow scrubbing cannot hold it back.
+CLOSING_INTERVAL_SECONDS = 0.5
 
 _CAPTURE_FIELDS = {
     "schema_version",
@@ -62,110 +81,75 @@ def proxy_record(record: LLMCallRecord) -> dict[str, Any]:
 
 
 class ProxyWriter:
-    """Queue rendering work in memory and retry with the same serialized records."""
+    """Queue records for the proxy, with the text of each scrubbed on the sender thread."""
 
-    def __init__(self, url: str, request_timeout: float) -> None:
+    def __init__(self, url: str) -> None:
         self.pid = os.getpid()
-        self._url = url
-        self._request_timeout = request_timeout
-        self._queue: queue.SimpleQueue = queue.SimpleQueue()
-        self._closing = threading.Event()
-        self._failed = False
-        self._backlog = ScrubBacklog()
-        self._thread = threading.Thread(target=self._run, name="cognee-llm-call-proxy", daemon=True)
-        self._thread.start()
+        self._scrub_backlog_full = writer.scrub_backlog_warning()
+        self._losses: dict[str, writer.CountedWarning] = {}
+        self._losses_lock = threading.Lock()
+        self._sender = TelemetrySender(
+            url,
+            REQUEST_TIMEOUT_SECONDS,
+            settings=SenderSettings(
+                thread_name="cognee-llm-call-proxy",
+                batch_size=BATCH_SIZE,
+                batch_bytes=MAX_REQUEST_BYTES,
+                event_bytes=None,
+                queue_cap=MAX_QUEUED_RECORDS,
+                queue_bytes=None,
+                flush_interval_seconds=FLUSH_INTERVAL_SECONDS,
+                retry_attempts=DELIVERY_ATTEMPTS,
+                retry_initial_seconds=RETRY_INITIAL_SECONDS,
+                retry_max_seconds=RETRY_MAX_SECONDS,
+                retry_statuses=RETRY_STATUSES,
+                deferred_cap=writer.MAX_DEFERRED_RECORDS,
+                closing_interval_seconds=CLOSING_INTERVAL_SECONDS,
+                close_timeout_seconds=CLOSE_TIMEOUT_SECONDS,
+                body_prefix=b'{"records":[',
+                body_suffix=b"]}",
+                # Text that is not valid Unicode then fails here, and not in the proxy.
+                ensure_ascii=False,
+            ),
+            may_send=lambda: not telemetry_opted_out(),
+            on_loss=self._report_loss,
+            log=logger.warning,
+        )
+        # close() also logs the totals, so it runs at exit instead of the sender's own hook.
+        atexit.unregister(self._sender.close)
         atexit.register(self.close)
 
-    def put(self, item: dict[str, Any] | Callable[[], dict[str, Any]]) -> None:
-        self._queue.put(item)
+    def put(self, record: dict[str, Any]) -> None:
+        self._sender.enqueue(record)
 
     def put_deferred(self, render: Callable[[], dict[str, Any]]) -> bool:
-        """Queue a record rendered on the writer thread. False while the scrub backlog is full."""
-        deferred = self._backlog.reserve(render)
-        if deferred is None:
-            return False
-        self.put(deferred)
-        return True
+        """Queue a record rendered on the sender thread. False while the scrub backlog is full."""
+        if self._sender.enqueue_deferred(render):
+            return True
+        self._scrub_backlog_full.add()
+        return False
 
     def flush(self, timeout: float = 5.0) -> bool:
-        """Wait for queued batches. Return False on timeout or a terminal delivery failure."""
-        if not self._thread.is_alive():
-            return False
-        done = threading.Event()
-        self._queue.put(done)
-        return done.wait(timeout) and not self._failed
+        """Wait until the queued records are delivered. False on timeout or if any was ever lost."""
+        return self._sender.flush(timeout)
 
-    def close(self, timeout: float = 5.0) -> None:
-        if self.pid == os.getpid() and not self._closing.is_set():
-            self._queue.put(_STOP)
-            self._closing.set()
-            self._thread.join(timeout)
-            if self._thread.is_alive():
-                logger.warning("LLM call capture proxy shutdown timed out with delivery pending")
-            self._backlog.log_rejected()
-
-    def _run(self) -> None:
-        with httpx.Client(timeout=self._request_timeout) as client:
-            item = self._queue.get()
-            while item is not _STOP:
-                if isinstance(item, threading.Event):
-                    item.set()
-                    item = self._queue.get()
-                    continue
-                batch: list[dict[str, Any]] = []
-                for _ in range(BATCH_SIZE):
-                    if not (isinstance(item, dict) or callable(item)):
-                        break
-                    try:
-                        batch.append(item() if callable(item) else item)
-                    except Exception as error:
-                        self._failed = True
-                        logger.warning(
-                            "LLM call capture proxy could not render a record",
-                            exc_info=(RuntimeError, RuntimeError(type(error).__name__), None),
-                        )
-                    try:
-                        item = self._queue.get_nowait()
-                    except queue.Empty:
-                        item = None
-                        break
-                if batch:
-                    self._deliver(client, batch)
-                if item is None:
-                    item = self._queue.get()
-
-    def _deliver(self, client: httpx.Client, batch: list[dict[str, Any]]) -> None:
-        retry = Retrying(
-            retry=retry_if_result(lambda status: status is None or status >= 500),
-            wait=wait_exponential_jitter(initial=1, max=4),
-            sleep=self._closing.wait,
-            stop=stop_when_event_set(self._closing),
-            retry_error_callback=lambda state: state.outcome.result(),
-        )
-        try:
-            status = retry(self._post, client, batch)
-        except (httpx.HTTPError, TypeError, ValueError) as error:
-            self._failed = True
-            logger.warning(
-                "LLM call capture proxy could not send %d records (%s)",
-                len(batch),
-                type(error).__name__,
-            )
+    def close(self) -> None:
+        if self.pid != os.getpid():
             return
-        if status is None or not 200 <= status < 300:
-            self._failed = True
-            logger.warning("LLM call capture proxy discarded %d undelivered records", len(batch))
+        if not self._sender.close():
+            logger.warning("LLM call capture proxy shutdown timed out with delivery pending")
+        if self._sender.lost:
+            logger.warning(
+                "LLM call capture proxy lost %d records in this process", self._sender.lost
+            )
+        writer.log_scrub_backlog_total(self._scrub_backlog_full)
 
-    def _post(self, client: httpx.Client, batch: list[dict[str, Any]]) -> int | None:
-        if telemetry_opted_out():
-            logger.warning("LLM call capture proxy delivery cancelled by telemetry opt-out")
-            return 0
-        try:
-            with client.stream("POST", self._url, json={"records": batch}) as response:
-                status = response.status_code
-        except httpx.TransportError as error:
-            logger.warning("LLM call capture proxy POST failed (%s)", type(error).__name__)
-            return None
-        if not 200 <= status < 300:
-            logger.warning("LLM call capture proxy POST returned HTTP %d", status)
-        return status
+    def _report_loss(self, count: int, reason: str) -> None:
+        with self._losses_lock:
+            loss = self._losses.setdefault(
+                reason,
+                writer.CountedWarning(
+                    f"LLM call capture proxy lost %d records since the last warning: {reason}"
+                ),
+            )
+        loss.add(count)

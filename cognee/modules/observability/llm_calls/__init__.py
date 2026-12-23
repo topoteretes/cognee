@@ -85,9 +85,7 @@ def _get_writer(config: LLMCallCaptureConfig) -> JsonlWriter | ProxyWriter:
     with _writer_lock:
         if _writer is None or _writer.pid != os.getpid():
             if config.sink == "proxy":
-                from cognee.shared.utils import TELEMETRY_REQUEST_TIMEOUT
-
-                _writer = ProxyWriter(config.proxy_url, TELEMETRY_REQUEST_TIMEOUT)
+                _writer = ProxyWriter(config.proxy_url)
             else:
                 _writer = JsonlWriter(config.directory)
         return _writer
