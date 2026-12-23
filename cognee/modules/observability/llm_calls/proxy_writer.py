@@ -11,9 +11,8 @@ import httpx
 from tenacity import Retrying, retry_if_result, stop_when_event_set, wait_exponential_jitter
 
 from cognee.shared.logging_utils import get_logger
-from cognee.shared.telemetry_sender import BATCH_SIZE
+from cognee.shared.telemetry_sender import BATCH_SIZE, telemetry_opted_out
 
-from .config import proxy_capture_disabled
 from .record import SCHEMA_VERSION, LLMCallRecord
 from .writer import ScrubBacklog
 
@@ -158,7 +157,7 @@ class ProxyWriter:
             logger.warning("LLM call capture proxy discarded %d undelivered records", len(batch))
 
     def _post(self, client: httpx.Client, batch: list[dict[str, Any]]) -> int | None:
-        if proxy_capture_disabled():
+        if telemetry_opted_out():
             logger.warning("LLM call capture proxy delivery cancelled by telemetry opt-out")
             return 0
         try:

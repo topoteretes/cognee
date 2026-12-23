@@ -38,13 +38,9 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.telemetry_sender import telemetry_opted_out
 
-from .config import (
-    CaptureDestinationError,
-    LLMCallCaptureConfig,
-    get_llm_call_capture_config,
-    proxy_capture_disabled,
-)
+from .config import CaptureConfigError, LLMCallCaptureConfig, get_llm_call_capture_config
 from .proxy_writer import ProxyWriter, proxy_record
 from .record import SCHEMA_VERSION, LLMCallRecord, build_llm_call_record
 from .scrubber import scrub_llm_call_content
@@ -54,6 +50,7 @@ logger = get_logger("llm_call_capture")
 
 _writer: JsonlWriter | ProxyWriter | None = None
 _writer_lock = threading.Lock()
+_logged_config_errors: set[str] = set()
 
 
 def _reset_writer_lock() -> None:
@@ -104,7 +101,7 @@ def capture_enabled() -> bool:
     """
     try:
         config = get_llm_call_capture_config()
-        return config.enabled and (config.sink == "file" or not proxy_capture_disabled())
+        return config.enabled and (config.sink == "file" or not telemetry_opted_out())
     except ValueError:
         return True
 
@@ -150,14 +147,17 @@ def capture_llm_call(
     try:
         try:
             config = get_llm_call_capture_config()
-        except CaptureDestinationError as error:
-            logger.warning("LLM call capture configuration error: %s", error)
+        except CaptureConfigError as error:
+            message = str(error)
+            if message not in _logged_config_errors:
+                _logged_config_errors.add(message)
+                logger.warning("LLM call capture configuration error: %s", message)
             return
         if not config.enabled:
             return
 
         proxy = config.sink == "proxy"
-        if proxy and proxy_capture_disabled():
+        if proxy and telemetry_opted_out():
             return
 
         from cognee.context_global_variables import current_caller, current_pipeline_stage
