@@ -188,6 +188,10 @@ def options_of(credential: IntegrationCredential) -> LocalFolderOptions:
 
 def server_default_options() -> dict:
     from cognee.modules.cognify.config import get_cognify_config
+    from cognee.tasks.ingestion.resolve_data_directories import (
+        is_document_extension,
+        is_documents_only_enabled,
+    )
 
     config = get_cognify_config()
     return {
@@ -196,7 +200,7 @@ def server_default_options() -> dict:
         "chunks_per_batch": config.sequential_chunks_per_batch
         if config.processing_mode == "sequential"
         else None,
-        "documents_only": False,
+        "documents_only": is_documents_only_enabled(),
         "node_set": None,
         "exclude": [],
     }
@@ -368,12 +372,17 @@ def list_source_files(root: Path, options: LocalFolderOptions) -> Listing:
     from cognee.tasks.ingestion.ignore import CogneeIgnore
     from cognee.tasks.ingestion.resolve_data_directories import (
         REPOSITORY_PROSE_EXTENSIONS,
+        is_document_extension,
+        is_documents_only_enabled,
         iter_repository_files,
         list_local_directory_files,
         list_repository_documents,
     )
 
-    if options.documents_only:
+    effective_documents_only = (
+        is_documents_only_enabled() if options.documents_only is None else options.documents_only
+    )
+    if effective_documents_only:
         found = list_repository_documents(
             root,
             exclude=options.exclude,
@@ -409,10 +418,12 @@ def list_source_files(root: Path, options: LocalFolderOptions) -> Listing:
         if relative in listed_paths:
             continue
         was_skipped, reason = ignore.should_skip(path)
-        if options.documents_only and path.suffix.lstrip(".").lower() not in (
+        if effective_documents_only and path.suffix.lstrip(".").lower() not in (
             REPOSITORY_PROSE_EXTENSIONS
         ):
             reason = "documents-only"
+        elif is_documents_only_enabled() and not is_document_extension(path.name):
+            reason = "non-document"
         elif not was_skipped:
             reason = "no-loader"
         skipped.append((relative, reason))
@@ -702,6 +713,10 @@ async def create_source(
 ) -> IntegrationCredential:
     """Create a folder source: overlap-checked, adopting existing rows, preview-gated."""
     options = options or LocalFolderOptions()
+    if options.documents_only is None:
+        from cognee.tasks.ingestion.resolve_data_directories import is_documents_only_enabled
+
+        options.documents_only = is_documents_only_enabled()
     options.validate()
     root_path = _resolve_root_input(root)
     if root_path.is_symlink():

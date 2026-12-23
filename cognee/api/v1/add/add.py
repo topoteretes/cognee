@@ -429,6 +429,15 @@ async def add(
     # screen does: before anything is written, so a refused call leaves no
     # dataset behind.
     if codegraph_config.get("treat_as_repository"):
+        from cognee.tasks.ingestion.resolve_data_directories import is_documents_only_enabled
+
+        if is_documents_only_enabled():
+            from cognee.modules.ingestion.exceptions import IngestionError
+
+            raise IngestionError(
+                message="Codegraph repository ingestion is refused by COGNEE_DOCUMENTS_ONLY=true.",
+                status_code=400,
+            )
         from cognee.tasks.code_graph.code_repo import require_access_for_declared_repositories
 
         require_access_for_declared_repositories(data)

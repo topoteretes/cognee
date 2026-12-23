@@ -298,6 +298,12 @@ async def update(
     # already dropped the document's memory, and both paths store the rest as text.
     data = screen_server_paths(data)
 
+    # The documents-only deployment pin gates replacements before any content
+    # is stored or the existing document is touched.
+    from cognee.tasks.ingestion.strict_ingest_preflight import preflight_strict_ingest
+
+    preflight_strict_ingest(data)
+
     # The ingest preflight hook scans the replacement before either branch
     # loads or extracts it — the chunk-level path never passes through add(),
     # so this is its only gate (FR-0032). A block refuses the update whole.

@@ -34,6 +34,43 @@ from cognee.tasks.ingestion.save_data_item_to_storage import (
 logger = get_logger(__name__)
 
 REPOSITORY_PROSE_EXTENSIONS = frozenset({"md", "mdx", "html"})
+DOCUMENT_EXTENSIONS = frozenset(
+    {
+        "csv",
+        "doc",
+        "docx",
+        "epub",
+        "html",
+        "htm",
+        "md",
+        "mdx",
+        "odt",
+        "odp",
+        "ods",
+        "pdf",
+        "ppt",
+        "pptx",
+        "rtf",
+        "rst",
+        "tex",
+        "txt",
+        "xls",
+        "xlsx",
+    }
+)
+DOCUMENTS_ONLY_ENV = "COGNEE_DOCUMENTS_ONLY"
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def is_documents_only_enabled() -> bool:
+    """Return True when this deployment pins ingestion to document extensions."""
+    return os.getenv(DOCUMENTS_ONLY_ENV, "").strip().lower() in _TRUE_VALUES
+
+
+def is_document_extension(filename: str) -> bool:
+    """Return True for extensionless names and the deployment document ceiling."""
+    suffix = Path(filename).suffix.lstrip(".").lower()
+    return not suffix or suffix in DOCUMENT_EXTENSIONS
 
 
 def is_linked_git_worktree(directory: Path) -> bool:
@@ -44,7 +81,10 @@ def is_linked_git_worktree(directory: Path) -> bool:
     is a directory. Folder names and prefixes are intentionally irrelevant.
     """
     git_marker = directory / ".git"
-    if not git_marker.is_file():
+    try:
+        if not git_marker.is_file():
+            return False
+    except OSError:
         return False
     try:
         first_line = git_marker.read_text(encoding="utf-8", errors="replace").strip()
@@ -173,6 +213,15 @@ def list_local_directory_files(
         ]
     if ingesting and (summary := ignore.summary()) is not None:
         logger.info(summary)
+    if is_documents_only_enabled():
+        document_files = [path for path in files if is_document_extension(Path(path).name)]
+        skipped_count = len(files) - len(document_files)
+        if skipped_count:
+            logger.info(
+                "Documents-only ingestion filter skipped %d non-document file(s).",
+                skipped_count,
+            )
+        return document_files
     return files
 
 
@@ -678,6 +727,11 @@ async def resolve_data_directories(
                     )
             elif local_path and local_path.is_file():
                 refuse_denied_named_file(local_path)
+                if is_documents_only_enabled() and not is_document_extension(local_path.name):
+                    raise IngestionError(
+                        message=(f"Non-document input is refused by {DOCUMENTS_ONLY_ENV}=true."),
+                        status_code=400,
+                    )
                 if (
                     documents_only
                     and local_path.suffix.lstrip(".").lower() not in REPOSITORY_PROSE_EXTENSIONS

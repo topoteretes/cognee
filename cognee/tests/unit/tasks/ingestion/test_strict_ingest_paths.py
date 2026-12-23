@@ -202,6 +202,34 @@ def test_preflight_rejects_each_refusal_class(strict_sources_env):
         assert exc.value.status_code == 400, probe
 
 
+def test_documents_pin_refuses_named_and_uploaded_code(monkeypatch):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+
+    with pytest.raises(IngestionError) as named:
+        preflight_strict_ingest("/tmp/example.py")
+    assert named.value.status_code == 400
+
+    with pytest.raises(IngestionError) as uploaded:
+        preflight_strict_ingest(_upload("example.py"))
+    assert uploaded.value.status_code == 400
+
+
+def test_documents_pin_allows_documents_extensionless_and_literal_text(monkeypatch):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+
+    preflight_strict_ingest("literal text")
+    preflight_strict_ingest(_upload("notes.pdf", b"%PDF"))
+    preflight_strict_ingest(_upload("notes.docx", b"PK"))
+
+
+def test_documents_pin_refuses_codegraph_repositories(monkeypatch):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+
+    with pytest.raises(IngestionError) as exc:
+        preflight_strict_code_repos(["https://example.com/acme/repo.git"])
+    assert exc.value.status_code == 400
+
+
 def test_preflight_allows_safe_inputs(strict_sources_env):
     safe_file = strict_sources_env / "1" / "notes.md"
     safe_file.write_text("hello", encoding="utf-8")

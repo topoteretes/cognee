@@ -387,6 +387,7 @@ def collect_pin_mismatches(container_env: dict[str, str]) -> list[str]:
         "JWT_LIFETIME_SECONDS": "518400",
         "COGNEE_ALLOWED_LOCAL_FILE_ROOTS": "/sources",
         "COGNEE_STRICT_INGEST_PATHS": "true",
+        "COGNEE_DOCUMENTS_ONLY": "true",
         # FR-0032: server-side secret scan and the folder-sync scheduler are pinned on.
         "COGNEE_INGEST_PREFLIGHT": "gitleaks",
         "INTEGRATIONS_SYNC_SCHEDULER_ENABLED": "true",

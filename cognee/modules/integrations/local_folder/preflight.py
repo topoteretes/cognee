@@ -79,6 +79,15 @@ def load_preflight_hook_from_env() -> None:
 
 def validate_preflight_configuration() -> None:
     """Startup check (FR-0032): a configured-but-unloadable hook refuses startup."""
+    from cognee.tasks.ingestion.resolve_data_directories import is_documents_only_enabled
+
+    if is_documents_only_enabled():
+        name = os.getenv(PREFLIGHT_ENV, "").strip().lower()
+        if name != "gitleaks":
+            raise RuntimeError(
+                "COGNEE_DOCUMENTS_ONLY=true requires COGNEE_INGEST_PREFLIGHT=gitleaks; "
+                "refusing to start unscanned"
+            )
     load_preflight_hook_from_env()
 
 
