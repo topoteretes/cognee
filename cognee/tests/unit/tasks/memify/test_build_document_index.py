@@ -438,24 +438,30 @@ async def test_a_first_build_does_not_read_the_vector_collection(monkeypatch):
     assert len(changed) == len(persisted) == 3
 
 
+@pytest.mark.parametrize("root_text_is_current", [True, False])
 @pytest.mark.asyncio
-async def test_a_repair_links_every_bucket_again(monkeypatch):
+async def test_a_repair_links_every_bucket_again(monkeypatch, root_text_is_current):
     """The edges are written after the vectors, so the run that left a node without a
-    vector wrote no edge either: an unchanged bucket that has its vector is linked too."""
+    vector wrote no edge either: an unchanged bucket that has its vector is linked too.
+    That holds as well when the dataset changed before the repair, so that the
+    node without a vector is no longer stored with current text."""
     alpha, beta, root = build_context_summaries(two_document_content())
     content = two_document_content(
         existing_summary_texts={
             str(alpha.id): alpha.text,  # current text and its vector
             str(beta.id): beta.text,  # current text and its vector
-            str(root.id): root.text,  # current text, no vector
+            # no vector
+            str(root.id): root.text if root_text_is_current else "what the stopped run wrote",
         }
     )
     edges = []
+    asked = []
 
     async def fake_engine():
         return SimpleNamespace(graph="graph", vector="vector")
 
     async def root_not_embedded(vector_engine, ids):
+        asked.extend(ids)
         return set(ids) - {str(root.id)}
 
     async def noop(*args, **kwargs):
@@ -477,6 +483,8 @@ async def test_a_repair_links_every_bucket_again(monkeypatch):
 
     changed = await build_document_index_module.build_document_index(content)
 
+    # Every stored node is asked about, the one whose text changed included.
+    assert sorted(asked) == sorted([str(alpha.id), str(beta.id), str(root.id)])
     assert [summary.id for summary in changed] == [root.id]
     assert edges == [
         {

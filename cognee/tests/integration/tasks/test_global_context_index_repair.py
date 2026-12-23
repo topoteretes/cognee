@@ -341,9 +341,16 @@ async def test_only_the_summaries_without_a_vector_are_embedded_again(embeddings
     }
 
 
+@pytest.mark.parametrize("document_added_before_the_repair", [False, True])
 @pytest.mark.asyncio
-async def test_a_root_repaired_after_a_stopped_build_is_linked_to_every_summary(embeddings):
-    """The edges are written after the vectors, so the build that stopped wrote none."""
+async def test_a_root_repaired_after_a_stopped_build_is_linked_to_every_summary(
+    embeddings, document_added_before_the_repair
+):
+    """The edges are written after the vectors, so the build that stopped wrote none.
+
+    A document added before the repair changes the root's text: the root the
+    stopped build left has no vector and is not stored with current text either.
+    """
     user, dataset = await _dataset_with_documents("alpha.md", "beta.md")
     assert isinstance(await _build(user, dataset), PipelineRunCompleted)
     complete = await _index(dataset)
@@ -362,7 +369,16 @@ async def test_a_root_repaired_after_a_stopped_build_is_linked_to_every_summary(
     assert await _linked_to_root(dataset) == set()
 
     embeddings.down = False
+    if document_added_before_the_repair:
+        await _add_document(dataset, user, "gamma.md")
     assert isinstance(await _build(user, dataset), PipelineRunCompleted)
 
-    _assert_complete(await _index(dataset), embeddings)
-    assert await _linked_to_root(dataset) == summaries
+    repaired = await _index(dataset)
+    assert len(repaired) == (4 if document_added_before_the_repair else 3)
+    _assert_complete(repaired, embeddings)
+    if document_added_before_the_repair:
+        # The new document changed the root and left a summary as it was: that
+        # one is linked only because the repair links every summary.
+        assert repaired[root_id]["text"] != complete[root_id]["text"]
+        assert [node_id for node_id in summaries if repaired[node_id] == complete[node_id]]
+    assert await _linked_to_root(dataset) == set(repaired) - {root_id}

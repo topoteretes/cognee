@@ -85,15 +85,12 @@ async def build_document_index(
     # between the node write and its embedding, is written again: compared by
     # text alone it would stay unembedded, unreachable by vector search, and the
     # routing mirror below, which copies its vector, would fail on every run.
-    # Only a node stored with current text can be in that state, so the store is
-    # asked about those alone: a first build, which has none, asks nothing.
-    current = [
-        node_id
-        for node_id, summary in desired.items()
-        if data.existing_summary_texts.get(node_id) == summary.text
-    ]
-    embedded = await embedded_context_ids(unified_engine.vector, current)
-    unembedded = {node_id for node_id in current if node_id not in embedded}
+    # Only a stored node can be in that state, so the store is asked about
+    # those alone: a first build, which has none, asks nothing. One whose text
+    # has changed since is written anyway and is asked about for its edges.
+    stored = [node_id for node_id in desired if node_id in data.existing_summary_texts]
+    embedded = await embedded_context_ids(unified_engine.vector, stored)
+    unembedded = {node_id for node_id in stored if node_id not in embedded}
     if unembedded:
         logger.warning(
             "Global context index of dataset %s: %d node(s) have no vector in %s; "
@@ -125,6 +122,7 @@ async def build_document_index(
     # left a node without a vector wrote no edge at all: every bucket is linked
     # again then, not only the ones written now.
     linked = buckets if unembedded else [summary for summary in changed if not summary.is_root]
+    linked_ids = {summary.id for summary in linked}
     # A root the graph lacked took every surviving bucket's summarized_in edge
     # with it (a document deletion drops the root), so its rebuild links every
     # bucket to it again, not only the ones whose text changed.
@@ -136,7 +134,7 @@ async def build_document_index(
         data.dataset_id,
         unified_engine,
         link_documents=link_documents,
-        relink=[summary for summary in buckets if summary not in linked]
+        relink=[summary for summary in buckets if summary.id not in linked_ids]
         if root_was_missing
         else [],
         ctx=ctx,
