@@ -35,7 +35,7 @@ class ReviewPrompt:
     text: str
     shown_facts: dict[str, list[str]]  # each subject, in call order -> its facts, in rank order
     node_labels: dict[str, str]  # `n1` -> node id, for subjects and values
-    fact_labels: dict[str, str]  # `r1` or `s1` -> fact id
+    fact_labels: dict[str, tuple[str, ...]]  # `r1` or `s1` -> the facts behind that line
     conflict_labels: dict[str, str]  # `f1` -> conflict id
 
     @property
@@ -51,11 +51,12 @@ def build_review_prompt(
     subject_ids = list(shown_facts)
     shown = set().union(*shown_facts.values())
     node_labels = _label_nodes(scope, subject_ids, shown)
-    fact_labels = _label_facts(scope, shown)
+    section_lines = _group_section_lines(scope, shown_facts)
+    label_of_line = _label_lines(scope, section_lines)
+    fact_labels = {label: line for (_, line), label in label_of_line.items()}
     document_labels = _label_documents(scope, shown_facts)
     conflict_labels = _label_owned_conflicts(scope, subject_ids)
     label_of_node = {node_id: label for label, node_id in node_labels.items()}
-    label_of_fact = {fact_id: label for label, fact_id in fact_labels.items()}
     label_of_document = {source.get("data_id"): label for label, source in document_labels.items()}
     label_of_conflict = {conflict_id: label for label, conflict_id in conflict_labels.items()}
     rendered_sections = [
@@ -63,12 +64,14 @@ def build_review_prompt(
             [
                 *_render_subject_header(scope, subject, label_of_node[subject], label_of_conflict),
                 *(
-                    _render_fact_line(
-                        scope, fact_id, label_of_node, label_of_fact, label_of_document
+                    _render_line(
+                        scope, line, label_of_line[subject, line], label_of_node, label_of_document
                     )
-                    for fact_id in shown_facts[subject]
+                    for line in section_lines[subject]
                 ),
-                *_render_competing_lines(comparisons, subject, shown_facts[subject], label_of_fact),
+                *_render_competing_lines(
+                    comparisons, subject, section_lines[subject], label_of_line
+                ),
             ]
         )
         for subject in subject_ids
@@ -118,6 +121,35 @@ def _rank_section_facts(
     }
 
 
+# --- lines -------------------------------------------------------------------
+
+
+def _line_key(fact: dict, subject: str) -> tuple:
+    """A chunk statement is a line of its own; a claim shares its line with the subject's
+    claims of the same relationship, direction and value."""
+    if is_statement(fact):
+        return (fact["id"],)
+    outgoing = fact["source"] == subject
+    return fact["relationship"], outgoing, fact["target"] if outgoing else fact["source"]
+
+
+def _group_lines(scope: ReviewScope, subject: str, fact_ids: list[str]) -> list[tuple[str, ...]]:
+    """One section's lines, each in the place of its best-ranked fact, facts in rank order."""
+    lines: dict[tuple, list[str]] = {}
+    for fact_id in fact_ids:
+        lines.setdefault(_line_key(scope.facts[fact_id], subject), []).append(fact_id)
+    return [tuple(line) for line in lines.values()]
+
+
+def _group_section_lines(
+    scope: ReviewScope, shown_facts: dict[str, list[str]]
+) -> dict[str, list[tuple[str, ...]]]:
+    """Each subject's lines, in the order they are shown."""
+    return {
+        subject: _group_lines(scope, subject, fact_ids) for subject, fact_ids in shown_facts.items()
+    }
+
+
 # --- labels ------------------------------------------------------------------
 
 
@@ -137,11 +169,16 @@ def _label_nodes(scope: ReviewScope, subject_ids: list[str], shown: set[str]) ->
     return _assign_labels("n", subject_ids + sorted(endpoint_ids - set(subject_ids)))
 
 
-def _label_facts(scope: ReviewScope, shown: set[str]) -> dict[str, str]:
-    """`[s#]` is a chunk statement about a subject, `[r#]` a claim between two entities."""
-    statements = sorted(fact_id for fact_id in shown if is_statement(scope.facts[fact_id]))
-    relationships = sorted(fact_id for fact_id in shown if not is_statement(scope.facts[fact_id]))
-    return {**_assign_labels("s", statements), **_assign_labels("r", relationships)}
+def _label_lines(
+    scope: ReviewScope, section_lines: dict[str, list[tuple[str, ...]]]
+) -> dict[tuple[str, tuple[str, ...]], str]:
+    """`[s#]` is a chunk statement about a subject, `[r#]` one claim line of a subject's section."""
+    lines = [(subject, line) for subject, own in section_lines.items() for line in own]
+    claims = sorted(entry for entry in lines if not is_statement(scope.facts[entry[1][0]]))
+    statements = sorted({line[0] for _, line in lines if is_statement(scope.facts[line[0]])})
+    label_of_claim = {entry: label for label, entry in _assign_labels("r", claims).items()}
+    label_of_statement = {fact: label for label, fact in _assign_labels("s", statements).items()}
+    return {entry: label_of_claim.get(entry) or label_of_statement[entry[1][0]] for entry in lines}
 
 
 def _label_documents(scope: ReviewScope, shown_facts: dict[str, list[str]]) -> dict[str, dict]:
@@ -201,43 +238,50 @@ def _render_citation(label: str, source: dict) -> str:
     return f"{label} ({date})" if date else label
 
 
-def _render_fact_line(
+def _render_line(
     scope: ReviewScope,
-    fact_id: str,
+    line: tuple[str, ...],
+    label: str,
     label_of_node: dict[str, str],
-    label_of_fact: dict[str, str],
     label_of_document: dict[str, str],
 ) -> str:
-    fact = scope.facts[fact_id]
-    relation = (
-        "statement"
-        if is_statement(fact)
-        else f"{label_of_node[fact['source']]} --{fact['relationship']}--> "
-        f"{label_of_node[fact['target']]}"
+    """`[label] relation | statements | sources`; a claim line also counts its facts."""
+    facts = [scope.facts[fact_id] for fact_id in line]
+    first = facts[0]
+    relation = "statement"
+    if not is_statement(first):
+        count = f"{len(facts)} fact" + ("" if len(facts) == 1 else "s")
+        relation = (
+            f"{label_of_node[first['source']]} --{first['relationship']}--> "
+            f"{label_of_node[first['target']]} | {count}"
+        )
+    statements = "; ".join(
+        dict.fromkeys(fact["properties"].get("edge_text") or fact["relationship"] for fact in facts)
     )
-    statement = fact["properties"].get("edge_text") or fact["relationship"]
     sources = ", ".join(
         dict.fromkeys(
             _render_citation(label_of_document[source.get("data_id")], source)
+            for fact in facts
             for source in fact["sources"]
         )
     )
-    return f"[{label_of_fact[fact_id]}] {relation} | {statement} | {sources}"
+    return f"[{label}] {relation} | {statements} | {sources}"
 
 
 def _render_competing_lines(
     comparisons: FactComparisons,
     subject: str,
-    fact_ids: list[str],
-    label_of_fact: dict[str, str],
+    section_lines: list[tuple[str, ...]],
+    label_of_line: dict[tuple[str, tuple[str, ...]], str],
 ) -> list[str]:
-    """One line per value group of this subject, naming the labels its section shows."""
-    section = set(fact_ids)
+    """One line per value group of this subject, naming the labels of the lines it shows."""
     lines = []
     for group in comparisons.value_groups.get(subject, []):
-        # Only facts this section shows: a group fact it left out, such as one lost with
+        # Only lines this section shows: a group fact it left out, such as one lost with
         # a list, may have no label in this call at all.
-        labels = sorted(label_of_fact[fact_id] for fact_id in group & section)
+        labels = sorted(
+            label_of_line[subject, line] for line in section_lines if group.intersection(line)
+        )
         if len(labels) > 1:
             lines.append(f"Competing relationships: {', '.join(labels)}")
     return lines
