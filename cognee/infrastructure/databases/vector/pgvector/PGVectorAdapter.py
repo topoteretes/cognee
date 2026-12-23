@@ -1477,11 +1477,15 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             return []
 
         async with self.get_async_session() as session:
+            # Reading the embeddings is most of the cost of a large lookup.
+            columns = [PGVectorDataPoint.c.id, PGVectorDataPoint.c.payload]
+            if include_vector:
+                columns.append(PGVectorDataPoint.c.vector)
             results = []
             for start_index in range(0, len(data_point_ids), QUERY_BATCH_SIZE):
                 id_batch = data_point_ids[start_index : start_index + QUERY_BATCH_SIZE]
                 batch_results = await session.execute(
-                    select(PGVectorDataPoint).where(PGVectorDataPoint.c.id.in_(id_batch))
+                    select(*columns).where(PGVectorDataPoint.c.id.in_(id_batch))
                 )
                 results.extend(batch_results.all())
 

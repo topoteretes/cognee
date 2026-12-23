@@ -23,6 +23,7 @@ on the instance: last_interval, last_reason, last_anchors, last_baseline.
 """
 
 import asyncio
+from functools import partial
 
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.unified import get_unified_engine
@@ -32,7 +33,7 @@ from cognee.modules.retrieval.hybrid.chunks import chunk_collections, dlt_rows_i
 from cognee.modules.retrieval.hybrid.results import empty_hybrid_result
 from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
 from cognee.modules.retrieval.temporal_hybrid.expansion import (
-    attached_in_window,
+    eligible_chunks_in_window,
     retrieve_in_collections,
 )
 from cognee.modules.retrieval.temporal_hybrid.matching import (
@@ -43,7 +44,7 @@ from cognee.modules.retrieval.temporal_hybrid.matching import (
     to_epoch_ms,
     window_span_ms,
 )
-from cognee.modules.retrieval.utils.document_sources import name_chunk_documents
+from cognee.modules.retrieval.utils.resolved_context import user_resolution_scope
 from cognee.modules.retrieval.utils.results import result_id
 from cognee.modules.retrieval.utils.validate_queries import validate_retriever_input
 from cognee.shared.logging_utils import get_logger
@@ -124,9 +125,10 @@ class TemporalHybridRetriever(HybridRetriever):
         """Add the chunks (document chunks, DLT rows) attached to the in-window timestamps.
 
         Hybrid chose its candidates by similarity, which barely sees dates; the
-        window's own timestamps name the rest. At most ``candidate_top_k`` attached
-        chunks are added, tightest timestamp first, after hybrid's candidates so the
-        fetch's ranking stays ahead within the anchored set. Entities are left to
+        window's own timestamps name the rest. At most ``candidate_top_k`` eligible
+        chunks (in the node set, not candidates yet) are added, tightest timestamp
+        first, after hybrid's candidates so the fetch's ranking stays ahead within
+        the anchored set. Entities are left to
         the entity lane: an entity attached to a window is usually a hub with
         edges into many times ("the space race"), not an answer to the question.
         """
@@ -134,22 +136,22 @@ class TemporalHybridRetriever(HybridRetriever):
         # Tightest timestamps first: a bare year that also overlaps the window
         # must not spend the budget before the day the question names.
         timestamps = tightest_first(timestamps)
-        attached = await attached_in_window(graph, timestamps, known, self.chunks_top_k)
-        if not attached:
-            return candidates
         vector = self._unified_engine.vector
-        chunks = await retrieve_in_collections(
+        load_chunks = partial(
+            retrieve_in_collections,
             vector,
             chunk_collections(await dlt_rows_indexed(vector)),
-            attached,
-            self.node_name,
-            self.node_name_filter_operator,
+            node_name=self.node_name,
+            node_name_filter_operator=self.node_name_filter_operator,
+        )
+        chunks = await eligible_chunks_in_window(
+            graph, timestamps, known, self.chunks_top_k, load_chunks
         )
         self.last_expansion = {result_id(chunk) for chunk in chunks}
-        if self.include_references:
-            await name_chunk_documents(chunks)
+        await self._prepare_chunks(chunks)
         return candidates.extend(chunks)
 
+    @user_resolution_scope()
     async def get_retrieved_objects(self, query=None, query_batch=None) -> dict:
         if query_batch:
             raise NotImplementedError("TemporalHybridRetriever answers one query at a time")
