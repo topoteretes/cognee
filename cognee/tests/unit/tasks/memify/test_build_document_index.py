@@ -377,7 +377,7 @@ async def test_a_node_with_current_text_but_no_vector_is_embedded_again(monkeypa
     async def fake_drop_vectors(vector_engine, ids):
         dropped_vectors.extend(ids)
 
-    async def fake_persist(summaries, ctx):
+    async def fake_persist(summaries, ctx, rows_per_write=None):
         persisted.extend(summaries)
 
     monkeypatch.setattr(build_document_index_module, "get_unified_engine", fake_engine)
@@ -416,7 +416,7 @@ async def test_a_first_build_does_not_read_the_vector_collection(monkeypatch):
     async def fake_engine():
         return SimpleNamespace(graph="graph", vector=_VectorStoreThatMustNotBeRead())
 
-    async def fake_persist(summaries, ctx):
+    async def fake_persist(summaries, ctx, rows_per_write=None):
         persisted.extend(summaries)
 
     async def noop(*args, **kwargs):
@@ -579,7 +579,7 @@ async def test_a_run_stopped_between_node_write_and_embedding_heals_on_the_next_
     routing_store = _InMemoryVectorStore(DATASET_ROUTE_COLLECTION)
     killed = {"first run": True}
 
-    async def persist_graph_then_vectors(summaries, ctx):
+    async def persist_graph_then_vectors(summaries, ctx, rows_per_write=None):
         """add_data_points' order: the graph row first, then the embedded text."""
         for summary in summaries:
             graph_texts[str(summary.id)] = summary.text
