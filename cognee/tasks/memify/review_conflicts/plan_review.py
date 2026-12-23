@@ -196,7 +196,11 @@ async def plan_review(
     graph_engine = await get_graph_engine()
     dataset_node_ids = await read_dataset_node_ids(graph_engine, dataset_id)
     stored_conflicts = await read_stored_conflicts(graph_engine, dataset_id, dataset_node_ids)
-    evidence = await get_entity_evidence(UUID(dataset_id), entity_ids)
+    repair_subject_ids = stored_conflicts.collect_subject_ids_to_review()
+    # A run that names its entities reads evidence for the subjects it repairs too, so
+    # they are sized and ordered like the rest: a large one is a batch alone.
+    evidence_ids = None if entity_ids is None else {*map(str, entity_ids), *repair_subject_ids}
+    evidence = await get_entity_evidence(UUID(dataset_id), evidence_ids)
 
     moved = await _moved_entities(graph_engine, dataset_id, evidence.rows)
     if entity_ids is None:
@@ -210,7 +214,7 @@ async def plan_review(
         rows = dict(rows)
         for old, current in moved.items():
             rows[current] = rows.get(current, 0) + rows.pop(old)
-    selected |= stored_conflicts.collect_subject_ids_to_review()
+    selected |= repair_subject_ids
     if dataset_node_ids is not None:
         selected &= dataset_node_ids
 

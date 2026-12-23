@@ -148,6 +148,26 @@ async def test_given_entities_are_planned_with_the_subjects_of_conflicts_to_repa
 
 
 @pytest.mark.asyncio
+async def test_a_subject_to_repair_is_sized_and_ordered_by_its_evidence(setup, monkeypatch):
+    graph, evidence = setup.graph, setup.evidence
+    acme, alice, hub, partner = [graph.node(name) for name in ("Acme", "Alice", "Hub", "Partner")]
+    chunk = graph.node("source", "DocumentChunk")
+    evidence.rows.update({acme: 2, alice: 1, hub: 500, partner: 1})
+    link(evidence, hub, partner)
+    conflict(graph, setup.dataset_id, hub, [alice], [chunk], write_pending=True)
+    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 10)
+
+    # The run names three entities; the hub joins it only as the subject of a repair.
+    plan = await plan_review.plan_review([{}], entity_ids=[acme, alice, partner], ctx=setup.ctx)
+
+    # More rows name the hub than a batch holds, so it is a batch alone.
+    assert plan.batches[plan.batch_of[hub]].entity_ids == [hub]
+    # The claim that links it to an entity of the run keeps the two next to each other.
+    ordered = [entity_id for batch in plan.batches for entity_id in batch.entity_ids]
+    assert abs(ordered.index(hub) - ordered.index(partner)) == 1
+
+
+@pytest.mark.asyncio
 async def test_conflicts_of_deleted_subjects_go_to_the_first_batch_even_with_nothing_to_review(
     setup,
 ):
