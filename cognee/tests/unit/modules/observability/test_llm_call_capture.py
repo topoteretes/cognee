@@ -494,3 +494,25 @@ def test_a_full_scrub_backlog_warns_at_most_once_a_minute(capture_env, monkeypat
     assert len(warnings) == 2
     assert "1 calls recorded as metadata only" in warnings[0]
     assert "2 calls recorded as metadata only" in warnings[1]
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "DE89 3704 0044 0532 0130 00",
+        "GB82WEST12345698765432",
+        "RSSMRA85T10A562S",
+        "12345678Z",
+        "X1234567L",
+    ],
+)
+def test_ibans_and_european_national_ids_are_replaced(identifier):
+    scrubbed = llm_calls.scrub_llm_call_content(
+        "Extract the account.",
+        f"Pay to {identifier} by Friday.",
+        json.dumps({"account": identifier, "invoices": 42}),
+    )
+
+    assert scrubbed["text_input"] == "Pay to [PII_1] by Friday."
+    assert json.loads(scrubbed["output"]) == {"account": "[PII_1]", "invoices": 42}

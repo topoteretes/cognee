@@ -25,6 +25,10 @@ _ENTITIES = (
     "US_SSN",
     "URL",
     "IP_ADDRESS",
+    "IBAN_CODE",
+    "IT_FISCAL_CODE",
+    "ES_NIF",
+    "ES_NIE",
 )
 
 
@@ -37,7 +41,11 @@ def _get_scrubber() -> tuple[AnalyzerEngine, Faker, frozenset[str]]:
     from presidio_analyzer.predefined_recognizers import (
         CreditCardRecognizer,
         EmailRecognizer,
+        EsNieRecognizer,
+        EsNifRecognizer,
+        IbanRecognizer,
         IpRecognizer,
+        ItFiscalCodeRecognizer,
         PhoneRecognizer,
         UrlRecognizer,
         UsSsnRecognizer,
@@ -61,6 +69,11 @@ def _get_scrubber() -> tuple[AnalyzerEngine, Faker, frozenset[str]]:
             PhoneRecognizer(),
             UrlRecognizer(),
             UsSsnRecognizer(),
+            # Checksummed ids that contain letters, so ordinary numbers never match.
+            IbanRecognizer(),
+            ItFiscalCodeRecognizer(supported_language="en"),
+            EsNifRecognizer(supported_language="en"),
+            EsNieRecognizer(supported_language="en"),
         ],
     )
     registry.add_nlp_recognizer(engine)

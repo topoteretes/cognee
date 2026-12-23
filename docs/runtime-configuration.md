@@ -229,9 +229,9 @@ for a large extraction call; while 1000 calls wait to be scrubbed, new calls are
 metadata only, with a warning at most once a minute that counts them.
 
 Detection uses English names and a set of identifier patterns (emails, phone numbers, credit
-cards, US social security numbers, URLs, IP addresses) and can miss personal data. Locations
-are not detected, so street addresses pass through, and neither are IBANs or national ids
-other than US social security numbers. Leak rates measured for the scrubber cover names only.
+cards, URLs, IP addresses, IBANs, US social security numbers, Italian fiscal codes, Spanish NIF
+and NIE numbers) and can miss personal data. Locations are not detected, so street addresses
+pass through, and neither are other national ids. Leak rates measured for the scrubber cover names only.
 
 #### Embedding request timeouts
 
