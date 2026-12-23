@@ -757,6 +757,13 @@ async def remember(
                 text="Error: provide `data` or `filename` + `content_base64`.",
             )
         ]
+    if content_base64 and not (filename or "").strip():
+        return [
+            types.TextContent(
+                type="text",
+                text="Error: `content_base64` requires `filename`.",
+            )
+        ]
     if content_base64 and session_id:
         return [
             types.TextContent(
