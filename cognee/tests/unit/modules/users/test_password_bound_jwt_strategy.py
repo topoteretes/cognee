@@ -13,7 +13,6 @@ from uuid import uuid4
 
 import jwt
 import pytest
-from fastapi_users import exceptions
 from fastapi_users.jwt import generate_jwt
 
 from cognee.modules.users.authentication.api_bearer import APIJWTStrategy
@@ -30,15 +29,23 @@ def _user(hashed_password="hash-v1"):
     return SimpleNamespace(id=uuid4(), hashed_password=hashed_password)
 
 
+# The users in the database, by id. read_token loads a token's user with _load_user.
+_STORED_USERS = {}
+
+
+@pytest.fixture(autouse=True)
+def _stored_users(monkeypatch):
+    _STORED_USERS.clear()
+    monkeypatch.setattr(
+        "cognee.modules.users.authentication.password_bound_jwt_strategy._load_user",
+        AsyncMock(side_effect=_STORED_USERS.get),
+    )
+
+
 def _manager(user):
-    """A user manager that resolves exactly ``user`` and nothing else."""
-
-    async def get(user_id):
-        if user_id != user.id:
-            raise exceptions.UserNotExists()
-        return user
-
-    return SimpleNamespace(get=AsyncMock(side_effect=get), parse_id=lambda value: value)
+    """A user manager for a database that holds exactly ``user``."""
+    _STORED_USERS[user.id] = user
+    return SimpleNamespace(parse_id=lambda value: value)
 
 
 def _manager_by_str(user):
