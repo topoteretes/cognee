@@ -38,5 +38,6 @@ async def commit_after_indexing(path) -> None:
 
     question = {"name": "snapshot_receipt", "arguments": {"output_mode": "full"}}
     answer = await enola_serve._send_rpc_message(record, "tools/call", question)
+    assert answer is not None
     text = answer["result"]["content"][0]["text"]
     assert "Snapshot may be stale" in text.split("\n", 1)[0], "enola gives no notice: " + text[:200]
