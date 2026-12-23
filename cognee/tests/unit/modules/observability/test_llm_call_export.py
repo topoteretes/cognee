@@ -163,6 +163,34 @@ def test_exit_delivers_the_records_that_were_already_scrubbed(receiver):
     assert delivered == list(range(len(delivered)))
 
 
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_scrubbing_still_works_in_the_exit_hook_of_the_writer():
+    script = dedent("""
+        import atexit
+
+        @atexit.register
+        def scrub_at_exit():
+            import numpy
+            from blis.py import gemm
+
+            gemm(numpy.ones((64, 64), dtype="f"), numpy.ones((64, 64), dtype="f"))
+            print("scrubbed at exit")
+
+        import spacy
+        from cognee.modules.observability.llm_calls.scrubber import _get_scrubber
+
+        spacy.load = lambda _: spacy.blank("en")
+        _get_scrubber()
+    """)
+
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=False
+    )
+
+    assert result.returncode == 0, result.stderr[-500:]
+    assert "scrubbed at exit" in result.stdout
+
+
 @pytest.mark.parametrize("status", [408, 429, 503])
 def test_a_temporary_failure_is_retried_with_the_same_batch(receiver, make_writer, status):
     receiver.statuses = [status, 204]
