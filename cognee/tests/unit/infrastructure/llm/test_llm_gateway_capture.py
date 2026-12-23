@@ -1,9 +1,12 @@
 import asyncio
 import json
+import re
+import subprocess
 import sys
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from textwrap import dedent
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -23,7 +26,7 @@ from cognee.modules.observability.llm_calls import (
     flush_llm_call_capture,
     get_llm_call_capture_config,
 )
-from cognee.shared.data_models import KnowledgeGraph
+from cognee.shared.data_models import Edge, KnowledgeGraph, Node
 
 llm_gateway_module = sys.modules["cognee.infrastructure.llm.LLMGateway"]
 
@@ -121,16 +124,13 @@ def capture_receiver(request):
             thread.join()
 
 
-@pytest.fixture(scope="module")
-def initialized_scrubber():
-    """Load the real detectors before measuring delivery or file flush."""
-    llm_calls.scrub_llm_call_content("", "", None)
-
-
-@pytest.mark.usefixtures("initialized_scrubber")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_content", [False, True])
-async def test_gateway_exports_schema_v2(gateway, capture_receiver, monkeypatch, include_content):
+async def test_gateway_exports_schema_v2(
+    gateway, capture_receiver, monkeypatch, request, include_content
+):
+    if include_content:
+        request.getfixturevalue("presidio_spacy_model")
     url, requests, received, release, first_response_sent = capture_receiver
     monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
     monkeypatch.delenv("ENV", raising=False)
@@ -340,11 +340,12 @@ def _records(directory):
     ]
 
 
-@pytest.mark.usefixtures("initialized_scrubber")
 @pytest.mark.asyncio
 async def test_a_call_through_the_gateway_is_recorded(gateway):
     answer = _with_usage(Person(name="Marie Curie"), prompt_tokens=31, completion_tokens=7)
-    directory = gateway(FakeClient(result=answer), ENABLED="true", INCLUDE_CONTENT="true")
+    directory = gateway(
+        FakeClient(result=answer), ENABLED="true", INCLUDE_CONTENT="true", SCRUB_CONTENT="false"
+    )
 
     with pipeline_stage("extraction"):
         result = await LLMGateway.acreate_structured_output(
@@ -365,10 +366,44 @@ async def test_a_call_through_the_gateway_is_recorded(gateway):
     assert record["duration_ms"] >= 0
 
 
-@pytest.mark.usefixtures("initialized_scrubber")
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("presidio_spacy_model")
+async def test_a_captured_knowledge_graph_keeps_no_name_in_its_ids(gateway):
+    graph = KnowledgeGraph(
+        nodes=[
+            Node(id="john_smith", name="John Smith", type="Person", description="An engineer."),
+            Node(id="jane_doe", name="Jane Doe", type="Person", description="Smith's manager."),
+        ],
+        edges=[
+            Edge(
+                source_node_id="john_smith",
+                target_node_id="jane_doe",
+                relationship_name="reports_to",
+            )
+        ],
+    )
+    directory = gateway(FakeClient(result=graph), ENABLED="true", INCLUDE_CONTENT="true")
+
+    result = await LLMGateway.acreate_structured_output(
+        "John Smith reports to Jane Doe.", "Extract a knowledge graph.", KnowledgeGraph
+    )
+
+    assert result is graph
+    [record] = _records(directory)
+    assert record["content_scrubbed"] is True
+    captured = json.dumps(record).casefold()
+    for source in ("john", "smith", "jane", "doe"):
+        assert not re.search(rf"(?<![^\W_]){source}(?![^\W_])", captured)
+    output = KnowledgeGraph.model_validate_json(record["output"])
+    assert [edge.source_node_id for edge in output.edges] == [output.nodes[0].id]
+    assert [edge.target_node_id for edge in output.edges] == [output.nodes[1].id]
+
+
 @pytest.mark.asyncio
 async def test_a_plain_text_call_is_recorded_with_its_text(gateway):
-    directory = gateway(FakeClient(result="OK"), ENABLED="true", INCLUDE_CONTENT="true")
+    directory = gateway(
+        FakeClient(result="OK"), ENABLED="true", INCLUDE_CONTENT="true", SCRUB_CONTENT="false"
+    )
 
     await LLMGateway.acreate_structured_output("Say OK.", "Reply with one word.", str)
 
@@ -480,32 +515,38 @@ async def test_a_capture_failure_never_replaces_the_cancellation(gateway, monkey
 
 
 class Contact(BaseModel):
+    name: str
     email: str
     details: dict[str, list[str | int | bool | None]]
 
 
-@pytest.mark.usefixtures("initialized_scrubber")
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("presidio_spacy_model")
 @pytest.mark.parametrize("capture_receiver", [(204, 204)], indirect=True)
 @pytest.mark.parametrize("sink", ["file", "proxy"])
 async def test_local_gateway_captures_scrubbed_content(
     gateway, capture_receiver, monkeypatch, sink
 ):
+    name = "John Smith"
+    second_name = "Jane Doe"
     email = "casey.sample@example.com"
     second_email = "avery.sample@example.com"
     phone = "+1 202-555-0148"
     card = 4111111111111111
-    contact = {"email": email, "details": {email: [phone, card, 7, True, None]}}
-    system_prompt = f"Summarize the contact {email}."
-    text_input = '{"email":"casey.sample\\u0040example.com","phone":"+1 202-555-0148"}'
-    second_prompt = system_prompt.replace(email, second_email)
-    second_input = text_input.replace("casey", "avery")
+    contact = {"name": name, "email": email, "details": {email: [phone, card, 7, True, None]}}
+    system_prompt = f"Summarize the contact {name} at {email}."
+    text_input = (
+        '{"name":"John Smith","email":"casey.sample\\u0040example.com","phone":"+1 202-555-0148"}'
+    )
+    second_prompt = system_prompt.replace(email, second_email).replace(name, second_name)
+    second_input = text_input.replace("casey", "avery").replace(name, second_name)
+    plain_answer = f"{second_name} {second_email} {phone}"
     requests = []
 
     async def chat_completions(request):
         body = await request.json()
         requests.append(body["messages"])
-        content = json.dumps(contact) if body.get("response_format") else f"{second_email} {phone}"
+        content = json.dumps(contact) if body.get("response_format") else plain_answer
         return web.json_response(
             {
                 "id": "chatcmpl-local",
@@ -554,7 +595,7 @@ async def test_local_gateway_captures_scrubbed_content(
         await runner.cleanup()
 
     assert result.model_dump() == contact
-    assert plain == f"{second_email} {phone}"
+    assert plain == plain_answer
     assert len(requests) == 2
     for messages, prompt, original_input in zip(
         requests, (system_prompt, second_prompt), (text_input, second_input), strict=True
@@ -570,21 +611,27 @@ async def test_local_gateway_captures_scrubbed_content(
         ]
     else:
         structured, text = _records(directory)
-    for record in (structured, text):
+    for record, prompt in ((structured, system_prompt), (text, second_prompt)):
         assert record["content_included"] is True
         assert record["content_scrubbed"] is True
-        assert record["system_prompt_chars"] == len(system_prompt)
+        assert record["system_prompt_chars"] == len(prompt)
         stored = json.dumps(record)
-        for sensitive in (email, second_email, phone, str(card), "casey.sample", "avery.sample"):
+        for sensitive in (name, second_name, email, second_email, phone, str(card)):
             assert sensitive not in stored
-        assert record["system_prompt"] == "Summarize the contact [PII_1]."
-        assert json.loads(record["text_input"]) == {"email": "[PII_1]", "phone": "[PII_2]"}
+        pseudonym = json.loads(record["text_input"])["name"]
+        assert record["system_prompt"] == f"Summarize the contact {pseudonym} at [PII_1]."
+        assert json.loads(record["text_input"]) == {
+            "name": pseudonym,
+            "email": "[PII_1]",
+            "phone": "[PII_2]",
+        }
     assert json.loads(structured["output"]) == {
+        "name": json.loads(structured["text_input"])["name"],
         "email": "[PII_1]",
         "details": {"[PII_1]": ["[PII_2]", "[PII_3]", 7, True, None]},
     }
     assert (structured["tokens_in"], structured["tokens_out"]) == (10, 15)
-    assert text["output"] == "[PII_1] [PII_2]"
+    assert text["output"] == f"{json.loads(text['text_input'])['name']} [PII_1] [PII_2]"
 
 
 @pytest.mark.asyncio
@@ -647,3 +694,77 @@ async def test_scrubber_failure_keeps_original_provider_error_and_omits_content(
     assert record["system_prompt_chars"] == len(raw)
     assert "recording metadata only" in caplog.text
     assert raw not in caplog.text
+
+
+def test_sdk_startup_does_not_import_scrubbing_dependencies(monkeypatch):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent("""
+                import sys
+
+                for name in ("faker", "presidio_analyzer", "spacy"):
+                    sys.modules[name] = None
+
+                import cognee
+                from cognee.infrastructure.llm.LLMGateway import LLMGateway
+            """),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=45,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("presidio_spacy_model")
+@pytest.mark.parametrize("dependency", ["faker", "presidio_analyzer", "spacy"])
+async def test_missing_scrubber_dependency_keeps_gateway_and_writer_running(
+    gateway, monkeypatch, caplog, dependency
+):
+    raw = "john.smith@example.com"
+    directory = gateway(FakeClient(result=raw), ENABLED="true", INCLUDE_CONTENT="true")
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setitem(sys.modules, dependency, None)
+        assert await LLMGateway.acreate_structured_output(raw, raw, str) == raw
+        [failed] = _records(directory)
+
+    assert await LLMGateway.acreate_structured_output(raw, raw, str) == raw
+    _, recovered = _records(directory)
+
+    assert failed["status"] == "ok"
+    assert failed["content_included"] is False
+    assert all(failed[field] is None for field in ("system_prompt", "text_input", "output"))
+    assert raw not in json.dumps(failed)
+    assert raw not in caplog.text
+    assert "recording metadata only" in caplog.text
+    assert recovered["content_scrubbed"] is True
+    assert recovered["system_prompt"] == recovered["text_input"] == recovered["output"] == "[PII_1]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("presidio_spacy_model")
+async def test_missing_spacy_model_omits_content_without_downloading(gateway, monkeypatch):
+    import spacy
+
+    def missing_model(_):
+        raise OSError("spaCy model missing")
+
+    downloads = []
+    monkeypatch.setattr(spacy, "load", missing_model)
+    monkeypatch.setattr(spacy.cli, "download", downloads.append)
+    raw = "john.smith@example.com"
+    directory = gateway(FakeClient(result=raw), ENABLED="true", INCLUDE_CONTENT="true")
+
+    assert await LLMGateway.acreate_structured_output(raw, raw, str) == raw
+
+    [record] = _records(directory)
+    assert record["status"] == "ok"
+    assert record["content_included"] is False
+    assert raw not in json.dumps(record)
+    assert not downloads

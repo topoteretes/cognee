@@ -15,7 +15,7 @@ To also export LLM call records to a local capture receiver, set these variables
 The receiver should accept POST /capture and acknowledge the batch with a 2xx.
 Proxy mode sends schema-v2 metadata by default. Set LLM_CALL_CAPTURE_INCLUDE_CONTENT=true
 to include the scrubbed system prompt, input, and output together for each call. The
-proxy path always applies pattern-based scrubbing when including content. If scrubbing
+proxy path always scrubs included content, which needs the capture-scrub extra. If scrubbing
 fails, it sends the metadata with null content fields.
 Capture uses local JSONL by default. Proxy mode needs no capture directory.
 It follows TELEMETRY_DISABLED and the ENV=test/dev guard used by product telemetry.

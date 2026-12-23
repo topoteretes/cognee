@@ -15,6 +15,7 @@ from cognee.shared.telemetry_sender import BATCH_SIZE
 
 from .config import proxy_capture_disabled
 from .record import SCHEMA_VERSION, LLMCallRecord
+from .writer import ScrubBacklog
 
 logger = get_logger("llm_call_capture")
 _STOP = object()
@@ -48,7 +49,8 @@ _CAPTURE_FIELDS = {
 }
 
 
-def _proxy_record(record: LLMCallRecord) -> dict[str, Any]:
+def proxy_record(record: LLMCallRecord) -> dict[str, Any]:
+    """The fields ``/capture`` accepts, refusing text that was not scrubbed."""
     if record.schema_version != SCHEMA_VERSION:
         raise ValueError("Unsupported LLM call capture schema version")
     if not (record.content_included and record.content_scrubbed) and any(
@@ -69,12 +71,21 @@ class ProxyWriter:
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._closing = threading.Event()
         self._failed = False
+        self._backlog = ScrubBacklog()
         self._thread = threading.Thread(target=self._run, name="cognee-llm-call-proxy", daemon=True)
         self._thread.start()
         atexit.register(self.close)
 
-    def put(self, render: Callable[[], LLMCallRecord]) -> None:
-        self._queue.put(render)
+    def put(self, item: dict[str, Any] | Callable[[], dict[str, Any]]) -> None:
+        self._queue.put(item)
+
+    def put_deferred(self, render: Callable[[], dict[str, Any]]) -> bool:
+        """Queue a record rendered on the writer thread. False while the scrub backlog is full."""
+        deferred = self._backlog.reserve(render)
+        if deferred is None:
+            return False
+        self.put(deferred)
+        return True
 
     def flush(self, timeout: float = 5.0) -> bool:
         """Wait for queued batches. Return False on timeout or a terminal delivery failure."""
@@ -91,6 +102,7 @@ class ProxyWriter:
             self._thread.join(timeout)
             if self._thread.is_alive():
                 logger.warning("LLM call capture proxy shutdown timed out with delivery pending")
+            self._backlog.log_rejected()
 
     def _run(self) -> None:
         with httpx.Client(timeout=self._request_timeout) as client:
@@ -102,10 +114,10 @@ class ProxyWriter:
                     continue
                 batch: list[dict[str, Any]] = []
                 for _ in range(BATCH_SIZE):
-                    if not callable(item):
+                    if not (isinstance(item, dict) or callable(item)):
                         break
                     try:
-                        batch.append(_proxy_record(item()))
+                        batch.append(item() if callable(item) else item)
                     except Exception as error:
                         self._failed = True
                         logger.warning(

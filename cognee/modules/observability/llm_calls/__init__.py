@@ -45,7 +45,7 @@ from .config import (
     get_llm_call_capture_config,
     proxy_capture_disabled,
 )
-from .proxy_writer import ProxyWriter
+from .proxy_writer import ProxyWriter, proxy_record
 from .record import SCHEMA_VERSION, LLMCallRecord, build_llm_call_record
 from .scrubber import scrub_llm_call_content
 from .writer import JsonlWriter
@@ -165,11 +165,10 @@ def capture_llm_call(
         caller = current_caller.get()
         run_id = get_parent_run_id()
         chunk_id = current_chunk_id.get()
-        include_content = config.include_content
-        scrub_content = include_content and (proxy or config.scrub_content)
+        output_text = _as_text(output)
+        serialize = proxy_record if proxy else _record_json
 
-        def render_record() -> LLMCallRecord:
-            output_text = _as_text(output)
+        def render_record(include_content: bool, scrub_content: bool) -> str | dict[str, Any]:
             record = build_llm_call_record(
                 include_content=include_content and not scrub_content,
                 system_prompt=system_prompt,
@@ -200,15 +199,15 @@ def capture_llm_call(
                         "LLM call content scrubbing failed, recording metadata only",
                         exc_info=(RuntimeError, RuntimeError(type(error).__name__), None),
                     )
-            return record
+            return serialize(record)
 
         writer = _get_writer(config)
-        if isinstance(writer, ProxyWriter):
-            writer.put(render_record)
-        elif scrub_content:
-            writer.put(lambda: _record_json(render_record()))
+        if config.include_content and (proxy or config.scrub_content):
+            # Scrubbing is slow, so it runs on the writer thread; a full backlog gets metadata only.
+            if not writer.put_deferred(lambda: render_record(True, True)):
+                writer.put(render_record(False, False))
         else:
-            writer.put(_record_json(render_record()))
+            writer.put(render_record(config.include_content, False))
     except Exception as error:
         logger.warning(
             "LLM call capture failed, the call itself is unaffected",

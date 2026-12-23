@@ -67,7 +67,7 @@ class _Stage:
         self.cognified: list = []
         self.cognify_error: Exception | None = None
 
-        async def fake_rows(dataset_id):
+        async def fake_rows(dataset_id, file=None):
             return list(self.rows)
 
         async def fake_statement(row):

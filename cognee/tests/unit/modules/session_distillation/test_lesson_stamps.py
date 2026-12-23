@@ -26,32 +26,19 @@ from cognee.modules.session_distillation.lesson_stamps import (
     stamp_statuses,
 )
 from cognee.tasks.code_graph import enola_serve
-from cognee.tasks.code_graph.enola import EnolaNotInstalledError, find_enola_binary
+from cognee.tests.utils.enola import is_enola_installed
 
 storage_module = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
 
 LESSON = "Call `send_batch` in queue.py once per upload, because it retries on its own."
 
 
-def _is_enola_installed() -> bool:
-    try:
-        find_enola_binary()
-        return True
-    except EnolaNotInstalledError:
-        return False
-
-
-pytestmark = pytest.mark.skipif(not _is_enola_installed(), reason="enola binary is not installed")
+pytestmark = pytest.mark.skipif(not is_enola_installed(), reason="enola binary is not installed")
 
 
 @pytest_asyncio.fixture
-async def repo(monkeypatch, tmp_path):
+async def repo(enola_serve_sandbox, monkeypatch, tmp_path):
     """A repository with ``send_batch`` in ``queue.py``, in a server that reads local paths."""
-    monkeypatch.setattr(get_base_config(), "system_root_directory", str(tmp_path / "system"))
-    # enola takes the home folder from HOME, and on Windows from USERPROFILE.
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
-    monkeypatch.setattr(storage_module.settings, "accept_local_file_path", True)
     monkeypatch.delenv(ALLOWED_LOCAL_FILE_ROOTS_ENV, raising=False)
 
     # enola stores each checkout under its real path, and tmp_path can lie behind a symlink.
@@ -62,7 +49,6 @@ async def repo(monkeypatch, tmp_path):
     )
     (path / "README.md").write_text("# Shop\n\nA small shop.\n")
     yield path
-    await enola_serve.stop()
 
 
 async def _refresh(repo) -> None:

@@ -378,6 +378,12 @@ project's lessons and open to-do items in one answer:
 - `file` returns only the lessons with a stamp on that file (its path in the repository),
   and `limit` at most that many lessons, after ordering. Every option is off by default;
   `projects`, `onlyUnstampedFromOtherProjects` and `maxDistance` need a `query`;
+- `stampedFiles` names the files that have a stamp of at least one lesson of the project
+  (of a failed lesson only with `includeFailed`), each its path in the repository, sorted
+  and not cut by `limit` or narrowed by a `query`. A `file` request returns a lesson only
+  for these files, so a client that has the list asks for no other file. A `file` request
+  selects the lessons stamped on that file in the database and reads nothing else: its
+  answer has no `stampedFiles` and an empty `todoItems`;
 - `origin` is `session` for a lesson learned in a session and `markdown` for a first
   lesson, so a client can label or leave out the repository's own text;
 - each lesson has the `projectNodeSets` of its project, so a lesson of another project

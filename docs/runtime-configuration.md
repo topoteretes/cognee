@@ -206,12 +206,6 @@ EMBEDDING_RATE_LIMIT_INTERVAL=60  # Interval in seconds
 ```
 `EMBEDDING_MAX_CONCURRENT_REQUESTS` is one cap for every embedding call in the process (indexing, vector migrations, query embeddings). Indexing write batches admitted at once follow the cap, as many as request slots, so a slow vector store holds back embedding; with the cap at 0 they are bounded by half of the memory free to the process (the machine's, or a container's remaining limit when smaller), so set 0 only on a machine with ample resources. Unless set, the cap comes from the provider, never from `EMBEDDING_ENDPOINT`, and its values from a benchmark (`cognee/tests/performance/embedding_concurrency_benchmark.py`). Hosted APIs get 128: against OpenAI (`text-embedding-3-large`) throughput was flat from 32 requests in flight up to no cap, and 128 was as fast as no cap with calls three times shorter (1.6 s against 4.7 s) and the event loop far less blocked, which matters when query embeddings or API requests share the process with a large ingestion. `openai_compatible` gets 16: TEI on an NVIDIA L4 ran at full speed with 16 requests of 32 texts, exactly its default queue limit of 512 texts, and from 32 it answered 429, which throttled the run four to six times slower. Set `EMBEDDING_PROVIDER=openai_compatible` for a self-hosted server so it gets this cap, and raise the cap if your server queues more. Ollama, LM Studio and fastembed get 4: Ollama with `nomic-embed-text` on a 14-core CPU served about 950 texts a minute at any cap from 1 to 64. The local cap of 4 covers Ollama's default of one request at a time (`OLLAMA_NUM_PARALLEL=1`) and LM Studio's default of 4 parallel requests (Max Concurrent Predictions); if you raise either, raise `EMBEDDING_MAX_CONCURRENT_REQUESTS` to match. Each request carries up to `EMBEDDING_BATCH_SIZE` (32) texts, so the cap × 32 texts must embed within the 60 s request timeout: at 4, Ollama has 128 texts queued at most, about 18 s at 7 texts/s, while 16 failed with timeouts. Set both values to what your provider or machine sustains. The throttled rate of 60 requests a minute fits the lowest paid tiers of OpenAI, Azure OpenAI and Gemini (1M tokens a minute, about 100 requests of 32 chunks); with a known, smaller quota set `EMBEDDING_RATE_LIMIT_REQUESTS` to it.
 
-#### Embedding request timeouts
-
-LiteLLM and OpenAI-compatible embeddings wait up to 600 seconds for a free connection. That wait has its own timeout, so a request that waited long is still sent with its full read timeout. On HTTP transports that support separate timeouts, `EMBEDDING_ATTEMPT_TIMEOUT` sets the connect, write and read timeouts in seconds (default `60`, finite and positive). Increase it for a slow self-hosted endpoint.
-
-For OpenAI, Azure OpenAI and LiteLLM proxy requests, an endpoint that accepts connections but sends no data gets three attempts in about 187 seconds at the defaults, excluding queueing and connection setup. Some adapters apply their own timeouts. For example, LiteLLM 1.105 uses 300 seconds for Gemini batch embeddings. Transient errors are retried until at least three attempts and 128 seconds have elapsed. Authentication and budget errors fail immediately.
-
 #### Local LLM call capture
 
 Set `LLM_CALL_CAPTURE_ENABLED=true` to write local JSONL records to
@@ -220,14 +214,31 @@ Capture defaults to metadata only. Set `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true` t
 scrubbed prompts, inputs, and outputs. Set `LLM_CALL_CAPTURE_SCRUB_CONTENT=false` to store
 included content as raw text.
 
-The writer runs Scrubadub offline and reuses a placeholder for each exact detected value
-within one call. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
+Scrubbing needs the `capture-scrub` extra (`pip install "cognee[capture-scrub]"`) and the local
+English name detection model (`python -m spacy download en_core_web_sm`); the root Docker image
+includes both. The writer uses Presidio and that model offline.
+Faker gives a detected name a consistent alias within a call, and other detected identifiers
+get placeholders. Each detected value is replaced wherever it appears in the call's prompt,
+input, and output, in any letter case, including ids such as `first_last`. A name's single
+words are replaced only when capitalized or in capitals, and never when they are common or
+calendar words, so June Brown's alias leaves "June 2026" and "brown paper" alone; a lowercase
+lone surname can therefore remain. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
 and detected numeric identifiers become placeholder strings. The prompt hash and character
-counts describe the original content. If scrubbing fails, capture writes only metadata.
+counts describe the original content. If the model is missing or scrubbing fails, capture
+writes only metadata. Scrubbing runs on the writer thread and takes up to about two seconds
+for a large extraction call; while 1000 calls wait to be scrubbed, new calls are recorded as
+metadata only, with a warning at most once a minute that counts them.
 
-Scrubadub uses pattern-based detection with US English defaults. Free-form names and
-addresses may remain. The setting affects the local capture copy. LLM requests and
-responses continue to use the original content.
+Detection uses English names and a set of identifier patterns (emails, phone numbers, credit
+cards, URLs, IP addresses, IBANs, US social security numbers, Italian fiscal codes, Spanish NIF
+and NIE numbers) and can miss personal data. Locations are not detected, so street addresses
+pass through, and neither are other national ids. Leak rates measured for the scrubber cover names only.
+
+#### Embedding request timeouts
+
+LiteLLM and OpenAI-compatible embeddings wait up to 600 seconds for a free connection. That wait has its own timeout, so a request that waited long is still sent with its full read timeout. On HTTP transports that support separate timeouts, `EMBEDDING_ATTEMPT_TIMEOUT` sets the connect, write and read timeouts in seconds (default `60`, finite and positive). Increase it for a slow self-hosted endpoint.
+
+For OpenAI, Azure OpenAI and LiteLLM proxy requests, an endpoint that accepts connections but sends no data gets three attempts in about 187 seconds at the defaults, excluding queueing and connection setup. Some adapters apply their own timeouts. For example, LiteLLM 1.105 uses 300 seconds for Gemini batch embeddings. Transient errors are retried until at least three attempts and 128 seconds have elapsed. Authentication and budget errors fail immediately.
 
 #### Proxy LLM call capture
 

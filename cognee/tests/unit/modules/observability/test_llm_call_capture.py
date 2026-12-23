@@ -1,5 +1,7 @@
 import asyncio
 import json
+import re
+import socket
 import threading
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -28,7 +30,7 @@ def capture_env(monkeypatch, tmp_path):
     """Capture configured through the environment, with a fresh config and writer per test."""
 
     def configure(**env):
-        for key in ("ENABLED", "INCLUDE_CONTENT", "SCRUB_CONTENT", "DIRECTORY"):
+        for key in ("ENABLED", "INCLUDE_CONTENT", "SCRUB_CONTENT", "DIRECTORY", "SINK"):
             monkeypatch.delenv(f"LLM_CALL_CAPTURE_{key}", raising=False)
         for key, value in env.items():
             monkeypatch.setenv(f"LLM_CALL_CAPTURE_{key}", value)
@@ -134,6 +136,7 @@ def test_stage_and_run_come_from_the_current_context(capture_env):
     assert second["run_id"] is None
 
 
+@pytest.mark.usefixtures("presidio_spacy_model")
 def test_chunk_id_comes_from_the_enclosing_chunk_scope(capture_env):
     directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
     first_chunk, second_chunk = uuid4(), uuid4()
@@ -342,18 +345,177 @@ def test_metadata_only_capture_skips_the_scrubber(capture_env, monkeypatch):
     assert "content_scrubbed" not in record
 
 
-def test_serialization_failure_does_not_discard_later_records(capture_env):
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_a_scrub_failure_does_not_discard_later_records(capture_env, monkeypatch):
     directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
+    real_scrub = llm_calls.scrub_llm_call_content
+    calls = []
 
-    class BrokenOutput:
-        def __str__(self):
+    def scrub_failing_first(*args):
+        calls.append(args)
+        if len(calls) == 1:
             raise RuntimeError("casey.sample@example.com")
+        return real_scrub(*args)
 
-    _capture(output=BrokenOutput())
+    monkeypatch.setattr(llm_calls, "scrub_llm_call_content", scrub_failing_first)
+    _capture()
     _capture()
 
-    assert flush_llm_call_capture() is False
-    [path] = directory.glob("llm_calls-*.jsonl")
-    [line] = path.read_text().splitlines()
-    assert json.loads(line)["content_scrubbed"] is True
-    assert "casey.sample" not in line
+    first, second = _records(directory)
+    assert first["content_included"] is False and first["text_input"] is None
+    assert second["content_scrubbed"] is True
+    assert "casey.sample" not in json.dumps([first, second])
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_output_is_recorded_as_it_was_when_the_call_returned(capture_env):
+    from pydantic import BaseModel
+
+    class Answer(BaseModel):
+        text: str
+
+    directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
+    answer = Answer(text="polonium")
+    release = threading.Event()
+    llm_calls._get_writer(get_llm_call_capture_config()).put_deferred(
+        lambda: release.wait(5) and "{}"
+    )
+
+    _capture(output=answer)
+    answer.text = "changed by the caller"
+    release.set()
+
+    [_, record] = _records(directory)
+    assert json.loads(record["output"]) == {"text": "polonium"}
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_a_full_scrub_backlog_records_metadata_only(capture_env, monkeypatch):
+    monkeypatch.setattr(writer_module, "MAX_DEFERRED_RECORDS", 2)
+    directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
+    release = threading.Event()
+    writer = llm_calls._get_writer(get_llm_call_capture_config())
+    assert writer.put_deferred(lambda: release.wait(5) and "{}")
+
+    for _ in range(3):
+        _capture()
+    release.set()
+
+    _blocker, scrubbed, *metadata_only = _records(directory)
+    assert scrubbed["content_scrubbed"] is True
+    assert len(metadata_only) == 2
+    assert all(record["content_included"] is False for record in metadata_only)
+    assert all(record["text_input"] is None for record in metadata_only)
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_presidio_and_faker_scrub_without_network(monkeypatch):
+    def block_network(*args, **kwargs):
+        pytest.fail("PII scrubbing attempted a network connection")
+
+    monkeypatch.setattr(socket, "getaddrinfo", block_network)
+    monkeypatch.setattr(socket.socket, "connect", block_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", block_network)
+    source = "John Smith"
+    email = "john.smith@example.com"
+
+    scrubbed = llm_calls.scrub_llm_call_content(
+        f"Contact {source} at {email}.",
+        json.dumps({"name": source, "email": email}),
+        f"{source} wrote from {email}.",
+    )
+
+    captured_input = json.loads(scrubbed["text_input"])
+    alias = captured_input["name"]
+    assert alias != source
+    assert captured_input["email"] == "[PII_1]"
+    assert scrubbed["system_prompt"] == f"Contact {alias} at [PII_1]."
+    assert scrubbed["output"] == f"{alias} wrote from [PII_1]."
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_a_detected_name_is_replaced_wherever_it_appears_in_the_call():
+    graph = {
+        "nodes": [{"id": "john_smith", "name": "John Smith"}, {"id": "jane-doe", "name": "Jane"}],
+        "edges": [{"source_node_id": "john_smith", "target_node_id": "jane-doe"}],
+    }
+
+    scrubbed = llm_calls.scrub_llm_call_content(
+        "Extract people. Never mention SMITH.",
+        "John Smith met Jane Doe. Later Smith called jane doe.",
+        json.dumps(graph),
+    )
+
+    blob = json.dumps(scrubbed).casefold()
+    for source in ("john", "smith", "jane", "doe"):
+        assert not re.search(rf"(?<![^\W_]){source}(?![^\W_])", blob)
+    output = json.loads(scrubbed["output"])
+    alias = output["nodes"][0]["name"]
+    first, last = alias.split()[0], alias.split()[-1]
+    assert output["nodes"][0]["id"] == f"{first}_{last}".lower()
+    assert output["edges"][0]["source_node_id"] == output["nodes"][0]["id"]
+    assert output["edges"][0]["target_node_id"] == output["nodes"][1]["id"]
+    assert scrubbed["text_input"].startswith(f"{alias} met ")
+    assert f"Later {last} called " in scrubbed["text_input"]
+    assert scrubbed["system_prompt"] == f"Extract people. Never mention {last.upper()}."
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+@pytest.mark.parametrize(
+    ("name", "rest"),
+    [
+        ("June Brown", " joined Acme in June 2026 and keeps a brown paper notebook."),
+        ("Will Smith", " said the team will mark the release. Will you ship it?"),
+    ],
+)
+def test_a_name_made_of_common_words_leaves_those_words_alone(name, rest):
+    system_prompt = "You will mark each edge with its relationship in June."
+    output = json.dumps({"nodes": [{"id": "june_2026", "name": "June 2026", "type": "Date"}]})
+
+    scrubbed = llm_calls.scrub_llm_call_content(system_prompt, name + rest, output)
+
+    assert scrubbed["system_prompt"] == system_prompt
+    assert scrubbed["output"] == output
+    assert scrubbed["text_input"].endswith(rest)
+    assert name not in scrubbed["text_input"]
+
+
+def test_a_full_scrub_backlog_warns_at_most_once_a_minute(capture_env, monkeypatch, caplog):
+    monkeypatch.setattr(writer_module, "MAX_DEFERRED_RECORDS", 1)
+    clock = iter([0.0, 30.0, 61.0, 62.0])
+    monkeypatch.setattr(writer_module, "monotonic", lambda: next(clock))
+    capture_env(ENABLED="true", DIRECTORY=str(capture_env()))
+    release = threading.Event()
+    writer = llm_calls._get_writer(get_llm_call_capture_config())
+    assert writer.put_deferred(lambda: release.wait(5) and "{}")
+
+    for _ in range(4):
+        assert not writer.put_deferred(lambda: "{}")
+    release.set()
+
+    warnings = [r.getMessage() for r in caplog.records if "scrub backlog is full" in r.getMessage()]
+    assert len(warnings) == 2
+    assert "1 calls recorded as metadata only" in warnings[0]
+    assert "2 calls recorded as metadata only" in warnings[1]
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "DE89 3704 0044 0532 0130 00",
+        "GB82WEST12345698765432",
+        "RSSMRA85T10A562S",
+        "12345678Z",
+        "X1234567L",
+    ],
+)
+def test_ibans_and_european_national_ids_are_replaced(identifier):
+    scrubbed = llm_calls.scrub_llm_call_content(
+        "Extract the account.",
+        f"Pay to {identifier} by Friday.",
+        json.dumps({"account": identifier, "invoices": 42}),
+    )
+
+    assert scrubbed["text_input"] == "Pay to [PII_1] by Friday."
+    assert json.loads(scrubbed["output"]) == {"account": "[PII_1]", "invoices": 42}

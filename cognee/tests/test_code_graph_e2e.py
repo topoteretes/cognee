@@ -64,12 +64,16 @@ COGNIFY_DATASET = "code_graph_e2e_cognify"
 
 # --- Known answers, pinned to the fixture + ENOLA_PINNED_VERSION ------------
 # If enola is bumped and these change, update them deliberately. Last
-# re-verified against enola 0.5.4: it emits the README as document/section
+# re-verified against enola 0.5.9: it emits the README as document/section
 # symbols, an `extraction` coverage fact and the pyproject's declared package as
-# `pkg:pypi/requests`. File-level import facts such as `main -> inventory.store`
-# carry the imported file path as their target and no resolved module id. Since
-# 0.5.4 the fixture gets no module-level `module-edge:` dependency fact either,
-# so the module-to-module `imports` edge is the one cognee derives itself.
+# `pkg:pypi/requests`. Since 0.5.4 the fixture gets no module-level
+# `module-edge:` dependency fact, so the module-to-module `imports` edge is the
+# one cognee derives itself. Newer than 0.5.4: every Python file has a `file_ref`
+# fact (not only main.py), an import of a file of the repository is resolved to
+# that fact (`main -> inventory.store` has the `target_id` of
+# `inventory/store.py`), and the `if __name__ == "__main__":` block of main.py
+# is the symbol `main.__main__`, which calls `main.main`. The fixture's graph
+# went from 25 to 28 nodes.
 
 EXPECTED_MODULES = {".", "inventory"}
 

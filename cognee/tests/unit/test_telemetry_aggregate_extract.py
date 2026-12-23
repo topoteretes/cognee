@@ -158,6 +158,50 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
         self.assertEqual(row["runs_silent"], 1)
         self.assertEqual(row["runs_unclassified"], 2)
 
+    def test_run_outcomes_are_split_by_stack_and_show_how_many_installs_are_silent(self):
+        def run(run_id, user, *events, vector="lancedb", relational="sqlite", scope="run"):
+            for event in events:
+                self._insert_event(
+                    f"Pipeline Run {event}",
+                    "1.6.12",
+                    {
+                        "pipeline_run_id": run_id,
+                        "pipeline_event_scope": scope,
+                        "graph": {"provider": "kuzu"},
+                        "vector": {"provider": vector},
+                        "relational": {"provider": relational},
+                    },
+                    user,
+                )
+
+        for number in range(3):
+            run(f"hosted-{number}", "hosted", "Started", "Completed", vector="pgvector",
+                relational="postgres")  # fmt: skip
+        for number in range(4):
+            run(f"stuck-{number}", "a", "Started")
+        run("a-done", "a", "Started", "Completed")
+        run("b-silent", "b", "Started")
+        run("b-failed", "b", "Started", "Errored")
+        run("c-done", "c", "Started", "Completed")
+        # Item-scoped runs cannot be silent, so they stay out of the denominators.
+        run("legacy", "d", "Started", scope=None)
+
+        rows = {row["vector_provider"]: row for row in self._rows("pipeline_runs_by_stack_daily")}
+        self.assertEqual(set(rows), {"pgvector", "lancedb"})
+        self.assertEqual(rows["pgvector"]["runs_started"], 3)
+        self.assertEqual(rows["pgvector"]["runs_silent"], 0)
+        self.assertEqual(rows["pgvector"]["identities_with_silent"], 0)
+        local = rows["lancedb"]
+        self.assertEqual(local["relational_provider"], "sqlite")
+        self.assertEqual(local["runs_started"], 8)
+        self.assertEqual(local["runs_completed"], 2)
+        self.assertEqual(local["runs_errored"], 1)
+        self.assertEqual(local["runs_silent"], 5)
+        self.assertEqual(local["distinct_identities"], 3)
+        self.assertEqual(local["identities_with_silent"], 2)
+        self.assertEqual(local["max_silent_runs_one_identity"], 4)
+        self.assertNotIn("identity", local)
+
     def test_recovery_closes_legacy_runs_without_inventing_a_duration(self):
         self._insert_event(
             "Pipeline Run Started",
