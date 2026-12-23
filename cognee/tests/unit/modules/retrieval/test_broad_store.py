@@ -8,6 +8,7 @@ import pytest
 from cognee.modules.retrieval.broad_store import (
     BroadQueryError,
     RecordStore,
+    _column_type,
     _number,
     norm,
     parse_dlt_row,
@@ -61,6 +62,38 @@ def test_delimited_json_markdown_and_mail_documents_are_records():
 def test_numbers_keep_ids_and_european_decimals_as_text():
     assert (_number("1,234"), _number("7"), _number("2.5")) == (1234, 7, 2.5)
     assert _number("00123") is None and _number("12,34") is None and _number("nan") is None
+    assert _number("1234567890123456789") == 1234567890123456789
+    assert _number("9007199254740993") == 9007199254740993
+    assert _number("-9223372036854775808") == -9223372036854775808
+    assert _number("9223372036854775808") is None
+    assert _number("9" * 400) is None
+
+
+def test_sixty_four_bit_ids_stay_distinct_in_sql(store):
+    ids = [str(1234567890123456780 + i) for i in range(12)]
+    csv_text = "\n".join(["user_id,order_id"] + [f"{uid},9007199254740993" for uid in ids])
+    store.add_document("orders.csv", csv_text)
+
+    assert store.run("SELECT COUNT(DISTINCT user_id) FROM orders")[1] == [(12,)]
+    assert store.run("SELECT DISTINCT order_id FROM orders")[1] == [(9007199254740993,)]
+
+
+def test_a_cell_with_thousands_of_digits_loads_as_text(store):
+    huge = "9" * 5000
+    assert _number(huge) is None
+
+    ids = [str(i) for i in range(60)] + [huge]
+    store.add_document("users.csv", "\n".join(["uid,name"] + [f"{uid},Ann" for uid in ids]))
+
+    assert store.run("SELECT COUNT(*), MAX(length(uid)) FROM users")[1] == [(61, 5000)]
+
+
+def test_integers_beyond_64_bits_make_the_column_text_and_stay_distinct(store):
+    ids = [str(i) for i in range(60)] + ["18446744073709551614", "18446744073709551615"]
+    store.add_document("users.csv", "\n".join(["uid,name"] + [f"{uid},Ann" for uid in ids]))
+
+    assert store.tables["users"].types[0] == "TEXT"
+    assert store.run("SELECT COUNT(DISTINCT uid) FROM users")[1] == [(62,)]
 
 
 def test_a_dlt_row_gives_its_table_and_fields():
@@ -170,3 +203,17 @@ def test_the_schema_shows_how_a_text_is_laid_out(store):
     assert "Start of document 'book.txt':" in schema and "1: CONTENTS" in schema
     assert "Heading-like lines (5 in all" in schema and "line 2 'CHAPTER I'" in schema
     assert "appear more than once (2 different texts): 'CHAPTER I' x2, 'CHAPTER II' x2" in schema
+
+
+def test_whole_valued_decimals_stay_float_and_real(store):
+    value = _number("10.00")
+    assert isinstance(value, float) and value == 10.0
+    assert _column_type(["10.00", "20.00"]) == "REAL"
+
+    csv_text = "\n".join(
+        ["item,price"] + [f"I{i},{'10.00' if i % 2 == 0 else '20.00'}" for i in range(12)]
+    )
+    store.add_document("prices.csv", csv_text)
+
+    result = store.run("SELECT price / 3 FROM prices WHERE item = 'I0'")[1][0][0]
+    assert isinstance(result, float) and result == pytest.approx(10.0 / 3)

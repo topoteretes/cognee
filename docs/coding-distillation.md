@@ -1,15 +1,61 @@
-# Coding distillation (`DISTILLATION_MODE=coding`)
+# Coding distillation
 
 An opt-in mode of `improve()` for coding agents, built for the Claude Code plugin
-(SDK-1335; the plugin side is SDK-1336). Off by default. With it unset, extraction,
-prompts and lesson documents are exactly the default ones.
+(SDK-1335, plugin SDK-1336). Choose the mode for each call, even when the same
+process handles both coding sessions and ordinary conversations.
+
+```python
+await cognee.improve(dataset="repo", session_ids=["edit-42"], distillation_mode="coding")
+await cognee.improve(dataset="support", session_ids=["chat-7"], distillation_mode="default")
+```
+
+The mode applies to all sessions in that call. For direct lesson distillation,
+`cognee.session.distill_session()` accepts the same argument. The HTTP improve
+endpoint accepts `distillation_mode` or `distillationMode`, and the CLI accepts
+`cognee-cli improve -d repo -s edit-42 --distillation-mode coding`.
+
+When `remember()` starts automatic improvement, pass the mode on that call.
+For example, a support chat can use ordinary distillation on a coding server.
+
+```python
+await cognee.remember(
+    "I need help with my account.",
+    dataset_name="support",
+    session_id="chat-7",
+    distillation_mode="default",
+)
+```
+
+The HTTP form for `POST /api/v1/remember` accepts the same `distillation_mode`
+field. Pass it on each write that might start improvement. If improvement is
+disabled or deferred, the mode is not saved for a future run. With
+`self_improvement=False`, pass the mode to the later explicit `improve()`.
+
+When recording traces, pass the same mode on each `TraceEntry`. Coding mode
+defers agent-context extraction until `improve()`. An improve call cannot undo
+live extraction or replay entries already covered by a distillation watermark.
+
+```python
+await cognee.remember(
+    cognee.TraceEntry(origin_function="Edit", distillation_mode="coding"),
+    dataset_name="repo",
+    session_id="edit-42",
+)
+```
+
+Omitting the argument or passing `None` uses the process default on the machine
+running the operation. With the variable unset, Cognee uses the default mode.
+To make coding the process default, set this before starting Cognee.
 
 ```bash
 DISTILLATION_MODE=coding   # no IMPROVE_ prefix
 ```
 
-The mode is read once, with the rest of the improve settings (`get_improve_config()`, cached
-for the process), so the stage, the distillation and the per-trace hook always agree on it.
+Explicit arguments leave the cached default unchanged and do not bind a mode to a session.
+On a shared server, check `/openapi.json` for the `distillation_mode` remember
+form field, `ImprovePayloadDTO.distillationMode` and `TraceEntry.distillation_mode`
+before relying on overrides. Older servers
+can ignore unknown fields. The `AUTO_FEEDBACK` setting remains independent.
 
 ## Why
 
@@ -327,10 +373,36 @@ session id as its source.
   a verdict that depends on the checkout can be reversed. When a later judgement passes
   it, only that lesson is cognified again, and it is marked `passed` once that succeeded.
 
-**First lessons.** When the cognify task of a `code_repo` row indexes a repository,
-including a repository that `remember(content_type="code")` adds (the route the plugins use), it gets lessons written by an LLM from its own guidance files (`first_lessons.py`): the
-first 20 per repository, in the writer's order, that pass the gate. The copy test does not
-apply to them.
+**First lessons are opt-in.** To learn from a local repository's guidance files,
+set `extract_first_lessons` on the call that builds the repository. Omitting it or
+passing `False` leaves first lessons off, even on a server with
+`DISTILLATION_MODE=coding`. Existing coding-mode deployments must opt in to
+continue generating and refreshing these lessons.
+
+```python
+await cognee.remember(
+    "/path/to/repo",
+    dataset_name="repo",
+    codegraph_config={
+        "treat_as_repository": True,
+        "include_documents": False,
+        "extract_first_lessons": True,
+    },
+)
+await cognee.wait_for_background_tasks()
+```
+
+If you use `add()` and `cognify()` separately, pass
+`codegraph_config={"extract_first_lessons": True}` to `cognify()`.
+Over HTTP, send the same option in the `codegraph_config` JSON form field
+on `POST /api/v1/remember` or in the JSON body on `POST /api/v1/cognify`.
+The option applies only to repositories built in that call. It does not force
+a rebuild of an unchanged repository or remove lessons when omitted.
+
+The job sends guidance files to the configured LLM even when
+`include_documents=False` skips ordinary document ingestion. It keeps the first
+20 lessons per repository that pass the quality gate, in the writer's order.
+The copy test does not apply to them.
 
 - They are an operation of their own. The indexing starts them in the background and does
   not wait, so they can neither fail nor slow `cognify()`. A script that ends right after
@@ -360,7 +432,7 @@ apply to them.
   paths from callers (`ACCEPT_LOCAL_FILE_PATH` unset or `false`).
 - They run when the repository is indexed, so a change to a Markdown file alone is picked
   up the next time its code changes and it is added and cognified again.
-- They need coding distillation, an LLM, a `code_repo` row and write permission on the
+- They need an LLM, a `code_repo` row and write permission on the
   dataset (the indexing run has it).
 
 **Reading lessons.** `POST /api/v1/datasets/{dataset_id}/lessons`

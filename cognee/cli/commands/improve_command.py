@@ -1,12 +1,13 @@
 import argparse
 import asyncio
-from typing import Any, Optional
+from typing import Any, Optional, get_args
 
 import cognee.cli.echo as fmt
 from cognee.cli import DEFAULT_DOCS_URL
 from cognee.cli.exceptions import CliCommandException, CliCommandInnerException
 from cognee.cli.reference import SupportsCliCommand
 from cognee.modules.data.constants import DEFAULT_DATASET_NAME
+from cognee.shared.distillation import DistillationMode
 
 
 def _field(obj: Any, key: str, default: Any = None) -> Any:
@@ -103,6 +104,11 @@ result prints one line per stage.
             help="Session IDs whose feedback and Q&A content should be bridged into the permanent graph",
         )
         parser.add_argument(
+            "--distillation-mode",
+            choices=get_args(DistillationMode),
+            help="Override DISTILLATION_MODE for all sessions in this run",
+        )
+        parser.add_argument(
             "--feedback-alpha",
             type=float,
             default=None,
@@ -174,6 +180,8 @@ result prints one line per stage.
                     improve_kwargs = {}
                     if feedback_alpha is not None:
                         improve_kwargs["feedback_alpha"] = feedback_alpha
+                    if getattr(args, "distillation_mode", None) is not None:
+                        improve_kwargs["distillation_mode"] = args.distillation_mode
 
                     result = await cognee.improve(
                         dataset=dataset_arg,
