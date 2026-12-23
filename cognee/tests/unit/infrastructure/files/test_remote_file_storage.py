@@ -102,3 +102,30 @@ async def test_filesystem_errors_pass_through_translate_error():
     with pytest.raises(ValueError, match="clear message") as raised:
         await storage.file_exists("a.txt")
     assert isinstance(raised.value.__cause__, PermissionError)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "../other/secret.txt",
+        "../../other-bucket/secret.txt",
+        "..\\other\\secret.txt",
+        "/other-bucket/secret.txt",
+        "..",
+    ],
+)
+@pytest.mark.asyncio
+async def test_path_traversal_and_leading_slash_are_rejected(storage, bad_path):
+    with pytest.raises(ValueError, match="outside the configured storage root"):
+        await storage.file_exists(bad_path)
+
+    with pytest.raises(ValueError, match="outside the configured storage root"):
+        await storage.remove_all(bad_path)
+
+
+def test_encryption_scope_normalizes_remote_traversal():
+    from cognee.infrastructure.files.encryption.scope import _same_or_within
+
+    assert _same_or_within("s3://bucket/data/sub/file.txt", "s3://bucket/data") is True
+    assert _same_or_within("s3://bucket/data/../../other/file.txt", "s3://bucket/data") is False
+    assert _same_or_within("s3://bucket/data/file.txt", "s3://") is False

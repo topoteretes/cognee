@@ -57,7 +57,15 @@ class RemoteFileStorage(Storage, Generic[FileSystemT]):
         return self.storage_path.removeprefix(f"{self.scheme}://")
 
     def _full_path(self, file_path: str) -> str:
-        return posixpath.join(self._root(), file_path)
+        root = posixpath.normpath(self._root()).rstrip("/")
+        if not file_path:
+            return root
+        if file_path.startswith("/") or file_path.startswith("\\"):
+            raise ValueError("File path is outside the configured storage root.")
+        candidate = posixpath.normpath(posixpath.join(root, file_path.replace("\\", "/")))
+        if candidate == root or candidate.startswith(root + "/"):
+            return candidate
+        raise ValueError("File path is outside the configured storage root.")
 
     def _uri(self, full_path: str) -> str:
         return f"{self.scheme}://{full_path}"
@@ -355,7 +363,7 @@ class RemoteFileStorage(Storage, Generic[FileSystemT]):
             - tree_path (str): The root path of the directory tree to be removed.
         """
         if root_path is None:
-            root_path = self._root()
+            root_path = posixpath.normpath(self._root()).rstrip("/")
         else:
             root_path = self._full_path(root_path)
 
