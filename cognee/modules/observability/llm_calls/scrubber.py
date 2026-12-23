@@ -158,11 +158,11 @@ def scrub_llm_call_content(
     for found, entity in sorted(detected.items(), key=lambda item: -len(item[0])):
         if entity != "PERSON" or found in aliases:
             continue
-        alias = faker.name()
+        alias = f"{faker.first_name()} {faker.last_name()}"
         while alias in aliases.values() or any(
             part.lower() in known_name_parts for part in _name_parts(alias)
         ):
-            alias = faker.name()
+            alias = f"{faker.first_name()} {faker.last_name()}"
         parts, alias_parts = _name_parts(found), _name_parts(alias)
         if len(parts) > 1:
             aliases[found] = alias

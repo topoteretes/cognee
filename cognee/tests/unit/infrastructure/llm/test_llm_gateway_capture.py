@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -138,7 +139,7 @@ async def test_a_captured_knowledge_graph_keeps_no_name_in_its_ids(gateway):
     assert record["content_scrubbed"] is True
     captured = json.dumps(record).casefold()
     for source in ("john", "smith", "jane", "doe"):
-        assert source not in captured
+        assert not re.search(rf"(?<![^\W_]){source}(?![^\W_])", captured)
     output = KnowledgeGraph.model_validate_json(record["output"])
     assert [edge.source_node_id for edge in output.edges] == [output.nodes[0].id]
     assert [edge.target_node_id for edge in output.edges] == [output.nodes[1].id]

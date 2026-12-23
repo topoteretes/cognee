@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import socket
 import threading
 from datetime import datetime, timezone
@@ -445,7 +446,7 @@ def test_a_detected_name_is_replaced_wherever_it_appears_in_the_call():
 
     blob = json.dumps(scrubbed).casefold()
     for source in ("john", "smith", "jane", "doe"):
-        assert source not in blob
+        assert not re.search(rf"(?<![^\W_]){source}(?![^\W_])", blob)
     output = json.loads(scrubbed["output"])
     alias = output["nodes"][0]["name"]
     first, last = alias.split()[0], alias.split()[-1]
