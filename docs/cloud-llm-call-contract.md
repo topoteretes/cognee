@@ -42,7 +42,7 @@ Update the proxy to accept the new format and the MotherDuck loader to store it 
 
 1. Check every record against the tables above, including field types, UUID and timestamp format. Reject the whole batch if any record is invalid.
 2. Drop fields the proxy does not recognize, keep the record, and log how many were dropped. A newer SDK must not lose records because the proxy is older.
-3. Keep text only when `content_included` and `content_scrubbed` are both true and the customer in `tenant_id` has agreed to text collection. Otherwise set the text fields to null and both flags to false, and store the rest of the record.
+3. Keep text by default when `content_included` and `content_scrubbed` are both true. Customers whose agreement rules out text collection go on an exclusion list. If the flags are not both true, `tenant_id` is missing, or the customer is on that list, set the text fields to null and both flags to false, and store the rest of the record.
 4. Report success only after the whole batch is saved and can survive a proxy restart.
 
 In the first version the proxy trusts the `tenant_id` in the record. Planned: the Cloud exporter also sends a secret shared with the proxy, and the proxy rejects requests without it. Until then, anyone who can reach the endpoint can submit records under any customer ID.
