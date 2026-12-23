@@ -238,9 +238,11 @@ async def improve(
             lessons of this run are held to the quality gate and stored with stamps
             of the code they name, and the project's stored lessons are judged by the
             gate; ``distill_sessions`` then reports the stored and rejected lessons in
-            ``StageResult.lessons``. Without it, or when enola cannot read the folder
-            (a server reads a caller's path only with ``ACCEPT_LOCAL_FILE_PATH=true``),
-            the run is as without the gate.
+            ``StageResult.lessons``. Without it the run is as without the gate. When
+            it is given and enola cannot read the folder (a server reads a caller's
+            path only with ``ACCEPT_LOCAL_FILE_PATH=true``), no lesson is distilled:
+            ``distill_sessions`` reports ``reason="enola_unavailable"`` and the
+            sessions are distilled by a later run whose gate opens.
         **kwargs: Additional options — see ``ImproveKwargs``.
 
     Returns:

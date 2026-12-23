@@ -12,8 +12,10 @@ The gate needs the checkout of the project. enola confirms the files and functio
 lesson names, the Markdown files are read from the checkout for the copy test, and
 the words of its code, configuration and script files say which other names (a tool,
 a setting) the project knows. ``open_gate`` returns None when enola cannot read the
-checkout, and the caller then runs without a gate. Opening a gate reads the whole
-checkout, so one run opens it once and uses it for every lesson.
+checkout. A learning run that was given a checkout then distils no lesson
+(``improve.stages.DistillSessionsStage``); only a run without a checkout distils
+without a gate. Opening a gate reads the whole checkout, so one run opens it once and
+uses it for every lesson.
 """
 
 import asyncio

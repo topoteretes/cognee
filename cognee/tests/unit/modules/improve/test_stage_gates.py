@@ -190,6 +190,66 @@ async def test_distill_passes_the_checkout_and_reports_the_lessons_in_coding_mod
     open_gate.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_distill_stores_no_lesson_when_the_gate_cannot_open_for_the_given_checkout(
+    monkeypatch,
+):
+    """SDK-2228: a run that was given a checkout stores only lessons the gate checked.
+    When the gate cannot open, no session is distilled, so their entries stay for a
+    later run; the summaries are still published and the stage says why."""
+    from cognee.modules.session_distillation.stored_lessons import REASON_ENOLA_UNAVAILABLE
+
+    distill_mod = importlib.import_module("cognee.modules.session_distillation")
+    distill = AsyncMock()
+    monkeypatch.setattr(distill_mod, "distill_session", distill)
+    summary_mod = importlib.import_module("cognee.modules.session_distillation.summary")
+    publish = AsyncMock(return_value=True)
+    monkeypatch.setattr(summary_mod, "publish_session_summary", publish)
+    gate_mod = importlib.import_module("cognee.modules.session_distillation.lesson_gate")
+    open_gate = AsyncMock(return_value=None)
+    monkeypatch.setattr(gate_mod, "open_gate", open_gate)
+    inputs = _inputs(
+        session_ids=("a", "b"),
+        config=ImproveConfig(distillation_mode="coding"),
+        checkout="/work/shop",
+    )
+
+    result = await DistillSessionsStage().run(inputs)
+
+    open_gate.assert_awaited_once_with("/work/shop")
+    distill.assert_not_awaited()
+    assert publish.await_count == 2
+    assert result.status == "completed"
+    assert result.reason == REASON_ENOLA_UNAVAILABLE
+    assert result.lessons == {"stored": [], "rejected": []}
+    assert result.counts["documents"] == 0 and result.counts["summaries"] == 2
+    assert result.counts["sessions_completed"] == 0 and result.counts["sessions_failed"] == 0
+
+
+@pytest.mark.asyncio
+async def test_distill_without_a_checkout_runs_without_a_gate_in_coding_mode(monkeypatch):
+    """SDK-2228 changes nothing for a run that names no checkout: it asked for no gate."""
+    distill_mod = importlib.import_module("cognee.modules.session_distillation")
+    stored = {"data_id": "d-1", "statement": "Use `x`.", "lesson_type": "other"}
+    distill = AsyncMock(
+        return_value=types.SimpleNamespace(
+            status="completed", documents=["doc"], uncurated_entries=0, stored=[stored], rejected=[]
+        )
+    )
+    monkeypatch.setattr(distill_mod, "distill_session", distill)
+    summary_mod = importlib.import_module("cognee.modules.session_distillation.summary")
+    monkeypatch.setattr(summary_mod, "publish_session_summary", AsyncMock(return_value=True))
+
+    result = await DistillSessionsStage().run(
+        _inputs(session_ids=("a",), config=ImproveConfig(distillation_mode="coding"))
+    )
+
+    assert distill.await_args.kwargs["gate"] is None
+    assert result.status == "completed" and result.reason is None
+    assert result.lessons == {"stored": [{"session_id": "a", **stored}], "rejected": []}
+    assert result.counts["documents"] == 1
+
+
 # --- judge stored lessons (SDK-2023) ---------------------------------------
 
 

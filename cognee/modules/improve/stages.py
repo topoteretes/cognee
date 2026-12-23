@@ -396,6 +396,11 @@ class DistillSessionsStage(BaseStage):
     session with no gated guidance yields no lessons; an error on one session
     never blocks the others. ``distill_session`` runs its own add/cognify and
     never calls ``improve``, so there is no recursion.
+
+    In coding mode a run that was given a ``checkout`` stores only lessons the quality
+    gate checked. When the gate cannot open for that checkout, no session is distilled
+    and the stage says why (``reason``): the sessions' entries stay undistilled, so a
+    later run whose gate opens distils them. The session summaries are still published.
     """
 
     name = "distill_sessions"
@@ -410,6 +415,7 @@ class DistillSessionsStage(BaseStage):
         from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
         from cognee.modules.session_distillation import distill_session
         from cognee.modules.session_distillation.distill import DistillationCallsFailedError
+        from cognee.modules.session_distillation.stored_lessons import REASON_ENOLA_UNAVAILABLE
         from cognee.modules.session_distillation.summary import publish_session_summary
 
         lessons: dict[str, list[dict]] = {"stored": [], "rejected": []}
@@ -425,51 +431,59 @@ class DistillSessionsStage(BaseStage):
         failed = 0
         uncurated = 0
         last_error: BaseException | None = None
+        coding = inputs.config.coding_distillation
+        gate = await run_lesson_gate(inputs) if coding else None
+        gate_unavailable = bool(coding and inputs.checkout and gate is None)
+        if gate_unavailable:
+            logger.warning(
+                "improve: no session is distilled, the lesson gate cannot open for the "
+                "checkout '%s' (the reason is in the log line of the gate)",
+                inputs.checkout,
+            )
         for session_id in inputs.session_ids:
-            try:
-                result = await distill_session(
-                    session_id,
-                    dataset=inputs.dataset_id,
-                    user=inputs.user,
-                    max_batches=inputs.config.distill_max_batches_per_run,
-                    gate=(
-                        await run_lesson_gate(inputs) if inputs.config.coding_distillation else None
-                    ),
-                )
-                report(session_id, result.stored, result.rejected)
-                distilled += len(result.documents)
-                uncurated += result.uncurated_entries
-                if result.status == "completed":
-                    completed += 1
-                logger.info(
-                    "improve: distilled session '%s' -> status=%s documents=%d",
-                    session_id,
-                    result.status,
-                    len(result.documents),
-                )
-            except LLMPaymentRequiredError as e:
-                # Every later session would fail the same way: stop here, and keep
-                # this error so the stage result reports the exhausted budget.
-                failed += 1
-                last_error = e
-                logger.warning(
-                    "improve: LLM budget exhausted distilling session '%s'; "
-                    "skipping the remaining sessions: %s",
-                    session_id,
-                    e,
-                )
-                break
-            except Exception as e:
-                failed += 1
-                last_error = e
-                if isinstance(e, DistillationCallsFailedError):
-                    report(session_id, e.stored, e.rejected)
-                logger.warning(
-                    "improve: session distillation failed for '%s' (non-fatal): %s",
-                    session_id,
-                    e,
-                    exc_info=True,
-                )
+            if not gate_unavailable:
+                try:
+                    result = await distill_session(
+                        session_id,
+                        dataset=inputs.dataset_id,
+                        user=inputs.user,
+                        max_batches=inputs.config.distill_max_batches_per_run,
+                        gate=gate,
+                    )
+                    report(session_id, result.stored, result.rejected)
+                    distilled += len(result.documents)
+                    uncurated += result.uncurated_entries
+                    if result.status == "completed":
+                        completed += 1
+                    logger.info(
+                        "improve: distilled session '%s' -> status=%s documents=%d",
+                        session_id,
+                        result.status,
+                        len(result.documents),
+                    )
+                except LLMPaymentRequiredError as e:
+                    # Every later session would fail the same way: stop here, and keep
+                    # this error so the stage result reports the exhausted budget.
+                    failed += 1
+                    last_error = e
+                    logger.warning(
+                        "improve: LLM budget exhausted distilling session '%s'; "
+                        "skipping the remaining sessions: %s",
+                        session_id,
+                        e,
+                    )
+                    break
+                except Exception as e:
+                    failed += 1
+                    last_error = e
+                    if isinstance(e, DistillationCallsFailedError):
+                        report(session_id, e.stored, e.rejected)
+                    logger.warning(
+                        "improve: session distillation failed for '%s' (non-fatal): %s",
+                        session_id,
+                        e,
+                        exc_info=True,
+                    )
             # The summary is independent of distillation: its failure is counted
             # on its own, never as a failed distillation.
             try:
@@ -509,7 +523,9 @@ class DistillSessionsStage(BaseStage):
             result = StageResult.errored(self.name, last_error, **counts)
         else:
             result = StageResult.completed(self.name, **counts)
-        if inputs.config.coding_distillation:
+        if gate_unavailable:
+            result.reason = REASON_ENOLA_UNAVAILABLE
+        if coding:
             result.lessons = lessons
             # Kept on the run's row too, so the report of a background run can be
             # read back (``GET /api/v1/activity/pipeline-runs``).

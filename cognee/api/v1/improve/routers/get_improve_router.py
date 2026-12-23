@@ -99,7 +99,10 @@ def get_improve_router() -> APIRouter:
           With `DISTILLATION_MODE=coding`, when enola can read it, the lessons of the run
           are held to the quality gate and stored with stamps of the code they name, and
           the `distill_sessions` stage reports the stored and rejected lessons in `lessons`.
-          Ignored when the server does not accept local file paths.
+          When it is given and the server cannot read it (it accepts local file paths
+          only with `ACCEPT_LOCAL_FILE_PATH=true`), no lesson is distilled:
+          `distill_sessions` reports `reason: "enola_unavailable"`, and a later run
+          whose gate opens distils the sessions.
 
         Either dataset_name or dataset_id must be provided.
 
