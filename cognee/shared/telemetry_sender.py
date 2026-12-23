@@ -330,7 +330,7 @@ class TelemetrySender:
                 if batch and callable(self._queue[0]) and self._collected_long_enough(started):
                     break
                 entry = self._pop()
-            event = self._render(entry) if callable(entry) else entry
+            event = entry if isinstance(entry, bytes) else self._render(entry)
             if event is None:
                 continue
             size += len(event) + 1
