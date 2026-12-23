@@ -13,7 +13,7 @@ from cognee.modules.pipelines.models import PipelineContext
 from cognee.tasks.storage import add_data_points
 from cognee.tasks.summarization.models import GlobalContextSummary
 
-from .constants import GLOBAL_CONTEXT_SUMMARY_COLLECTION
+from .constants import GLOBAL_CONTEXT_SUMMARY_COLLECTION, SUMMARIES_PER_WRITE
 from .ids import create_document_bucket_id, create_root_summary_id
 
 
@@ -88,10 +88,10 @@ async def persist_context_summaries(
     summary_datapoints: list[GlobalContextSummary],
     ctx: PipelineContext | None,
 ) -> None:
-    if summary_datapoints:
+    storage_ctx = ensure_global_context_storage_context(ctx)
+    for start in range(0, len(summary_datapoints), SUMMARIES_PER_WRITE):
         await add_data_points(
-            summary_datapoints,
-            ctx=ensure_global_context_storage_context(ctx),
+            summary_datapoints[start : start + SUMMARIES_PER_WRITE], ctx=storage_ctx
         )
 
 

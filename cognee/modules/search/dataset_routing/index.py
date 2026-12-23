@@ -39,6 +39,10 @@ if TYPE_CHECKING:
 
 logger = get_logger("dataset_routing")
 
+# Routing rows one step reads or writes. A row is copied with its vector, so the rows
+# of a large dataset are compared and copied a page at a time, never all at once.
+ROUTE_ROWS_PER_STEP = 100
+
 
 def backend_access_control_enabled() -> bool:
     # Imported at call time: this module is reached from the data methods
@@ -99,18 +103,27 @@ async def sync_dataset_routes(
     addressable = set(dataset_route_ids(dataset_id, documents.get(UUID(dataset_id), [])))
     wanted = {str(summary.id): summary for summary in desired if str(summary.id) in addressable}
 
-    existing = {
-        str(row.id): (row.payload or {}).get("text")
-        for row in await engine.retrieve(DATASET_ROUTE_COLLECTION, list(addressable))
-    }
-    stale = [UUID(row_id) for row_id in existing if row_id not in wanted]
-    changed = [
-        summary for row_id, summary in wanted.items() if existing.get(row_id) != summary.text
-    ]
+    stale: list[UUID] = []
+    unchanged: set[str] = set()
+    row_ids = sorted(addressable)
+    for start in range(0, len(row_ids), ROUTE_ROWS_PER_STEP):
+        page = row_ids[start : start + ROUTE_ROWS_PER_STEP]
+        existing = {
+            str(row.id): (row.payload or {}).get("text")
+            for row in await engine.retrieve(DATASET_ROUTE_COLLECTION, page)
+        }
+        stale.extend(UUID(row_id) for row_id in existing if row_id not in wanted)
+        unchanged.update(
+            row_id
+            for row_id, text in existing.items()
+            if row_id in wanted and text == wanted[row_id].text
+        )
+    changed = [summary for row_id, summary in wanted.items() if row_id not in unchanged]
     if stale:
         await engine.delete_data_points(DATASET_ROUTE_COLLECTION, stale)
-    if changed:
-        rows = await _index_rows(index_engine, dataset_id, changed)
+    for start in range(0, len(changed), ROUTE_ROWS_PER_STEP):
+        batch = changed[start : start + ROUTE_ROWS_PER_STEP]
+        rows = await _index_rows(index_engine, dataset_id, batch)
         try:
             await engine.upsert_raw_vectors(
                 DATASET_ROUTE_COLLECTION,
@@ -124,7 +137,7 @@ async def sync_dataset_routes(
                             if key != "vector"
                         },
                     }
-                    for summary in changed
+                    for summary in batch
                 ],
             )
         except NotImplementedError:

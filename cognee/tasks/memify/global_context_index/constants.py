@@ -5,7 +5,6 @@ SUMMARY_GRAPH_NODE_TYPES = ["TextSummary", "DocumentChunk", "GlobalContextSummar
 
 # Deterministic document index (method="from_entities").
 SUMMARIZES = "summarizes"
-DOCUMENT_INDEX_NODE_TYPES = ["DocumentChunk", "Entity", "EntityType", "GlobalContextSummary"]
 DEFAULT_ENTITY_TYPE_NAME = "Entity"
 # The longest entity or type name that bucket and root text state; a longer one is cut.
 ENTITY_NAME_MAX_CHARS = 80
@@ -17,3 +16,6 @@ DOCUMENT_BUCKET_MAX_RELATIONS = 40
 ROOT_MAX_ENTITIES = 40
 ROOT_MAX_TYPES = 20
 ROOT_MAX_DOCUMENTS = 40
+# Index nodes one write embeds and stores. A write holds the vector of every node it
+# was given, so a first build of a large dataset goes out in several writes.
+SUMMARIES_PER_WRITE = 100
