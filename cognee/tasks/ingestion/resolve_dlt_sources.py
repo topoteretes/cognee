@@ -1363,6 +1363,7 @@ async def _delete_dlt_orphans(
     from cognee.modules.graph.methods.delete_data_nodes_and_edges import (
         delete_data_nodes_and_edges,
     )
+    from cognee.modules.provenance.edge_evidence import delete_documents_evidence
     from cognee.modules.provenance.tombstones import tombstone_data_items
     from cognee.modules.users.exceptions import PermissionDeniedError
 
@@ -1434,6 +1435,15 @@ async def _delete_dlt_orphans(
         dataset_lock(dataset.id),
         set_database_global_context_variables(dataset.id, dataset.owner_id),
     ):
+        # The orphans' evidence goes first, in one commit (per row, thousands of commits
+        # under the dataset lock). Decisions are re-read below while the Data rows still
+        # make it readable, and conflict review refuses evidence citing a chunk the graph
+        # delete removed. Before the graph, so a failure leaves every graph for the next
+        # ingest's retry, which gets the deleted elements its session invalidation
+        # needs. The delete permission was checked when the dataset was read. An orphan
+        # whose graph delete then fails keeps its Data row and graph without evidence, so
+        # conflict review skips its facts until the next ingest deletes it.
+        await delete_documents_evidence(dataset.id, [orphan.id for orphan in orphans])
         purged: list = []  # (orphan, its deleted graph elements)
         for orphan in orphans:
             try:

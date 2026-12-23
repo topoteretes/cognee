@@ -43,6 +43,7 @@ async def purge_stale_dlt_source_artifacts(
     from cognee.modules.graph.methods.delete_data_nodes_and_edges import (
         delete_data_nodes_and_edges,
     )
+    from cognee.modules.provenance.edge_evidence import delete_edge_evidence
 
     for doc in manifest_docs:
         # Document.id IS the manifest's Data id (classify_documents builds it
@@ -69,6 +70,10 @@ async def purge_stale_dlt_source_artifacts(
             logger.warning(
                 "Session invalidation after DLT purge failed (non-fatal): %s", error, exc_info=True
             )
+        # After the authorized graph delete and the invalidation, which uses the ids
+        # only this delete returns. The Data row stays, so evidence lookups would
+        # still cite the purged chunks; a retry purges by data id again.
+        await delete_edge_evidence(ctx.dataset.id, doc.id)
         logger.info(
             "Purged prior derived artifacts of DLT source data item %s before re-emission.",
             doc.id,

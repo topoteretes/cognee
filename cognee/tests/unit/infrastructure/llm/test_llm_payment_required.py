@@ -192,9 +192,10 @@ async def test_anthropic_adapter_raises_payment_required_on_402(monkeypatch):
             pass
 
     monkeypatch.setattr(anthropic, "AsyncAnthropic", FakeAsyncAnthropic)
+    monkeypatch.setattr(anthropic, "DefaultAsyncHttpxClient", lambda **kwargs: object())
     monkeypatch.setattr(
         "cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.anthropic.adapter.instructor.patch",
-        lambda create, mode: object(),
+        lambda create, mode, provider: object(),
     )
 
     from cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.anthropic.adapter import (
@@ -237,9 +238,10 @@ async def test_anthropic_adapter_preserves_budget_detail_message(monkeypatch):
             pass
 
     monkeypatch.setattr(anthropic, "AsyncAnthropic", FakeAsyncAnthropic)
+    monkeypatch.setattr(anthropic, "DefaultAsyncHttpxClient", lambda **kwargs: object())
     monkeypatch.setattr(
         "cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.anthropic.adapter.instructor.patch",
-        lambda create, mode: object(),
+        lambda create, mode, provider: object(),
     )
 
     from cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.anthropic.adapter import (

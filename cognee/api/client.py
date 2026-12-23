@@ -45,6 +45,7 @@ from cognee.api.v1.improve.routers import get_improve_router
 from cognee.api.v1.integrations.routers import get_integrations_router
 from cognee.api.v1.llm.routers import get_llm_router
 from cognee.api.v1.memify.routers import get_memify_router
+from cognee.api.v1.omp.routers import get_omp_router
 from cognee.api.v1.ontologies.routers.get_ontology_router import get_ontology_router
 from cognee.api.v1.permissions.routers import get_permissions_router
 from cognee.api.v1.proposals.routers import get_proposals_router
@@ -163,6 +164,11 @@ async def lifespan(app: FastAPI):
     from cognee.modules.improve import get_improve_config
 
     get_improve_config()
+    # Same for RECALL_WARMUP_*: a bad value would otherwise fail every recall
+    # with the generic 409 instead of naming the setting.
+    from cognee.modules.recall.config import get_recall_config
+
+    get_recall_config()
 
     from cognee.tasks.ingestion.save_data_item_to_storage import local_file_paths_configured
 
@@ -539,6 +545,8 @@ app.include_router(get_remember_router(), prefix="/api/v1/remember", tags=["reme
 app.include_router(get_recall_router(), prefix="/api/v1/recall", tags=["recall"])
 app.include_router(get_improve_router(), prefix="/api/v1/improve", tags=["improve"])
 app.include_router(get_forget_router(), prefix="/api/v1/forget", tags=["forget"])
+# Open Memory Protocol runtime binding: the paths are the protocol's (RUNTIME.md 4.7).
+app.include_router(get_omp_router(), prefix="/omp", tags=["omp"])
 
 app.include_router(get_slack_router(), prefix="/api/v1/slack", tags=["slack"])
 app.include_router(get_slack_channels_router(), prefix="/api/v1/slack", tags=["slack"])

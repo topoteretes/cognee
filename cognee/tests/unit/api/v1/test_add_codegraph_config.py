@@ -84,8 +84,7 @@ def test_the_config_accepts_only_its_keys_and_real_values():
 async def test_options_resolve_the_repository_ahead_of_the_run(executor):
     await add_module.add(
         _REPO,
-        branch="dev",
-        codegraph_config={"repo_credentials": "tok", "include_documents": False},
+        codegraph_config={"repo_credentials": "tok", "include_documents": False, "branch": "dev"},
     )
 
     executor.resolver.assert_awaited_once()

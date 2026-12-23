@@ -445,20 +445,46 @@ def test_explicit_rate_and_cap_win_on_a_local_server(monkeypatch):
     assert config.embedding_max_concurrent_requests == 16
 
 
+def _old_setting_config(monkeypatch, data_points, batch_size, write_batch_size=128, **fields):
+    """A config with the old data-point setting, a batch size and a vector write size."""
+    from cognee.infrastructure.databases.vector.config import get_vectordb_config
+
+    monkeypatch.setattr(get_vectordb_config(), "vector_write_batch_size", write_batch_size)
+    monkeypatch.delenv("EMBEDDING_MAX_CONCURRENT_REQUESTS", raising=False)
+    monkeypatch.setenv("EMBEDDING_MAX_CONCURRENT_DATA_POINTS", data_points)
+    return EmbeddingConfig(
+        _env_file=None, embedding_batch_size=batch_size, embedding_dimensions=3, **fields
+    )
+
+
 @pytest.mark.parametrize(
     "provider, data_points, cap",
     [
-        ("ollama", "300", 4 * 2),
-        ("openai", "300", 128 * 2),
+        ("ollama", "1000", 27),
+        ("ollama", "2000", 55),
+        ("openai", "1000", 27),
+        # An explicit 150, the old default, counts too.
         ("ollama", "150", 4),
-        ("openai", "150", 128),
+        ("openai", "150", 4),
     ],
 )
-def test_old_data_points_setting_scales_the_default_cap(monkeypatch, provider, data_points, cap):
-    monkeypatch.delenv("EMBEDDING_MAX_CONCURRENT_REQUESTS", raising=False)
-    monkeypatch.setenv("EMBEDDING_MAX_CONCURRENT_DATA_POINTS", data_points)
-    config = EmbeddingConfig(_env_file=None, embedding_provider=provider, embedding_dimensions=3)
+def test_old_data_points_setting_means_data_points_in_flight(
+    monkeypatch, provider, data_points, cap
+):
+    config = _old_setting_config(monkeypatch, data_points, 36, embedding_provider=provider)
     assert _cap(config) == cap
+
+
+def test_a_write_batch_smaller_than_a_request_sets_the_request_size(monkeypatch):
+    config = _old_setting_config(
+        monkeypatch, "1000", 64, write_batch_size=50, embedding_provider="openai"
+    )
+    assert _cap(config) == 20
+
+
+def test_a_value_smaller_than_one_request_still_allows_one(monkeypatch):
+    config = _old_setting_config(monkeypatch, "10", 36, embedding_provider="openai")
+    assert _cap(config) == 1
 
 
 def test_explicit_cap_wins_over_the_old_data_points_setting(monkeypatch):
@@ -502,11 +528,25 @@ def test_config_api_refuses_a_negative_cap(api_embedding_config):
     assert _cap(api_embedding_config) == 4
 
 
-def test_config_api_translates_the_old_data_points_setting(api_embedding_config):
+def test_config_api_translates_the_old_data_points_setting(api_embedding_config, monkeypatch):
     from cognee.api.v1.config.config import config
+    from cognee.infrastructure.databases.vector.config import get_vectordb_config
 
+    monkeypatch.setattr(get_vectordb_config(), "vector_write_batch_size", 128)
     config.set_embedding_config({"embedding_max_concurrent_data_points": 75})
+    # 75 data points in requests of the default 32 texts.
     assert _cap(api_embedding_config) == 2
+
+
+def test_config_api_counts_an_explicit_old_default(api_embedding_config, monkeypatch):
+    from cognee.api.v1.config.config import config
+    from cognee.infrastructure.databases.vector.config import get_vectordb_config
+
+    monkeypatch.setattr(get_vectordb_config(), "vector_write_batch_size", 128)
+    api_embedding_config.embedding_provider = "openai"
+    config.set_embedding_config({"embedding_max_concurrent_data_points": 150})
+    # 150 // 32, not OpenAI's default of 128.
+    assert _cap(api_embedding_config) == 4
 
 
 def test_config_api_keeps_an_explicit_cap_when_the_old_setting_comes_later(

@@ -13,11 +13,13 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from cognee.api.v1.add.routers.get_add_router import get_add_router
 from cognee.api.v1.cognify.routers.get_cognify_router import get_cognify_router
 from cognee.api.v1.remember.routers.get_remember_router import get_remember_router
+from cognee.exceptions import CogneeApiError
 from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunCompleted
 from cognee.modules.users.methods import get_authenticated_user
 
@@ -89,6 +91,7 @@ def test_add_without_the_field_passes_no_config(client):
         ('["include_documents"]', "must be a dict"),
         ('{"depth": 1}', "Unknown codegraph_config keys"),
         ('{"include_documents": "false"}', "must be a bool"),
+        ('{"branch": "-x"}', "Invalid branch name"),
     ],
 )
 @pytest.mark.parametrize("route", ["/api/v1/add", "/api/v1/remember"])
@@ -193,6 +196,48 @@ def test_remember_hands_the_config_and_the_declared_specs_to_remember(client):
     assert remember.call_args.kwargs["codegraph_config"] == CODE_ONLY
     assert remember.call_args.kwargs["content_type"] is None
     assert "index_vectors" not in remember.call_args.kwargs
+
+
+@pytest.mark.parametrize("route", ["/api/v1/add", "/api/v1/remember"])
+def test_a_branch_in_the_config_reaches_the_sdk_call(client, route):
+    config = {"treat_as_repository": True, "branch": "dev"}
+    with (
+        patch.object(add_pkg, "add", new_callable=AsyncMock, return_value=_run()) as add,
+        patch.object(
+            remember_pkg, "remember", new_callable=AsyncMock, return_value=_remembered()
+        ) as remember,
+    ):
+        response = client.post(route, data=_form(config, raw_data=[REPO]))
+
+    assert response.status_code == 200, response.text
+    call = add.call_args if route.endswith("add") else remember.call_args
+    assert call.args[0] == [REPO]
+    assert call.kwargs["codegraph_config"] == config
+
+
+@pytest.mark.parametrize("with_remote", [False, True], ids=["local", "remote-and-local"])
+def test_a_branch_for_a_local_path_is_a_400(client, monkeypatch, tmp_path, with_remote):
+    """The real route and remember(): refused before the first add, remote spec included.
+
+    The route passes raise_on_error=False, which isolates per-repository failures.
+    """
+    code_repo = importlib.import_module("cognee.tasks.code_graph.code_repo")
+    # A local server opens the server-path gate; the branch check comes after it.
+    monkeypatch.setattr(code_repo, "require_access_for_declared_repositories", lambda specs: None)
+    add = AsyncMock()
+    monkeypatch.setattr(add_pkg, "add", add)
+
+    @client.app.exception_handler(CogneeApiError)  # as the app's global handler does
+    async def handler(_request, exc):
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+
+    config = {"treat_as_repository": True, "branch": "dev"}
+    specs = [REPO, str(tmp_path)] if with_remote else [str(tmp_path)]
+    response = client.post("/api/v1/remember", data=_form(config, raw_data=specs))
+
+    assert response.status_code == 400, response.text
+    assert "only supported for remote repositories" in response.json()["detail"]
+    add.assert_not_awaited()  # nothing stored or cloned, the remote spec included
 
 
 def test_remember_keeps_normal_ingestion_for_a_config_that_declares_nothing(client):

@@ -20,10 +20,34 @@ from cognee.tasks.code_graph import enola_serve
 logger = get_logger()
 
 
+def _check_relative_paths(files: list[str] | None) -> list[str] | None:
+    """Accept only the form enola lists files in, so that a wrong path cannot look new.
+
+    A path the index does not hold gets the hash null, as a new file does. A path
+    in another form would therefore pass silently, so it is refused here.
+    """
+    for file in files or []:
+        path = PurePosixPath(file)
+        if (
+            "\\" in file
+            or PureWindowsPath(file).drive
+            or path.is_absolute()
+            or ".." in path.parts
+            or path.as_posix() != file
+        ):
+            raise ValueError(
+                f"{file!r} is not a path relative to the checkout, with forward slashes."
+            )
+    return files
+
+
 class EnolaCallPayloadDTO(InDTO):
     checkout: str
     tool: str
     arguments: dict = {}
+    files: list[str] | None = None
+
+    _check_files = field_validator("files")(_check_relative_paths)
 
 
 class EnolaRefreshPayloadDTO(InDTO):
@@ -34,27 +58,7 @@ class EnolaRefreshStatusPayloadDTO(InDTO):
     checkout: str
     files: list[str] = []
 
-    @field_validator("files")
-    @classmethod
-    def _check_relative_paths(cls, files: list[str]) -> list[str]:
-        """Accept only the form enola lists files in, so that a wrong path cannot look new.
-
-        A path the index does not hold gets the hash null, as a new file does. A path
-        in another form would therefore pass silently, so it is refused here.
-        """
-        for file in files:
-            path = PurePosixPath(file)
-            if (
-                "\\" in file
-                or PureWindowsPath(file).drive
-                or path.is_absolute()
-                or ".." in path.parts
-                or path.as_posix() != file
-            ):
-                raise ValueError(
-                    f"{file!r} is not a path relative to the checkout, with forward slashes."
-                )
-        return files
+    _check_files = field_validator("files")(_check_relative_paths)
 
 
 # The answer models describe the answers in the API schema. They do not subclass
@@ -68,6 +72,15 @@ class EnolaCallAnswerDTO(BaseModel):
             "When the latest successful build of the checkout's index started, in "
             "seconds since the epoch."
         )
+    )
+    hashes: dict[str, str | None] | None = Field(
+        default=None,
+        description=(
+            "Only in the answer to a request that gave `files`. The SHA-256 of each of "
+            "those files in a build whose index gives this answer, as /refresh/status "
+            "gives it; null for a file that index does not hold. The whole field is null "
+            "when the server cannot say which index answered: discard the answer then."
+        ),
     )
 
 
@@ -96,7 +109,12 @@ class EnolaUnavailableDTO(BaseModel):
 def get_enola_router() -> APIRouter:
     router = APIRouter()
 
-    @router.post("/call", response_model=EnolaCallAnswerDTO | EnolaUnavailableDTO)
+    @router.post(
+        "/call",
+        response_model=EnolaCallAnswerDTO | EnolaUnavailableDTO,
+        # An answer to a request without `files` has no `hashes` key, as before.
+        response_model_exclude_unset=True,
+    )
     async def call_enola_tool(
         payload: EnolaCallPayloadDTO, user: User = Depends(get_authenticated_user)
     ):
@@ -107,6 +125,9 @@ def get_enola_router() -> APIRouter:
         - **checkout** (str): Path of the checkout folder on the server.
         - **tool** (str): Name of the enola tool to call.
         - **arguments** (dict): Arguments for the tool, passed to enola unchanged. Defaults to `{}`.
+        - **files** (list[str], optional): Paths relative to the checkout, with forward
+          slashes, as `/refresh/status` takes them. Any other form is refused with 422.
+          When given, the answer says which content of each file it was computed from.
 
         ## Response
         `{"available": true, "is_error": ..., "text": ..., "indexed_at": ...}` with the answer
@@ -115,9 +136,21 @@ def get_enola_router() -> APIRouter:
         in seconds since the epoch. A file changed after that time may be missing from the
         index. A build that finds the same content moves `indexed_at`, although enola keeps
         the date of its `snapshot_receipt`.
+
+        With `files` the answer also has `hashes`: `{file: sha256 or null}`, the hashes
+        `/refresh/status` gives, taken for this answer. `text` is what enola answers from an
+        index built from the files with these hashes, also while a new index is built, when
+        `/refresh/status` may already or still describe another index. A hash is null for a
+        file that index does not hold. `hashes` itself is null when the server cannot say
+        which index answered (the index changed during the question, or its hashes are not
+        read yet or could not be read): discard the answer and ask again. Without `files`
+        the answer has no `hashes` key. A server older than this field ignores `files` and
+        sends no `hashes` key either.
         """
         try:
-            answer = await enola_serve.call_tool(payload.checkout, payload.tool, payload.arguments)
+            answer = await enola_serve.call_tool(
+                payload.checkout, payload.tool, payload.arguments, payload.files
+            )
         except enola_serve.EnolaUnavailableError as error:
             logger.info("enola is not available for %s: %s", payload.checkout, error)
             return {"available": False, "reason": str(error)}

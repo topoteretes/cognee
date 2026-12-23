@@ -1,5 +1,15 @@
 """Dataset-authorized conflict decisions, serialized with ingestion and improve.
 
+Conflict review (``improve(review_conflicts=True)``) stores disagreements between facts as
+``FactConflict`` nodes and leaves unresolved the ones that it cannot settle.
+``list_conflicts`` shows those conflicts with their competing facts, and ``resolve_conflict``
+records the user's decision in the graph. Retrieval then reads that decision: it presents
+the accepted fact in place of the rejected facts, or an explanation next to the facts it
+covers. Cached session answers
+that used a competing fact are invalidated, and later automatic reviews keep the decision
+while a fact it stands on exists. The HTTP routes under ``/api/v1/conflicts`` call these
+same functions.
+
 Like the memory API and the other remote-aware entry points, both functions go to
 the remote instance once ``cognee.serve()`` is connected: the dataset and its
 conflicts live there. On that path the API key identifies the caller, so ``user``
@@ -111,7 +121,15 @@ async def list_conflicts(
     status: Literal["resolved", "unresolved"] | None = None,
     user: User | None = None,
 ) -> list[ConflictDetail]:
-    """List a readable dataset's conflicts with selectable fact ids and source evidence."""
+    """List a readable dataset's conflicts with selectable fact ids and source evidence.
+
+    Each ``ConflictDetail`` lists its facts with their text, their status in this conflict
+    and the chunks cited for them. The fact ids are the values that ``resolve_conflict``
+    accepts as ``selected_fact_id`` or ``fact_ids``. ``status`` keeps only resolved or
+    only unresolved conflicts; ``None`` returns both. Conflicts are sorted by id, and a
+    dataset without conflicts returns an empty list. Requires read permission on the
+    dataset (the default user when ``user`` is omitted); otherwise PermissionDeniedError.
+    """
     if status not in (None, "resolved", "unresolved"):
         raise CogneeValidationError(
             message="status must be resolved or unresolved", status_code=422
@@ -166,6 +184,17 @@ async def resolve_conflict(
     evidence among them, is refused with a 409 and has to be sent again with its current
     ids. A decision is idempotent over the same facts and a new one revises it; automatic
     improve preserves it while a fact it stands on exists.
+
+    While ``EXPLANATIONS_WRITABLE`` is false, an explanation is refused with
+    ``ExplanationsNotEnabled``, so choosing a fact is the only way to resolve a
+    conflict. Requires write permission on the dataset (the default user when ``user`` is
+    omitted). The graph write holds the same dataset lock as ingestion and improve. After
+    the write, cached session answers that used a competing fact, the conflict or one of
+    its source chunks are invalidated. The returned ``ConflictDetail`` shows the decision
+    and the fact statuses it set. A conflict outside the dataset raises
+    EntityNotFoundError, and a ``selected_fact_id`` that the conflict does not list is
+    refused with a 422. If a write or cache cleanup fails, the conflict stays
+    ``write_pending``, and sending the same request again completes it.
     """
     from cognee.api.v1.serve.state import get_remote_client
 

@@ -2,12 +2,17 @@
 task lists."""
 
 import importlib
+import warnings
 
 import pytest
 
 from cognee.tasks.code_graph.code_files import get_code_file_tasks
 from cognee.tasks.code_graph.code_repo import get_code_repo_tasks
-from cognee.tasks.code_graph.config import DEFAULT_CODE_GRAPH_BATCH_SIZE, validate_codegraph_config
+from cognee.tasks.code_graph.config import (
+    DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    apply_branch_argument,
+    validate_codegraph_config,
+)
 
 
 def test_none_is_an_empty_config():
@@ -50,6 +55,36 @@ def test_a_flag_that_is_not_a_bool_is_rejected(key):
     with pytest.raises(TypeError, match=rf"codegraph_config\['{key}'\] must be a bool"):
         validate_codegraph_config({key: "false"})
     assert validate_codegraph_config({key: False}) == {key: False}
+
+
+def test_a_valid_branch_is_kept():
+    assert validate_codegraph_config({"branch": "feature/ui"}) == {"branch": "feature/ui"}
+
+
+@pytest.mark.parametrize("value", ["-x", "", " ", 7])
+def test_an_unusable_branch_is_rejected(value):
+    with pytest.raises(ValueError, match="Invalid branch name"):
+        validate_codegraph_config({"branch": value})
+
+
+def test_the_branch_argument_warns_and_becomes_the_key():
+    with pytest.warns(FutureWarning, match="codegraph_config"):
+        config = apply_branch_argument({"include_documents": False}, "dev")
+    assert config == {"include_documents": False, "branch": "dev"}
+
+
+def test_without_the_branch_argument_the_config_passes_untouched():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert apply_branch_argument({"branch": "dev"}, None) == {"branch": "dev"}
+        assert apply_branch_argument(None, None) is None
+
+
+def test_the_branch_argument_and_key_together_are_rejected():
+    with pytest.warns(FutureWarning), pytest.raises(ValueError, match="Pass the branch once"):
+        apply_branch_argument({"branch": "main"}, "dev")
+    with pytest.warns(FutureWarning), pytest.raises(ValueError, match="Invalid branch name"):
+        apply_branch_argument(None, "-x")
 
 
 @pytest.mark.parametrize("get_tasks", [get_code_file_tasks, get_code_repo_tasks])
@@ -123,6 +158,7 @@ def test_each_call_is_handed_only_what_it_would_do_differently():
         "include_documents": False,
         "treat_as_repository": True,
         "repo_credentials": "tok",
+        "branch": "dev",
         "index_vectors": True,
         "batch_size": 5,
     }
@@ -130,8 +166,9 @@ def test_each_call_is_handed_only_what_it_would_do_differently():
         "include_documents": False,
         "treat_as_repository": True,
         "repo_credentials": "tok",
+        "branch": "dev",
     }
-    # A cognify clones nothing, so the token is not its to carry.
+    # A cognify clones nothing, so the token and branch are not its to carry.
     assert cognify_codegraph_options(everything) == {"index_vectors": True, "batch_size": 5}
 
     defaults = {

@@ -204,12 +204,13 @@ async def test_a_branch_with_a_local_spec_raises_before_anything_is_cloned(clone
     # Checked up front: otherwise the remote ahead of it would be cloned first.
     with pytest.raises(
         CodeRepositoryError, match="branch is only supported for remote repositories"
-    ):
+    ) as error:
         await resolve_data_directories(
             ["https://bitbucket.org/acme/api", str(tmp_path)],
             branch="dev",
             treat_as_repository=True,
         )
+    assert error.value.status_code == 400  # a caller mistake: HTTP answers 400, not 500
 
     assert cloned == []
 

@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -611,6 +612,30 @@ async def test_temporal_hints_reach_extraction_in_document_order(mock_extract, m
     assert hints_by_text[second.text].year_context[0].startswith("- 1986:")
     assert any("27 April" in hint for hint in hints_by_text[second.text].date_hints)
     assert all(call.kwargs["custom_prompt"] is None for call in mock_extract.call_args_list)
+
+
+@pytest.mark.asyncio
+@patch.object(egd_module, "integrate_chunk_graphs", new_callable=AsyncMock)
+@patch.object(egd_module, "extract_content_graph", new_callable=AsyncMock)
+async def test_missing_temporal_hints_are_computed_off_the_event_loop(mock_extract, mock_integrate):
+    from uuid import uuid4
+
+    from cognee.modules.data.processing.document_types import TextDocument
+
+    document = TextDocument(
+        id=uuid4(), name="d", raw_data_location="d", external_metadata=None, mime_type="text/plain"
+    )
+    hint_threads = []
+
+    def record_thread(texts):
+        hint_threads.append(threading.get_ident())
+        return [[] for _ in texts]
+
+    with patch.object(egd_module, "document_temporal_hints", side_effect=record_thread):
+        await extract_graph_from_data([_document_chunk(document, "On 27 April.")], KnowledgeGraph)
+
+    assert len(hint_threads) == 1
+    assert hint_threads[0] != threading.get_ident()
 
 
 @pytest.mark.asyncio

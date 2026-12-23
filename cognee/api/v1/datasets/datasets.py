@@ -33,6 +33,7 @@ from cognee.modules.pipelines.operations.get_pipeline_status import (
     get_pipeline_progress,
     get_pipeline_status,
 )
+from cognee.modules.provenance.edge_evidence import delete_edge_evidence
 from cognee.modules.provenance.tombstones import tombstone_data_item, tombstone_dataset
 from cognee.modules.users.exceptions import PermissionDeniedError
 from cognee.modules.users.methods import get_default_user
@@ -522,11 +523,12 @@ class datasets:
         ``distance``; ``projects`` (``all``, ``own`` or ``others``),
         ``only_unstamped_from_other_projects`` and ``max_distance`` narrow a query.
         ``file`` keeps the lessons with a stamp on that file and ``limit`` returns at
-        most that many. ``checkout`` is the folder of the project's checkout on this
-        machine: when enola can read it, each lesson of the project says whether the
-        code it names changed. Requires read access and always runs locally; a
-        dataset that does not exist or that the user may not read raises
-        ``PermissionDeniedError``. The answer is described on
+        most that many. Without ``file`` the answer names the files that have a
+        stamped lesson (``stamped_files``). ``checkout`` is the folder of the
+        project's checkout on this machine: when enola can read it, each lesson of
+        the project says whether the code it names changed. Requires read access and
+        always runs locally; a dataset that does not exist or that the user may not
+        read raises ``PermissionDeniedError``. The answer is described on
         ``cognee.modules.session_distillation.lessons.read_lessons``.
         """
         from cognee.modules.session_distillation.lessons import read_lessons
@@ -821,6 +823,14 @@ class datasets:
                     _staging_claimed_if_dataset_goes(dataset, delete_dataset_if_empty, data_id),
                     set_database_global_context_variables(dataset_id, dataset.owner_id),
                 ):
+                    # The document's evidence goes first. Decisions are re-read below
+                    # while the Data row still makes it readable, and conflict review
+                    # refuses evidence citing a chunk the graph delete removed. Before
+                    # the graph, so a failure here leaves the graph for a retry, which
+                    # gets the deleted elements its session invalidation needs. The
+                    # delete permission was checked when the dataset was read.
+                    await delete_edge_evidence(dataset_id, data_id)
+
                     # Delete mode is exclusive: ledger rows imply the relational-ledger
                     # path; only ledger-free data probes the graph marker to distinguish
                     # graph-provenance data from legacy data without graph ownership.

@@ -8,6 +8,7 @@ from cognee.infrastructure.databases.provenance import EdgeIdentity
 from cognee.infrastructure.engine import DataPoint
 from cognee.infrastructure.llm.extraction import extract_content_graph
 from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
+from cognee.infrastructure.utils.run_cpu_bound import run_cpu_bound
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
 from cognee.modules.engine.utils.temporal_hints import (
     TemporalHints,
@@ -64,7 +65,7 @@ def _remove_duplicate_extracted_nodes_by_id(
             extracted_graph.nodes = list(nodes_by_id.values())
 
 
-def _temporal_hints_for(data_chunks: list) -> list[TemporalHints]:
+async def _temporal_hints_for(data_chunks: list) -> list[TemporalHints]:
     """The date hints extraction renders for each chunk of ``data_chunks``.
 
     The pipeline's chunker attaches them per document (``attach_temporal_hints``),
@@ -81,7 +82,10 @@ def _temporal_hints_for(data_chunks: list) -> list[TemporalHints]:
         by_document.setdefault(id(getattr(chunk, "is_part_of", None)), []).append(index)
     computed: list = list(attached)
     for indexes in by_document.values():
-        hints = document_temporal_hints([data_chunks[index].text for index in indexes])
+        # dateparser's search is CPU-bound, so it runs on the shared CPU worker.
+        hints = await run_cpu_bound(
+            document_temporal_hints, [data_chunks[index].text for index in indexes]
+        )
         for index, chunk_hints in zip(indexes, hints):
             if computed[index] is None:
                 computed[index] = chunk_hints
@@ -259,7 +263,7 @@ async def extract_graph_from_data(
         extracted = calculate_chunk_graphs(data_chunks, graph_model, custom_prompt, **kwargs)
         chunk_graphs = await extracted if inspect.isawaitable(extracted) else extracted
     else:
-        temporal_hints = _temporal_hints_for(data_chunks)
+        temporal_hints = await _temporal_hints_for(data_chunks)
 
         async def extract_chunk_graph(chunk, hints):
             with chunk_scope(chunk.id):
