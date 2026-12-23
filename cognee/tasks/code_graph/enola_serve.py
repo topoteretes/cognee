@@ -27,6 +27,7 @@ nothing into a checkout.
 import asyncio
 import json
 import os
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -260,14 +261,33 @@ async def _send_rpc_message(record: _Checkout, method: str, params: dict) -> dic
     return None
 
 
+# The line, and the blank line after it, that enola puts before every answer once the
+# checkout's HEAD is another commit than the one its index was built at:
+# "⚠️ Snapshot may be stale: repo (commit moved). Run generate_snapshot to refresh."
+_STALE_NOTICE = re.compile(
+    r"\A[ \t]*\u26a0\ufe0f?[ \t]*Snapshot may be stale:[^\n]*(?:\n|\Z)(?:[ \t]*\n)*"
+)
+
+
 async def _call_tool_in_session(record: _Checkout, tool: str, arguments: dict) -> dict:
-    """Call one enola tool in the checkout's session. Return {"is_error": bool, "text": str}."""
+    """Call one enola tool in the checkout's session. Return {"is_error": bool, "text": str}.
+
+    The text comes without enola's notice of a stale snapshot. Callers read the text as
+    JSON, which the notice breaks, and nobody needs it: this module knows from the files
+    whether the index is behind (``files_changed_since_index``). A new snapshot does not
+    end the notice when the commit changed no file since the last one, because enola then
+    keeps its index and the commit it was built at. The notice is found by its words, so
+    a version of enola that words it otherwise needs a new pattern.
+    """
     answer = await _send_rpc_message(record, "tools/call", {"name": tool, "arguments": arguments})
     if "error" in answer:
         return {"is_error": True, "text": answer["error"]["message"]}
     result = answer["result"]
     text = "\n".join(part.get("text", "") for part in result["content"])
-    return {"is_error": bool(result.get("isError")), "text": text}
+    return {
+        "is_error": bool(result.get("isError")),
+        "text": _STALE_NOTICE.sub("", text, count=1),
+    }
 
 
 async def _read_snapshot_id(record: _Checkout) -> str | None:

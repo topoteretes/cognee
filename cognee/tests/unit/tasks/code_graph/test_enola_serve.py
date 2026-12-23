@@ -6,6 +6,7 @@ The tests are skipped when the binary is not installed.
 import asyncio
 import hashlib
 import importlib
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ import pytest
 import pytest_asyncio
 
 from cognee.tasks.code_graph import enola_serve
-from cognee.tests.utils.enola import is_enola_installed
+from cognee.tests.utils.enola import commit_after_indexing, is_enola_installed
 
 storage_module = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
 
@@ -913,3 +914,50 @@ async def test_status_raises_when_local_file_paths_are_not_accepted(repos, monke
 
     with pytest.raises(enola_serve.EnolaUnavailableError):
         enola_serve.index_state(str(first), ["billing/invoice.py"])
+
+
+# -- A commit after the index was built ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_answers_are_json_after_a_commit(repos):
+    """enola then puts a notice before every answer, and callers read the text as JSON."""
+    first, _ = repos
+    await commit_after_indexing(first)
+
+    answer = await enola_serve.call_tool(str(first), "locate", {"names": ["place_order"]})
+
+    assert answer["is_error"] is False
+    [found] = json.loads(answer["text"])["names"]
+    assert found["symbols"][0]["file"] == "orders/order.py"
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_after_a_commit_that_changed_no_file_reads_the_hashes(repos):
+    """enola keeps its index then, and with it the notice."""
+    first, _ = repos
+    await commit_after_indexing(first)
+
+    await enola_serve.call_tool(str(first), "generate_snapshot", {"repo_path": str(first)})
+    await enola_serve._generate_snapshot(enola_serve._checkouts[first])
+    state = enola_serve.index_state(str(first), ["billing/invoice.py"])
+
+    assert state["last_error"] is None
+    assert state["hashes"]["billing/invoice.py"] == _hash_file(first / "billing" / "invoice.py")
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("\u26a0\ufe0f Snapshot may be stale: a (commit moved). Run x.\n\n{}", "{}"),
+        ("\u26a0 Snapshot may be stale: a (commit moved).\n# Impact: f\n", "# Impact: f\n"),
+        ("{}", "{}"),
+        # Only at the start: source code in an answer can hold the same words.
+        ("def f():\n    # \u26a0\ufe0f Snapshot may be stale: a\n", None),
+        ("", ""),
+    ],
+)
+def test_only_a_notice_at_the_start_is_removed(text, expected):
+    assert enola_serve._STALE_NOTICE.sub("", text, count=1) == (
+        text if expected is None else expected
+    )

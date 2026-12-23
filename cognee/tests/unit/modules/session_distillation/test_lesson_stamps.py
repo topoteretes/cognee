@@ -26,7 +26,7 @@ from cognee.modules.session_distillation.lesson_stamps import (
     stamp_statuses,
 )
 from cognee.tasks.code_graph import enola_serve
-from cognee.tests.utils.enola import is_enola_installed
+from cognee.tests.utils.enola import commit_after_indexing, is_enola_installed
 
 storage_module = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
 
@@ -218,3 +218,18 @@ async def test_the_gate_reads_the_projects_markdown_files(repo):
 async def test_no_gate_when_the_server_does_not_accept_local_paths(repo, monkeypatch):
     monkeypatch.setattr(storage_module.settings, "accept_local_file_path", False)
     assert await open_gate(str(repo)) is None
+
+
+@pytest.mark.asyncio
+async def test_a_lesson_is_stamped_and_checked_after_a_commit(repo):
+    """The commit changes no file, so enola keeps its index and calls it stale."""
+    await commit_after_indexing(repo)
+
+    stamps = await _stamps(repo)
+
+    assert [(stamp["kind"], stamp["file"]) for stamp in stamps] == [
+        ("symbol", "queue.py"),
+        ("file", "queue.py"),
+    ]
+    checked = await stamp_statuses(repo, stamps)
+    assert lesson_status(checked) == {"stamp_status": STATUS_UNCHANGED}
