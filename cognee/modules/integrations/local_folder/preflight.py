@@ -136,11 +136,19 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
     """The files/bytes an ingest input carries, for :func:`preflight_staged_inputs`.
 
     Server paths contribute their path (the caller then reads the same file);
-    uploads and literal text contribute their bytes. Anything unrecognised
+    uploads and literal text contribute their bytes. A file URL that names no
+    file is refused with :class:`IngestionError`. Anything unrecognised
     contributes nothing — the loaders downstream remain the authority on it.
     """
     from urllib.parse import urlparse
     from urllib.request import url2pathname
+
+    # Deferred: the ingestion package imports this one.
+    from cognee.modules.ingestion.exceptions import IngestionError
+    from cognee.tasks.ingestion.resolve_data_directories import (
+        _resolve_existing_local_path,
+        list_local_directory_files,
+    )
 
     inputs: list[tuple[Path | None, bytes | None, str, str]] = []
 
@@ -155,6 +163,9 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
             system_metadata = getattr(item, "system_metadata", None) or {}
             if system_metadata.get("local_folder_preflight") == "passed":
                 return
+            if item.literal_text and isinstance(item.data, str):
+                inputs.append((None, item.data.encode("utf-8"), item.data[:80], "document.txt"))
+                return
             await _one(item.data)
             return
         if isinstance(item, (bytes, bytearray)):
@@ -164,29 +175,28 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
             return
         if isinstance(item, str):
             parsed = urlparse(item)
-            candidate = None
-            if parsed.scheme == "file":
-                candidate = Path(url2pathname(parsed.path))
-            elif parsed.scheme == "":
-                candidate = Path(item)
-            if candidate is not None:
-                try:
-                    if candidate.is_file():
-                        inputs.append((candidate, None, str(candidate), candidate.name))
-                        return
-                    if candidate.is_dir():
-                        # A one-shot folder ingest scans exactly the files the
-                        # ingest listing would take from it.
-                        from cognee.tasks.ingestion.resolve_data_directories import (
-                            list_local_directory_files,
-                        )
-
-                        for found in list_local_directory_files(candidate, ingesting=False):
-                            found_path = Path(found)
-                            inputs.append((found_path, None, str(found_path), found_path.name))
-                        return
-                except OSError:
-                    pass
+            if parsed.scheme not in ("http", "https", "s3"):
+                # Decoded and resolved exactly as the saver does it: a spelling only one of
+                # them understands would store a file that was never scanned.
+                is_file_url = parsed.scheme == "file"
+                local_path = _resolve_existing_local_path(
+                    url2pathname(parsed.path) if is_file_url else item
+                )
+                if local_path is not None and local_path.is_file():
+                    inputs.append((local_path, None, str(local_path), local_path.name))
+                    return
+                if local_path is not None and local_path.is_dir():
+                    # A one-shot folder ingest scans exactly the files the
+                    # ingest listing would take from it.
+                    for found in list_local_directory_files(local_path, ingesting=False):
+                        found_path = Path(found)
+                        inputs.append((found_path, None, str(found_path), found_path.name))
+                    return
+                if is_file_url:
+                    # The saver never stores a file URL as text, so there is nothing to scan.
+                    raise IngestionError(
+                        message="Local file does not exist or is not a file.", status_code=400
+                    )
             inputs.append((None, item.encode("utf-8"), item[:80], "document.txt"))
             return
         # UploadFile and other file-like objects.

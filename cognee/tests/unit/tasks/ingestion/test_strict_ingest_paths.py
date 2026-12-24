@@ -123,6 +123,9 @@ import uuid  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 from unittest.mock import AsyncMock, patch  # noqa: E402
 
+from cognee.modules.integrations.local_folder.preflight import (  # noqa: E402
+    collect_preflight_inputs,
+)
 from cognee.tasks.ingestion.data_item import DataItem  # noqa: E402
 from cognee.tasks.ingestion.strict_ingest_preflight import (  # noqa: E402
     preflight_strict_code_repos,
@@ -328,6 +331,61 @@ async def test_documents_pin_refuses_a_file_url_that_decodes_to_another_one(
         preflight_strict_ingest(url)
     with pytest.raises(IngestionError, match=refusal):
         await save_data_item_to_storage(url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", ["true", "false"])
+@pytest.mark.parametrize("form", ["path", "home", "file-url", "nested-file-url"])
+async def test_secret_scan_reads_the_file_the_saver_stores(
+    monkeypatch, strict_sources_env, form, strict
+):
+    # A spelling only the saver understands would store the file unscanned.
+    monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, strict)
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    folder = strict_sources_env / "1"
+    monkeypatch.setenv("HOME", str(folder))
+    monkeypatch.setenv("USERPROFILE", str(folder))
+    document = folder / "my notes.md"
+    document.write_text("content to scan", encoding="utf-8")
+    stem = _url_path(document.with_suffix("")).replace("%20", "%2520")
+    item = {
+        "path": str(document),
+        "home": "~/my notes.md",
+        "file-url": document.as_uri(),
+        "nested-file-url": f"file:file%3A//{stem}%252Emd",
+    }[form]
+    if form == "nested-file-url" and (os.name == "nt" or strict == "false"):
+        # Only strict mode on POSIX decodes the inner URL. Elsewhere it names no file.
+        with pytest.raises(IngestionError):
+            await save_data_item_to_storage(item)
+        with pytest.raises(IngestionError):
+            await collect_preflight_inputs(item)
+        return
+
+    stored = await save_data_item_to_storage(item)
+    [(scanned, _, _, _)] = await collect_preflight_inputs(item)
+
+    assert scanned is not None
+    assert scanned.as_uri() == stored == document.resolve().as_uri()
+
+
+@pytest.mark.asyncio
+async def test_a_folder_url_is_scanned_and_listed_as_the_same_folder(
+    monkeypatch, strict_sources_env
+):
+    # "%41" is part of the folder's name here, not an encoded "A".
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    for name in ("%41", "A"):
+        folder = strict_sources_env / "1" / name
+        folder.mkdir()
+        (folder / ".cogneeignore").write_text("", encoding="utf-8")
+        (folder / "notes.md").write_text(name, encoding="utf-8")
+    named = strict_sources_env / "1" / "%41"
+
+    listed = await resolve_data_directories(named.as_uri())
+    scanned = [str(path) for path, _, _, _ in await collect_preflight_inputs(named.as_uri())]
+
+    assert scanned == listed == [str((named / "notes.md").resolve())]
 
 
 @pytest.mark.asyncio

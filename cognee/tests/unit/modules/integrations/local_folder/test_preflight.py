@@ -15,6 +15,7 @@ from cognee.modules.integrations.local_folder.preflight import (
     preflight_ingest_data,
     register_preflight_hook,
 )
+from cognee.tasks.ingestion.data_item import DataItem
 
 
 @pytest.fixture(autouse=True)
@@ -208,7 +209,17 @@ async def test_a_file_url_is_scanned_as_the_file_it_names(tmp_path):
 
     inputs = await collect_preflight_inputs(document.as_uri())
 
-    assert inputs == [(document, None, str(document), document.name)]
+    assert inputs == [(document.resolve(), None, str(document.resolve()), document.name)]
+
+
+@pytest.mark.asyncio
+async def test_literal_text_is_scanned_as_text(tmp_path):
+    document = tmp_path / "notes.md"
+    document.write_text("not what is stored", encoding="utf-8")
+
+    for text in (str(document), "file:///no/such/file.md"):
+        inputs = await collect_preflight_inputs(DataItem(data=text, literal_text=True))
+        assert [(path, content) for path, content, _, _ in inputs] == [(None, text.encode())]
 
 
 def test_gitleaks_version_gate(monkeypatch):

@@ -4,7 +4,7 @@ import ntpath
 import os
 import posixpath
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 from cognee.base_config import get_base_config
@@ -213,8 +213,7 @@ def _candidate_local_path(value: str | Path) -> str | None:
         return None
     text = os.fspath(value)
     if text.startswith("file://"):
-        parsed = urlparse(text)
-        return url2pathname(unquote(parsed.path))
+        return url2pathname(urlparse(text).path)  # decodes percent escapes, once
     return text
 
 
