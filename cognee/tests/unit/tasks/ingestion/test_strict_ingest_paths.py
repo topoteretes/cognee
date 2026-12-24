@@ -945,7 +945,7 @@ async def test_documents_pin_takes_a_private_repositorys_documents(monkeypatch, 
     monkeypatch.setattr(
         add_impl,
         "resolve_authorized_user_dataset",
-        AsyncMock(return_value=(SimpleNamespace(id=uuid.uuid4()), dataset)),
+        AsyncMock(return_value=(SimpleNamespace(id=uuid.uuid4(), tenant_id=None), dataset)),
     )
     monkeypatch.setattr(add_impl, "resolve_dlt_sources", resolved)
 
@@ -958,3 +958,30 @@ async def test_documents_pin_takes_a_private_repositorys_documents(monkeypatch, 
 
     assert _file_names(resolved.await_args.args[0]) == ["README.md", "guide.md"]
     assert credentials == ["token"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "spec", ["HTTPS://gitlab.com/../../private", " https://gitlab.com/acme/repo?x=1"]
+)
+async def test_documents_of_a_url_come_from_a_clone_of_that_user(monkeypatch, tmp_path, spec):
+    # Read as written, either spelling is a local path, not an address: it would be listed
+    # from the server's own disk. And one user's clone is never another's.
+    from cognee.tasks.code_graph.resolve_repo import is_remote_repo, owner_clones_dir
+
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    calls = []
+
+    async def resolve_repo_source(spec, clones_dir=None, credentials=None, branch=None):
+        calls.append((spec, clones_dir))
+        return tmp_path
+
+    module = importlib.import_module("cognee.tasks.code_graph.resolve_repo")
+    monkeypatch.setattr(module, "resolve_repo_source", resolve_repo_source)
+    user = SimpleNamespace(id=uuid.uuid4(), tenant_id=None)
+
+    await resolve_data_directories(spec, user=user)
+
+    [(cloned, clones_dir)] = calls
+    assert is_remote_repo(cloned)
+    assert clones_dir == owner_clones_dir(user)

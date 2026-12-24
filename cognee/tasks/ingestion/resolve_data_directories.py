@@ -521,6 +521,7 @@ async def _resolve_detected_repository(
     Deferred imports: code_repo reaches back into this package (dlt_utils).
     """
     from cognee.tasks.code_graph.code_repo import (
+        _clones_dir_for,
         detect_code_project,
         repository_document_items,
         resolve_code_repository,
@@ -538,10 +539,18 @@ async def _resolve_detected_repository(
         )
         return repository_document_items(documents, attributes)
 
-    if code_repo_clone_url(spec) is not None:
+    clone_url = code_repo_clone_url(spec)
+    if clone_url is not None:
         if documents_only:
+            # The normalised URL, as the manifest route clones it: as written, "HTTPS://..."
+            # would be read as a local path.
             return documents_of(
-                await resolve_repo_source(spec, credentials=credentials, branch=branch)
+                await resolve_repo_source(
+                    clone_url,
+                    clones_dir=_clones_dir_for(user),
+                    credentials=credentials,
+                    branch=branch,
+                )
             )
         manifest_item, document_paths, _skipped = await resolve_code_repository_url(
             spec,
