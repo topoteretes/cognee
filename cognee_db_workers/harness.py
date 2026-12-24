@@ -380,16 +380,119 @@ _MAIN_MODULE_MUTATION_LOCK = threading.Lock()
 
 
 class spawn_without_main:
-    """Temporarily hide ``__main__.__spec__`` / ``__main__.__file__`` so that
-    ``multiprocessing``'s spawn bootstrap does not re-execute the parent's main
-    script in the child. Without this, the child re-imports every top-level
-    import performed by the main script — which for cognee means a ~200 MB
-    import tax every time a subprocess starts.
+    """Temporarily hide the parent's main module and isolate worker stdin.
+
+    Hiding __main__.__spec__ / __main__.__file__ prevents multiprocessing's
+    spawn bootstrap from re-executing the parent's main script in the child.
+    Otherwise, each worker can pay the parent's top-level import cost (about
+    200 MB for Cognee).
+
+    On Windows, the spawn bootstrap can also stall if a worker inherits the
+    host's STD_INPUT_HANDLE (for example, an MCP stdio pipe). Redirect only
+    the Win32 standard-input handle to NUL while Process.start() creates
+    the child. Python's already-open fd 0 in the parent remains untouched, and
+    the original Win32 handle is restored immediately afterwards.
     """
+
+    _STD_INPUT_HANDLE = 0xFFFFFFF6  # (DWORD)-10
+    _GENERIC_READ = 0x80000000
+    _FILE_SHARE_READ = 0x00000001
+    _FILE_SHARE_WRITE = 0x00000002
+    _OPEN_EXISTING = 3
+    _FILE_ATTRIBUTE_NORMAL = 0x00000080
+    _HANDLE_FLAG_INHERIT = 0x00000001
+    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    def __init__(self):
+        self._main = None
+        self._saved_spec = None
+        self._saved_file = None
+        self._kernel32 = None
+        self._saved_stdin_handle = None
+        self._nul_handle = None
+        self._stdin_redirected = False
+
+    def _redirect_stdin_for_spawn(self):
+        if os.name != "nt":
+            return
+
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._kernel32.GetStdHandle.argtypes = [ctypes.c_uint32]
+        self._kernel32.GetStdHandle.restype = ctypes.c_void_p
+        self._kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        self._kernel32.CreateFileW.restype = ctypes.c_void_p
+        self._kernel32.SetHandleInformation.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        self._kernel32.SetHandleInformation.restype = ctypes.c_int
+        self._kernel32.SetStdHandle.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+        self._kernel32.SetStdHandle.restype = ctypes.c_int
+        self._kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        self._kernel32.CloseHandle.restype = ctypes.c_int
+
+        self._saved_stdin_handle = self._kernel32.GetStdHandle(self._STD_INPUT_HANDLE)
+        nul_handle = self._kernel32.CreateFileW(
+            "NUL",
+            self._GENERIC_READ,
+            self._FILE_SHARE_READ | self._FILE_SHARE_WRITE,
+            None,
+            self._OPEN_EXISTING,
+            self._FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        if nul_handle in (None, self._INVALID_HANDLE_VALUE):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self._nul_handle = nul_handle
+
+        if not self._kernel32.SetHandleInformation(
+            self._nul_handle, self._HANDLE_FLAG_INHERIT, self._HANDLE_FLAG_INHERIT
+        ):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self._kernel32.CloseHandle(self._nul_handle)
+            self._nul_handle = None
+            raise error
+
+        if not self._kernel32.SetStdHandle(self._STD_INPUT_HANDLE, self._nul_handle):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self._kernel32.CloseHandle(self._nul_handle)
+            self._nul_handle = None
+            raise error
+
+        self._stdin_redirected = True
+
+    def _restore_stdin_after_spawn(self):
+        if self._kernel32 is None:
+            return
+
+        try:
+            if self._stdin_redirected and not self._kernel32.SetStdHandle(
+                self._STD_INPUT_HANDLE, self._saved_stdin_handle
+            ):
+                logger.warning(
+                    "Could not restore STD_INPUT_HANDLE after worker spawn: %s",
+                    ctypes.WinError(ctypes.get_last_error()),
+                )
+        finally:
+            self._stdin_redirected = False
+            if self._nul_handle not in (None, self._INVALID_HANDLE_VALUE):
+                self._kernel32.CloseHandle(self._nul_handle)
+            self._nul_handle = None
 
     def __enter__(self):
         _MAIN_MODULE_MUTATION_LOCK.acquire()
         try:
+            # Leave Python module state unchanged if Win32 setup fails.
+            self._redirect_stdin_for_spawn()
             main_mod = sys.modules.get("__main__")
             self._main = main_mod
             self._saved_spec = getattr(main_mod, "__spec__", None) if main_mod else None
@@ -408,24 +511,25 @@ class spawn_without_main:
                         "Ignoring exception in spawn_without_main.__enter__", exc_info=True
                     )
         except BaseException:
+            self._restore_stdin_after_spawn()
             _MAIN_MODULE_MUTATION_LOCK.release()
             raise
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
-            if self._main is None:
-                return False
-            try:
-                self._main.__spec__ = self._saved_spec
-            except Exception:
-                logger.debug("Ignoring exception in spawn_without_main.__exit__", exc_info=True)
-            try:
-                self._main.__file__ = self._saved_file
-            except Exception:
-                logger.debug("Ignoring exception in spawn_without_main.__exit__", exc_info=True)
+            if self._main is not None:
+                try:
+                    self._main.__spec__ = self._saved_spec
+                except Exception:
+                    logger.debug("Ignoring exception in spawn_without_main.__exit__", exc_info=True)
+                try:
+                    self._main.__file__ = self._saved_file
+                except Exception:
+                    logger.debug("Ignoring exception in spawn_without_main.__exit__", exc_info=True)
             return False
         finally:
+            self._restore_stdin_after_spawn()
             _MAIN_MODULE_MUTATION_LOCK.release()
 
 
