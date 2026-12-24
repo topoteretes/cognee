@@ -40,6 +40,7 @@ from .ingest_dlt_source import (
     _ROW_KEY_COLUMN,
     StagedSource,
     _compute_schema_hash,
+    _delete_staged_loads,
     _document_loads_schema,
     _emptied_staged_tables,
     _empty_staged_tables,
@@ -50,6 +51,7 @@ from .ingest_dlt_source import (
     _read_rows_from_tables,
     _read_single_table,
     _resolve_primary_key,
+    _staged_load_ids,
     _staging,
     _staging_connection,
 )
@@ -585,9 +587,12 @@ class RowState:
             f"AND {row_key_sql(other_keys, 'o')} IN :keys)"
         )
 
-    async def removed_rows(self, table_name: str, keys: list[str]) -> list[AppliedRow]:
-        """The applied rows of a table that are no longer staged."""
-        table = _qualified_table(self.staged.relational_config, table_name)
+    async def removed_rows(
+        self, table_name: str, keys: list[str], staged_in: str
+    ) -> list[AppliedRow]:
+        """The applied rows of a table whose key is no longer in ``staged_in``: the staged
+        table itself, or the one that holds the keys of all its rows."""
+        table = _qualified_table(self.staged.relational_config, staged_in)
         result = await self.conn.execute(
             text(
                 f"SELECT applied.row_key, applied.node_id FROM {self.rows} applied "
@@ -655,7 +660,12 @@ class SourceRead:
         max_rows: int,
         *,
         empty_after_read: bool,
+        has_cursors: bool = False,
     ):
+        self.has_cursors = has_cursors
+        # Whether tables read by a cursor are staged with every row: nothing is stored to
+        # add the new rows to, or the source is read whole.
+        self.read_everything = stored is None or stored.content_hash is None or max_rows > 0
         self.stored = stored
         self.primary_key = primary_key
         self.max_rows = max_rows
@@ -674,6 +684,8 @@ class SourceRead:
         self.changed: dict[str, dict[str, DltRowData]] = {}
         self.changes: SourceChanges | None = None
         self.emptied: frozenset[str] = frozenset()
+        # (staged load, {table read by a cursor: the dlt loads its staged rows came with}).
+        self.read_cursor_loads: list[tuple[StagedSource, dict[str, list[str]]]] = []
         # The fingerprint the applied records hold for each table, as the first load found
         # them: a table this sync does not stage keeps its own.
         self.applied_structure: dict[str, str] = {}
@@ -717,12 +729,30 @@ class SourceRead:
                 message=f"Failed to read rows from DLT database '{staged.dlt_db_name}': {error}"
             ) from error
         if read_again:
+            self.read_everything = True
             return False
+        cursor_tables = [name for name in staged.key_tables if name in staged.schema]
         if self.empty_after_read:
-            # The next replace load rewrites these tables from the source, and nothing
-            # reads them in between: the rows just read are all cognee keeps of them.
-            await _empty_staged_tables(staged)
+            # The next replace load rewrites these tables from the source: the rows just
+            # read are all cognee keeps of them.
+            await _empty_staged_tables(
+                staged, [name for name in staged.schema if name not in cursor_tables]
+            )
+        if staged.key_tables:
+            # The keys of a table read by a cursor are read again by every sync.
+            await _empty_staged_tables(staged, list(staged.key_tables.values()), record=False)
+        if cursor_tables:
+            # A table read by a cursor is appended to, and dlt will not send these rows
+            # again: they stay staged until the add has stored what was read from them
+            # (``empty_read_cursor_rows``), so an add that fails finds them at its retry.
+            self.read_cursor_loads.append((staged, await _staged_load_ids(staged, cursor_tables)))
         return True
+
+    async def empty_read_cursor_rows(self) -> None:
+        """Delete the rows this sync read from tables read by a cursor, by the dlt loads
+        they came with. Called once the add stored the manifest built from them."""
+        for staged, loads in self.read_cursor_loads:
+            await _delete_staged_loads(staged, loads)
 
     async def _read(self, staged: StagedSource) -> bool:
         """Read one load. True when every load has to be staged and read again."""
@@ -738,6 +768,10 @@ class SourceRead:
                 state = await RowState.open(staged, conn, self.stored.source_name)
                 if not self.started:
                     await self._first_load(state, staged)
+                if self.mode == "whole" and self.has_cursors and not self.read_everything:
+                    # The cursor tables were staged with their new rows only.
+                    self._start_over()
+                    return True
                 outcome = await self._read_tracked(state, staged, conn, emptied)
             if outcome is not None:
                 return outcome
@@ -800,7 +834,10 @@ class SourceRead:
             )
         for table_name, table_info in staged.schema.items():
             keys = key_columns(table_name, table_info, self.primary_key)
-            row_count, unique = await state.keys_are_unique(table_name, keys)
+            # A table read by a cursor is staged in part: the keys of all its rows are in
+            # the table staged next to it.
+            all_rows = staged.key_tables.get(table_name, table_name)
+            row_count, unique = await state.keys_are_unique(all_rows, keys)
             if not unique:
                 logger.info(
                     "Table '%s': rows share a key, so the rows of source '%s' are not "
@@ -912,7 +949,13 @@ class SourceRead:
                     await state.applied_count(table_name) + len(found) - len(applied)
                 )
             else:
-                changes.removed.extend(await state.removed_rows(table_name, self.keys[table_name]))
+                changes.removed.extend(
+                    await state.removed_rows(
+                        table_name,
+                        self.keys[table_name],
+                        staged_in=staged.key_tables.get(table_name, table_name),
+                    )
+                )
 
         # The unchanged rows the changed ones point at. One a foreign key finds by its
         # table's key is found among the applied rows, by that key: its table was staged

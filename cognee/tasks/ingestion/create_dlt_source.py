@@ -7,7 +7,13 @@ import re
 
 from cognee.shared.logging_utils import get_logger
 
-from .dlt_utils import SOURCE_LABEL_ATTR, SOURCE_NAME_ATTR, apply_dlt_runtime_defaults
+from .dlt_utils import (
+    CURSOR_TABLES_ATTR,
+    KEYS_TABLE_PREFIX,
+    SOURCE_LABEL_ATTR,
+    SOURCE_NAME_ATTR,
+    apply_dlt_runtime_defaults,
+)
 
 logger = get_logger("create_dlt_source")
 
@@ -53,6 +59,8 @@ def csv_source_name(filename: str) -> str:
 def create_dlt_source_from_connection_string(
     connection_string: str,
     query: str | None = None,
+    cursor_columns: dict[str, str] | None = None,
+    primary_key: str | None = None,
 ):
     """Auto-generate a dlt source from a database connection string with optional SQL query filtering.
 
@@ -89,7 +97,13 @@ def create_dlt_source_from_connection_string(
 
     try:
         source = _build_sql_source(
-            sql_database, sqlalchemy, connection_string, query, engine_kwargs
+            sql_database,
+            sqlalchemy,
+            connection_string,
+            query,
+            engine_kwargs,
+            cursor_columns,
+            primary_key,
         )
         setattr(source, SOURCE_NAME_ATTR, source_name)
         return source
@@ -110,7 +124,13 @@ def create_dlt_source_from_connection_string(
 
 
 def _build_sql_source(
-    sql_database, sqlalchemy, connection_string: str, query: str | None, engine_kwargs: dict
+    sql_database,
+    sqlalchemy,
+    connection_string: str,
+    query: str | None,
+    engine_kwargs: dict,
+    cursor_columns: dict[str, str] | None = None,
+    primary_key: str | None = None,
 ):
     # The pin travels in an engine built here: dlt takes an engine as credentials
     # across its whole supported range, and its ``engine_kwargs`` only in later
@@ -141,10 +161,70 @@ def _build_sql_source(
 
         source = sql_database(**source_kwargs)
     else:
+        source_kwargs = {"credentials": credentials}
         source = sql_database(credentials=credentials, resolve_foreign_keys=True)
+
+    if cursor_columns:
+        from dlt.sources.sql_database import sql_table
+
+        def keys_of(table_name: str, keys: list[str]):
+            """A resource that reads the key columns of every row of a table."""
+            return sql_table(
+                table=table_name,
+                included_columns=keys,
+                write_disposition="replace",
+                **{name: value for name, value in source_kwargs.items() if name != "table_names"}
+                | {"resolve_foreign_keys": False},
+            )
+
+        _read_by_cursor(source, cursor_columns, primary_key, keys_of)
 
     setattr(source, SOURCE_LABEL_ATTR, _database_label(connection_string))
     return source
+
+
+def _read_by_cursor(
+    source, cursor_columns: dict[str, str], primary_key: str | None, keys_of
+) -> None:
+    """Make the named tables of a SQL source read only what is new since the last sync.
+
+    ``cursor_columns`` is {table: column}; the column only grows when a row is added or
+    changed. Such a table is appended to its staging table, which cognee empties once it
+    has read it, so each sync stages only the rows past the last value seen (dlt keeps
+    that value in the pipeline's state; a ``replace`` load would reset it on every run).
+    A row that left the table is in no such load, so a second resource, built by
+    ``keys_of(table, key columns)``, reads the keys of all its rows and nothing else on
+    every sync (``CURSOR_TABLES_ATTR``).
+    """
+    import dlt
+
+    from cognee.exceptions import CogneeValidationError
+
+    from .ingest_dlt_source import _choose_primary_key
+
+    cursor_tables: dict[str, str] = {}
+    for table_name, column in cursor_columns.items():
+        resource = source.resources.get(table_name)
+        columns = resource.compute_table_schema().get("columns", {}) if resource else {}
+        if column not in columns:
+            raise CogneeValidationError(
+                message=f"cursor_columns names '{table_name}.{column}', which the database "
+                "source does not have.",
+                name="UnknownCursorColumn",
+            )
+        keys = _choose_primary_key(
+            primary_key,
+            {"primary_key": [name for name, hint in columns.items() if hint.get("primary_key")]},
+            list(columns),
+        )
+        resource.apply_hints(
+            incremental=dlt.sources.incremental(column), write_disposition="append"
+        )
+        keys_resource = keys_of(table_name, keys).with_name(f"{KEYS_TABLE_PREFIX}{table_name}")
+        keys_resource.apply_hints(table_name=keys_resource.name)
+        source.resources[keys_resource.name] = keys_resource
+        cursor_tables[table_name] = keys_resource.name
+    setattr(source, CURSOR_TABLES_ATTR, cursor_tables)
 
 
 def _database_source_name(connection_string: str) -> str:

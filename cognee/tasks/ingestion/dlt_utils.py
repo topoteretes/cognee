@@ -28,6 +28,13 @@ FORGET_TABLE_ATTR = "cognee_forget_table"
 # database's name), so its table nodes can say which database they belong to.
 SOURCE_LABEL_ATTR = "cognee_source_label"
 
+# The tables of a source that are read by a cursor (``cursor_columns``), each with the
+# resource that reads the keys of all its rows: {table resource name: keys resource name}.
+# A cursor table is staged with the rows that are new since the last sync only, so the
+# rows that left the source are found by their keys.
+CURSOR_TABLES_ATTR = "cognee_cursor_tables"
+# What the staging table of such a keys resource is named, before the table's own name.
+KEYS_TABLE_PREFIX = "cognee_keys_of_"
 # The name a table source's manifest is stored under, when it is not the dlt source's own:
 # dlt names every connection-string source ``sql_database``, so each database carries a
 # name of its own here (``create_dlt_source._database_source_name``).

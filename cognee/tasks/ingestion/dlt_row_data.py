@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,6 +47,7 @@ class DltRows(list[DltRowData]):
         loaded_tables: Iterable[str],
         emptied_tables: Iterable[str] = (),
         changes: Any = None,
+        after_commit: Callable[[], Awaitable[None]] | None = None,
     ):
         super().__init__(rows)
         self.loaded_tables = frozenset(loaded_tables)
@@ -54,3 +55,7 @@ class DltRows(list[DltRowData]):
         # For a table source read through its row state (``dlt_row_state.SourceChanges``):
         # what the rows are, the whole source or its changes, and what was found with them.
         self.changes = changes
+        # What is left to do in staging once the add stored what these rows became: the
+        # rows read from a table read by a cursor are deleted then, not before, since dlt
+        # does not send them again.
+        self.after_commit = after_commit

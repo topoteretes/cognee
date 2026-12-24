@@ -8,7 +8,11 @@ compatibility; an option given both ways is an error, never a merge.
 
 The read options (``primary_key``, ``write_disposition``, ``query``,
 ``max_rows_per_table``) decide what dlt reads from the source and apply to
-every dlt source, connectors included. The two selections
+every dlt source, connectors included. ``cursor_columns`` ({table: column})
+names, for tables of a database given as a connection string, a column that
+only grows when a row is added or changed (an update time, a sequence): a sync
+then reads only the rows past the last value it saw, and finds the rows that
+left the table by reading its keys. The two selections
 (``column_value_columns``, ``temporal_columns``) shape the graph built from
 relational rows and are ignored by document-tagged connector sources. A key
 left unset falls back to its ``IngestionConfig`` (``DLT_*`` env) default
@@ -42,6 +46,7 @@ class DltConfig(BaseModel):
     column_value_columns: dict[str, list[str]] | None = None
     temporal_columns: dict[str, list[str]] | None = None
     forget_empty_source: bool | None = None
+    cursor_columns: dict[str, str] | None = None
 
 
 DLT_OPTION_NAMES = frozenset(DltConfig.model_fields)
