@@ -24,10 +24,12 @@ def score_rows_against_queries(
     if not rows or not query_vectors:
         return scores
     queries = np.asarray(query_vectors, dtype=np.float32)
-    queries /= np.linalg.norm(queries, axis=1, keepdims=True)
+    query_norms = np.linalg.norm(queries, axis=1, keepdims=True)
+    queries /= np.where(query_norms == 0, 1.0, query_norms)
     row_ids = [parse_id(str(row_id)) for row_id, _ in rows]
     vectors = np.asarray([vector for _, vector in rows], dtype=np.float32)
-    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    vector_norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    vectors /= np.where(vector_norms == 0, 1.0, vector_norms)
     distances = 1.0 - queries @ vectors.T  # (queries, rows)
     for query_scores, row_distances in zip(scores, distances):
         query_scores.extend(
