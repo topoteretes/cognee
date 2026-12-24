@@ -221,7 +221,7 @@ def test_graph_sizes_script_reads_the_graph_files_ladybug_writes(tmp_path: Path)
     graph = tmp_path / "databases" / "owner" / "01a2cec4.lbug"
     graph.parent.mkdir(parents=True)
     graph.write_bytes(b"x" * 100)
-    script = team.GRAPH_SIZES_SCRIPT.replace("/cognee-storage/system", str(tmp_path))
+    script = team.GRAPH_SIZES_SCRIPT.replace("'/cognee-storage/system'", repr(str(tmp_path)))
 
     result = subprocess.run(
         [sys.executable, "-c", script], check=True, capture_output=True, text=True

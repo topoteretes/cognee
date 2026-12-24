@@ -20,6 +20,13 @@ dataset_graph_delete = (
 
 
 @pytest.fixture(autouse=True)
+def _one_store_per_dataset(monkeypatch):
+    # The corruption fallback needs per-dataset stores. Other test modules switch access
+    # control off for the whole session, so do not depend on the environment.
+    monkeypatch.setattr(dataset_graph_delete, "backend_access_control_enabled", lambda: True)
+
+
+@pytest.fixture(autouse=True)
 def mock_graph_engine_open():
     with (
         patch.object(dataset_graph_delete, "get_graph_engine", AsyncMock(), create=True),
