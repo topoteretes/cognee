@@ -8,10 +8,11 @@ import sys
 import tempfile
 import types
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 from urllib.error import URLError
 
 import pytest
+from typing_extensions import Self
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "cognee_ingest.py"
