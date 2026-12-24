@@ -107,6 +107,9 @@ async def sync_dataset_routes(
         return 0
     if rows_per_step is None:
         rows_per_step = _index_rows_per_write()
+    if rows_per_step < 1:
+        # A negative size would compare and copy nothing and say nothing.
+        raise ValueError(f"rows_per_step must be >= 1, got {rows_per_step}.")
 
     engine = await get_dataset_route_engine()
     if not await routing_width_matches(engine):

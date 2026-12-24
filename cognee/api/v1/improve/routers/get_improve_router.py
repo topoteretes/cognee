@@ -39,7 +39,13 @@ class ImprovePayloadDTO(InDTO):
     # How much one step of the index build reads and writes. A key left out, or
     # the whole object, means the server's IMPROVE_INDEX_* setting applies.
     global_context_index_config: GlobalContextIndexConfig | None = Field(
-        default=None, examples=[{"documents_per_page": 50, "rows_per_write": 100}]
+        default=None,
+        examples=[{"documents_per_page": 50, "rows_per_write": 100}],
+        description=(
+            "How much one step of the index build holds. The keys inside are snake_case, "
+            "'documents_per_page' and 'rows_per_write', as in the SDK; each an integer "
+            "of at least 1."
+        ),
     )
     build_truth_subspace: bool | None = Field(default=False)
     review_conflicts: bool | None = None
@@ -99,7 +105,8 @@ def get_improve_router() -> APIRouter:
           50). `rows_per_write`: index nodes one write holds and routing rows one step
           copies (`IMPROVE_INDEX_ROWS_PER_WRITE`, default 100). Larger values use more
           memory and make fewer reads and writes; the index stored is the same. A key
-          left out takes the server's setting.
+          left out takes the server's setting. The keys inside the object are snake_case,
+          also when the body is camelCase.
         - **review_conflicts** (Optional[bool]): Review conflicts using source documents and
           dates. Omitted or null follows `IMPROVE_REVIEW_CONFLICTS` (default true); skipped
           without an LLM.

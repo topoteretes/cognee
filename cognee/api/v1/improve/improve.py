@@ -362,6 +362,11 @@ async def improve(
 
     validate_distillation_mode(distillation_mode)
     kwargs, legacy_memify = _split_legacy_options(node_name, kwargs)
+    # An unknown key or a value below 1 is refused here, before anything is sent,
+    # recorded or written: the dataset is not created and no failed improve is recorded.
+    kwargs["global_context_index_config"] = validate_global_context_index_config(
+        kwargs.get("global_context_index_config")
+    )
     session_ids = [s for s in map(normalize_session_id, session_ids or []) if s]
 
     # The remote path forwards the raw values: a server applies its own env.
@@ -599,10 +604,8 @@ async def _resolve_inputs(
         capabilities=GraphCapabilities.assume_supported(),
         feedback_alpha=feedback_alpha,
         build_global_context_index=build_global_context_index,
-        # An unknown key or a value below 1 fails here, before the lock or any stage.
-        global_context_index_config=validate_global_context_index_config(
-            overrides.get("global_context_index_config")
-        ),
+        # Validated by improve() before it did anything else.
+        global_context_index_config=overrides.get("global_context_index_config", {}),
         build_truth_subspace=build_truth_subspace,
         review_conflicts=review_conflicts,
         checkout=checkout,

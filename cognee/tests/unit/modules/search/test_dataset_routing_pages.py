@@ -128,3 +128,18 @@ async def test_a_step_size_left_out_is_the_index_write_setting(monkeypatch):
 
     assert engine.read_sizes == [4, 4, 4]
     assert index_store.read_sizes == [4, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows_per_step", [0, -1])
+async def test_a_step_size_below_one_is_refused_and_touches_nothing(monkeypatch, rows_per_step):
+    dataset_id, document_ids, existing, desired, vectors = build()
+    engine = CountingEngine(existing=dict(existing))
+    _patch(monkeypatch, engine, {dataset_id: document_ids})
+
+    with pytest.raises(ValueError, match="rows_per_step must be >= 1"):
+        await sync_dataset_routes(
+            str(dataset_id), desired, CountingIndexStore(vectors), rows_per_step
+        )
+
+    assert (engine.read_sizes, engine.write_sizes, engine.deleted) == ([], [], [])
