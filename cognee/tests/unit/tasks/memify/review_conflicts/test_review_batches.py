@@ -8,8 +8,10 @@ batch at a time does.
 
 import asyncio
 import copy
+import gc
 import importlib
 import random
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -218,6 +220,61 @@ async def test_a_batch_read_while_an_earlier_one_was_finishing_is_read_again(mon
 
     assert script.reads() == [0, 1, 1]
     assert script.position("written", "batch 0") < script.position("call", 1, 0)
+
+
+def _watch_facts_held(script, monkeypatch):
+    """Return a function that lists the batches whose read facts are still held."""
+    scopes = []
+    read = script.read
+
+    async def watched_read(entity_ids, **kwargs):
+        scope = await read(entity_ids, **kwargs)
+        scopes.append(weakref.ref(scope))
+        return scope
+
+    def batches_held():
+        gc.collect()
+        return sorted(script.index_of(scope()) for scope in scopes if scope() is not None)
+
+    monkeypatch.setattr(plan_review, "read_batch_facts", watched_read)
+    return batches_held
+
+
+@pytest.mark.asyncio
+async def test_a_finished_batchs_facts_are_let_go_before_the_next_read(monkeypatch):
+    script = Script(monkeypatch, [["a"], ["b"], ["c"]], calls_per_batch=2)
+    batches_held = _watch_facts_held(script, monkeypatch)
+    held_at_read_start = []
+
+    async def note_what_is_held():
+        held_at_read_start.append(batches_held())
+
+    script.before_read = {0: note_what_is_held, 1: note_what_is_held, 2: note_what_is_held}
+
+    await finish(script.run(concurrent_batches=1))
+
+    assert script.reads() == [0, 1, 2]
+    assert held_at_read_start == [[], [], []]
+
+
+@pytest.mark.asyncio
+async def test_a_put_back_batchs_facts_are_let_go_while_it_waits(monkeypatch):
+    script = Script(monkeypatch, [["a"], ["b"], ["c"]], claims=[("a", "b")])
+    batches_held = _watch_facts_held(script, monkeypatch)
+    held_during_first_call = []
+
+    async def after_second_was_read():
+        while ("read done", 1, []) not in script.log:
+            await asyncio.sleep(0)
+        held_during_first_call.append(batches_held())
+
+    script.before_call = {(0, 0): after_second_was_read}  # batch 0 is still calling
+
+    await finish(script.run(concurrent_batches=3))
+
+    assert script.reads() == [0, 1, 2, 1]  # read, put back, read again
+    # Batch 1 was put back to wait for batch 0, so the facts of its first read are gone.
+    assert held_during_first_call == [[0, 2]]
 
 
 @pytest.mark.asyncio
