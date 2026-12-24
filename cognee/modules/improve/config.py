@@ -14,6 +14,7 @@ Environment variables (prefix ``IMPROVE_``)::
     IMPROVE_STAGES_DISABLED=a,b        # csv of stage names to skip
     IMPROVE_FEEDBACK_ALPHA=0.1         # learning rate for feedback weights, (0, 1]
     IMPROVE_REVIEW_CONFLICTS=true      # review source facts and dated conflicts
+    IMPROVE_REVIEW_CONCURRENT_BATCHES=1  # conflict review batches whose LLM calls wait together
     IMPROVE_GLOBAL_CONTEXT_INDEX=true  # build the global context index (dataset routing reads it)
     IMPROVE_INDEX_DOCUMENTS_PER_PAGE=50  # documents one read of the index build covers
     IMPROVE_INDEX_ROWS_PER_WRITE=100   # index nodes or routing rows one write of it holds
@@ -57,6 +58,12 @@ class ImproveConfig(BaseSettings):
     index_documents_per_page: int = Field(default=50, ge=1)
     index_rows_per_write: int = Field(default=100, ge=1)
     effective_date_key: str = "effective_date"
+    # Conflict review reads, reviews and writes its entities in batches. This many
+    # batches are in flight at once: their reads and LLM calls wait together, their
+    # writes stay one at a time, and a batch that shares a fact with an earlier one
+    # still runs after it, so the result is that of 1. Each batch in flight holds its
+    # own facts in memory. improve(review_concurrent_batches=...) overrides it per call.
+    review_concurrent_batches: int = 1
     # Debounce for automatic improves (plan item B6). The defaults mean "no
     # debounce": every trigger runs, exactly as today. With debounce_seconds
     # set and debounce_entries left at this default 1 — which fires on every
@@ -117,6 +124,13 @@ class ImproveConfig(BaseSettings):
     def _alpha_in_unit_interval(cls, value: float) -> float:
         if value <= 0 or value > 1:
             raise ValueError("feedback_alpha must be in range (0, 1]")
+        return value
+
+    @field_validator("review_concurrent_batches")
+    @classmethod
+    def _at_least_one_batch(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("review_concurrent_batches must be >= 1")
         return value
 
     @field_validator("trace_window_steps")

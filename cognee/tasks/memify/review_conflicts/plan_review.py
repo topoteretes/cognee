@@ -1,0 +1,179 @@
+"""Decide what one review run covers, and in which batches, before any fact is read.
+
+``plan_review`` is the run's first task. It reads the conflicts already stored, takes
+the candidate entities from the evidence table, orders them so that entities a claim
+links follow each other, and packs them into batches by how much evidence names them.
+The reviewer then reads, reviews and writes one batch at a time (``review_batches``),
+so a run holds the facts of the batches in flight, not of the whole graph.
+"""
+
+from collections import deque
+from collections.abc import Collection
+from dataclasses import dataclass, field
+from datetime import datetime
+from uuid import UUID
+
+from cognee.infrastructure.databases.graph import get_graph_engine
+from cognee.modules.pipelines.models import PipelineContext
+from cognee.modules.provenance.edge_evidence.lookup import get_entity_evidence
+from cognee.shared.logging_utils import get_logger
+
+from .models import ConflictsToFinalize, ReviewScope
+from .read_facts import (
+    StoredConflicts,
+    _get_dataset_id,
+    read_batch_facts,
+    read_dataset_node_ids,
+    read_stored_conflicts,
+)
+
+logger = get_logger("review_conflicts")
+
+# Evidence rows a batch's entities may be named by together. It sets how many facts a
+# run holds at once, and drops none: an entity named by more rows is a batch alone,
+# because a conflict is judged with all of its subject's facts in view.
+BATCH_EVIDENCE_ROWS = 1_000
+
+
+@dataclass
+class ReviewBatch:
+    """The entities one review reads, reviews and writes together."""
+
+    index: int
+    entity_ids: list[str]
+    # The stored conflicts whose subject is gone. The run's first batch drops them.
+    conflict_ids_to_drop: list[str] = field(default_factory=list)
+    # Earlier batches found to share a fact with this one. It starts after them.
+    waits_for: set[int] = field(default_factory=set)
+
+
+@dataclass
+class ReviewPlan:
+    """One run's batches, in the order they are reviewed, and what every batch reads against."""
+
+    dataset_id: str
+    since: datetime | None
+    dataset_node_ids: set[str] | None
+    # Read once. A finished batch's changes are kept here for the batches after it.
+    stored_conflicts: StoredConflicts
+    batches: list[ReviewBatch]
+    batch_of: dict[str, int]  # entity id -> the index of its batch
+
+    async def read_batch(self, batch: ReviewBatch) -> ReviewScope:
+        """Read the batch's facts as the graph holds them now."""
+        return await read_batch_facts(
+            batch.entity_ids,
+            dataset_id=self.dataset_id,
+            dataset_node_ids=self.dataset_node_ids,
+            since=self.since,
+            stored_conflicts=self.stored_conflicts,
+            conflict_ids_to_drop=batch.conflict_ids_to_drop,
+        )
+
+    def keep_conflict_changes(self, scope: ReviewScope, finalized: ConflictsToFinalize) -> None:
+        """Show later batches the conflicts a finished batch wrote or dropped.
+
+        Only the conflicts this batch changed are copied. Its scope may also hold another
+        batch's conflict, read before that batch rewrote it.
+        """
+        changed = {str(accepted.conflict.id) for accepted in finalized.accepted_conflicts}
+        changed.update(finalized.dropped_conflict_ids)
+        for conflict_id in changed:
+            if conflict_id in scope.conflicts:
+                self.stored_conflicts.by_id[conflict_id] = scope.conflicts[conflict_id]
+            else:
+                self.stored_conflicts.by_id.pop(conflict_id, None)
+
+
+def _order_linked_together(entity_ids: Collection[str], linked: dict[str, set[str]]) -> list[str]:
+    """The ids ordered so that entities a claim links follow each other.
+
+    Breadth-first from each id in turn, ids and neighbours sorted, so the order is the
+    same on every run. Linked entities then mostly share a batch: fewer facts are read by
+    two batches, and fewer batches have to wait for each other.
+    """
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for start in sorted(entity_ids):
+        if start in seen:
+            continue
+        seen.add(start)
+        queue = deque([start])
+        while queue:
+            current = queue.popleft()
+            ordered.append(current)
+            for other in sorted(linked.get(current, ())):
+                if other in entity_ids and other not in seen:
+                    seen.add(other)
+                    queue.append(other)
+    return ordered
+
+
+def _pack_batches(ordered: list[str], rows: dict[str, int]) -> list[list[str]]:
+    """Cut the ordered ids into batches of at most BATCH_EVIDENCE_ROWS evidence rows.
+
+    An entity without evidence counts as one row, so a batch never holds more entities
+    than rows. An entity above the limit is a batch alone.
+    """
+    batches: list[list[str]] = []
+    batch: list[str] = []
+    used = 0
+    for entity_id in ordered:
+        size = max(rows.get(entity_id, 0), 1)
+        if batch and used + size > BATCH_EVIDENCE_ROWS:
+            batches.append(batch)
+            batch, used = [], 0
+        batch.append(entity_id)
+        used += size
+    if batch:
+        batches.append(batch)
+    return batches
+
+
+async def plan_review(
+    data, entity_ids=None, since=None, ctx: PipelineContext | None = None
+) -> ReviewPlan:
+    """Choose the entities this run reviews and cut them into batches.
+
+    ``entity_ids=None`` reviews every entity that can be a subject: one that evidence
+    names, since a value group or a statement pair needs cited facts, or one that owns a
+    stored conflict. The ids are candidates, as a claim's target may be a Timestamp; the
+    read of each batch keeps the reviewable entities. The subjects of conflicts to repair
+    are always added.
+    """
+    dataset_id = _get_dataset_id(ctx)
+    graph_engine = await get_graph_engine()
+    dataset_node_ids = await read_dataset_node_ids(graph_engine, dataset_id)
+    stored_conflicts = await read_stored_conflicts(graph_engine, dataset_id, dataset_node_ids)
+    evidence = await get_entity_evidence(UUID(dataset_id), entity_ids)
+
+    if entity_ids is None:
+        selected = set(evidence.rows)
+        selected.update(str(conflict["about_id"]) for conflict in stored_conflicts.by_id.values())
+    else:
+        selected = {str(entity_id) for entity_id in entity_ids}
+    selected |= stored_conflicts.collect_subject_ids_to_review()
+    if dataset_node_ids is not None:
+        selected &= dataset_node_ids
+
+    groups = _pack_batches(_order_linked_together(selected, evidence.linked), evidence.rows)
+    if stored_conflicts.ids_to_drop and not groups:
+        # Nothing to review, but the conflicts of deleted subjects still have to go.
+        groups = [[]]
+    batches = [ReviewBatch(index, group) for index, group in enumerate(groups)]
+    if batches:
+        batches[0].conflict_ids_to_drop = list(stored_conflicts.ids_to_drop)
+    logger.info(
+        "Conflict review planned %d entities in %d batches for dataset %s",
+        len(selected),
+        len(batches),
+        dataset_id,
+    )
+    return ReviewPlan(
+        dataset_id=dataset_id,
+        since=since,
+        dataset_node_ids=dataset_node_ids,
+        stored_conflicts=stored_conflicts,
+        batches=batches,
+        batch_of={entity_id: batch.index for batch in batches for entity_id in batch.entity_ids},
+    )

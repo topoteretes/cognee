@@ -155,26 +155,37 @@ def _is_statement_pair(first: tuple, second: tuple) -> bool:
     )
 
 
-def find_statement_pairs(facts: dict[str, dict]) -> dict[str, list[set[str]]]:
-    """Per entity, the statement pairs worth showing: one thing stated with different figures.
+def find_paired_statements(
+    facts: dict[str, dict], new_fact_ids: dict[str, set[str]]
+) -> dict[str, set[str]]:
+    """Per entity, the statements worth showing: one thing stated with different figures.
 
     Amounts, dates, codes and measurements rarely become nodes, so a conflict of
-    that kind exists only in two chunk statements about the entity.
+    that kind exists only in two chunk statements about the entity. A statement is
+    kept when it pairs with another one. For an entity in ``new_fact_ids``, which has
+    facts observed since the last review, only a pair holding one of them counts.
+
+    The pairs themselves are not kept. Nothing reads a pair, and an entity mentioned in
+    thousands of chunks has millions of them.
     """
     statements: dict[str, list[tuple[str, tuple]]] = defaultdict(list)
     for fact in facts.values():
         if is_statement(fact):
             statements[fact["target"]].append((fact["id"], _extract_statement_features(fact)))
-    paired: dict[str, list[set[str]]] = {}
+    paired: dict[str, set[str]] = {}
     for entity_id, items in statements.items():
-        pairs = [
-            {first_id, second_id}
-            for index, (first_id, first) in enumerate(items)
-            for second_id, second in items[index + 1 :]
-            if _is_statement_pair(first, second)
-        ]
-        if pairs:
-            paired[entity_id] = pairs
+        new = new_fact_ids.get(entity_id)
+        members: set[str] = set()
+        for index, (first_id, first) in enumerate(items):
+            for second_id, second in items[index + 1 :]:
+                if new and first_id not in new and second_id not in new:
+                    continue
+                if first_id in members and second_id in members:
+                    continue
+                if _is_statement_pair(first, second):
+                    members.update((first_id, second_id))
+        if members:
+            paired[entity_id] = members
     return paired
 
 
@@ -187,7 +198,7 @@ class FactComparisons:
 
     facts_by_endpoint: dict[str, set[str]]  # node id -> the facts touching it
     value_groups: dict[str, list[set[str]]]  # entity id -> its value groups
-    statement_pairs: dict[str, list[set[str]]]  # entity id -> its statement pairs
+    paired_statements: dict[str, set[str]]  # entity id -> its statements that pair with another
 
 
 def find_fact_comparisons(
@@ -195,7 +206,7 @@ def find_fact_comparisons(
 ) -> FactComparisons:
     """What each entity's facts offer to compare, worked out once per run.
 
-    Per entity: the facts touching it, its value groups and its statement pairs, all
+    Per entity: the facts touching it, its value groups and its paired statements, all
     fixed by the read. On a run with ``since``, an entity with facts observed after it
     keeps only the groups and pairs holding one; an entity with none, such as the
     subject of a repair, keeps them all. Conflict support is not fixed: the writer
@@ -206,20 +217,18 @@ def find_fact_comparisons(
     for fact_id, fact in facts.items():
         for endpoint in get_endpoints(fact):
             facts_by_endpoint[endpoint].add(fact_id)
-    value_groups = find_value_groups(facts, nodes)
-    statement_pairs = find_statement_pairs(facts)
+    new_fact_ids: dict[str, set[str]] = {}
     for entity_id, fact_ids in facts_by_endpoint.items():
         new = {fact_id for fact_id in fact_ids if is_observed_since(facts[fact_id], since)}
         if new:
-            for comparisons_by_entity in (value_groups, statement_pairs):
-                kept = [
-                    comparison
-                    for comparison in comparisons_by_entity.pop(entity_id, [])
-                    if comparison & new
-                ]
-                if kept:
-                    comparisons_by_entity[entity_id] = kept
-    return FactComparisons(dict(facts_by_endpoint), value_groups, statement_pairs)
+            new_fact_ids[entity_id] = new
+    value_groups = find_value_groups(facts, nodes)
+    for entity_id, new in new_fact_ids.items():
+        kept = [group for group in value_groups.pop(entity_id, []) if group & new]
+        if kept:
+            value_groups[entity_id] = kept
+    paired_statements = find_paired_statements(facts, new_fact_ids)
+    return FactComparisons(dict(facts_by_endpoint), value_groups, paired_statements)
 
 
 # --- subjects and their sections ---------------------------------------------
@@ -235,7 +244,7 @@ def select_subject_ids(scope: ReviewScope, comparisons: FactComparisons) -> list
         entity_id
         for entity_id in scope.entities
         if entity_id in comparisons.value_groups
-        or entity_id in comparisons.statement_pairs
+        or entity_id in comparisons.paired_statements
         or entity_id in conflict_owner_ids
     ]
 
@@ -246,7 +255,7 @@ def select_section_facts(
     """A subject's group facts and paired statements, and its facts supporting a stored conflict."""
     return (
         set().union(*comparisons.value_groups.get(subject, []))
-        | set().union(*comparisons.statement_pairs.get(subject, []))
+        | comparisons.paired_statements.get(subject, set())
         | select_supporting_facts(
             scope.facts,
             comparisons.facts_by_endpoint.get(subject, set()),

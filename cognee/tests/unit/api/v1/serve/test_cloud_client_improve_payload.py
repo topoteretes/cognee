@@ -56,6 +56,7 @@ async def test_improve_forwards_every_option():
         build_truth_subspace=True,
         review_conflicts=True,
         feedback_alpha=0.4,
+        review_concurrent_batches=4,
         distillation_mode="default",
         run_in_background=True,
     )
@@ -69,6 +70,7 @@ async def test_improve_forwards_every_option():
         "build_truth_subspace": True,
         "review_conflicts": True,
         "feedback_alpha": 0.4,
+        "review_concurrent_batches": 4,
         "distillation_mode": "default",
         "run_in_background": True,
     }
