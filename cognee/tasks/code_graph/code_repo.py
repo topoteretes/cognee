@@ -501,14 +501,14 @@ def _names_no_directory(spec) -> bool:
     path, or a file.
 
     Read through the containment check every local path takes
-    (``resolve_local_path``), so a declared spec is never looked up outside the
+    (``resolve_ingest_path``), so a declared spec is never looked up outside the
     allowed roots. A path outside them is not judged here:
     ``resolve_repo_source`` refuses it with the containment error.
     """
-    from cognee.infrastructure.files.utils.local_path_safety import resolve_local_path
+    from cognee.infrastructure.files.utils.local_path_safety import resolve_ingest_path
 
     try:
-        return not resolve_local_path(spec, must_exist=True).is_dir()
+        return not resolve_ingest_path(spec, must_exist=True).is_dir()
     except FileNotFoundError:
         return True
     except ValueError:

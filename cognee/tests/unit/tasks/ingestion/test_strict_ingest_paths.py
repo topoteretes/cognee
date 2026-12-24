@@ -436,6 +436,25 @@ async def test_a_relative_path_cannot_reach_cognee_storage(
 
 
 @pytest.mark.asyncio
+async def test_a_declared_repository_cannot_be_cognee_storage(
+    monkeypatch, strict_sources_env, tmp_path
+):
+    from cognee.base_config import get_base_config
+    from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError, resolve_repo_source
+
+    storage = tmp_path / "system"
+    storage.mkdir()
+    monkeypatch.setattr(get_base_config(), "system_root_directory", str(storage))
+    monkeypatch.chdir(tmp_path)
+
+    for spec in (str(storage), "system"):
+        with pytest.raises(CodeRepositoryError, match="outside the allowed"):
+            await resolve_repo_source(spec)
+    allowed = strict_sources_env / "1"
+    assert await resolve_repo_source(str(allowed)) == allowed.resolve()
+
+
+@pytest.mark.asyncio
 async def test_a_relative_path_inside_an_allowed_root_still_works(monkeypatch, strict_sources_env):
     monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
     document = strict_sources_env / "1" / "notes.md"
@@ -452,7 +471,8 @@ async def test_add_scans_every_file_its_ignore_options_let_in(monkeypatch, stric
     preflight = importlib.import_module("cognee.modules.integrations.local_folder.preflight")
     monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
     folder = strict_sources_env / "1"
-    for name in ("notes.md", "node_modules/readme.md", "drafts/draft.md"):
+    # A code project is ingested with its excluded documents, so those are scanned as well.
+    for name in ("go.mod", "notes.md", "node_modules/readme.md", "drafts/draft.md"):
         (folder / name).parent.mkdir(exist_ok=True)
         (folder / name).write_text(name, encoding="utf-8")
     scanned = []
@@ -468,9 +488,9 @@ async def test_add_scans_every_file_its_ignore_options_let_in(monkeypatch, stric
             await add_impl.add(str(folder), dataset_name="probe", **options)
 
     assert scanned == [
-        ["draft.md", "notes.md"],
-        [".cogneeignore", "draft.md", "notes.md", "readme.md"],  # ingested too, as asked
-        ["notes.md"],
+        ["draft.md", "go.mod", "notes.md"],
+        [".cogneeignore", "draft.md", "go.mod", "notes.md", "readme.md"],
+        ["draft.md", "go.mod", "notes.md"],
     ]
 
 

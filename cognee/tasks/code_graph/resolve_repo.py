@@ -363,14 +363,14 @@ async def resolve_repo_source(
                 message=f"branch is only supported for remote repositories, but '{spec}' is a "
                 "local path. Check the branch out in that directory instead."
             )
-        from cognee.infrastructure.files.utils.local_path_safety import resolve_local_path
+        from cognee.infrastructure.files.utils.local_path_safety import resolve_ingest_path
 
         # Repo specs can arrive from outside the SDK (CLI arguments, API
         # callers), so local paths take the same containment check as
         # ingestion's local-file reads (enforced only when
         # COGNEE_ALLOWED_LOCAL_FILE_ROOTS is set).
         try:
-            path = resolve_local_path(spec)
+            path = resolve_ingest_path(spec)
         except ValueError:
             raise CodeRepositoryError(
                 message=f"Repository path '{spec}' is outside the allowed local roots. "

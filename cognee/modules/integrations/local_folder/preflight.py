@@ -154,7 +154,7 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
         list_local_directory_files,
     )
 
-    exclude, use_default_ignores = scoped_ignore_options()
+    _exclude, use_default_ignores = scoped_ignore_options()
     inputs: list[tuple[Path | None, bytes | None, str, str]] = []
 
     async def _one(item) -> None:
@@ -190,11 +190,10 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
                 inputs.append((local_path, None, str(local_path), local_path.name))
                 return
             if local_path is not None and local_path.is_dir():
-                # A one-shot folder ingest scans exactly the files the
-                # ingest listing would take from it, with add()'s ignore options.
+                # Every file the ingest could take. ``exclude`` is left out on purpose: a
+                # code project is ingested without it, so its excluded files are scanned.
                 for found in list_local_directory_files(
                     local_path,
-                    exclude=exclude,
                     use_default_ignores=use_default_ignores,
                     ingesting=False,
                 ):
