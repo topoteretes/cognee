@@ -76,6 +76,11 @@ class BedrockAdapter(LLMInterface):
         """Create Bedrock request with authentication."""
 
         merged_kwargs = {**self.llm_args, **kwargs}
+        if "max_tokens" in merged_kwargs:
+            # LiteLLM prefers max_completion_tokens when both limits are present.
+            merged_kwargs.pop("max_completion_tokens", None)
+        else:
+            merged_kwargs.setdefault("max_completion_tokens", self.max_completion_tokens)
         request_params = {
             "model": self.model,
             "custom_llm_provider": "bedrock",
