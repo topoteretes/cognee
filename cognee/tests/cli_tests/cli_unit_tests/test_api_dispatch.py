@@ -401,6 +401,7 @@ class TestImproveDispatch:
             "session_ids": ["s1"],
             "background": False,
             "feedback_alpha": 0.2,
+            "distillation_mode": "coding",
             "build_global_context_index": True,
             "build_truth_subspace": True,
             "review_conflicts": True,
@@ -431,6 +432,7 @@ class TestImproveDispatch:
             build_truth_subspace=True,
             review_conflicts=True,
             feedback_alpha=0.2,
+            distillation_mode="coding",
         )
 
     @patch("cognee.cli.api_dispatch.fmt")

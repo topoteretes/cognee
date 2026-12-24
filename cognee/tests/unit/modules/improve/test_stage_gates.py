@@ -176,6 +176,11 @@ async def test_distill_passes_the_checkout_and_reports_the_lessons_in_coding_mod
     # The gate reads the whole checkout, so one run opens it once for all its sessions.
     open_gate.assert_awaited_once_with("/work/shop")
     assert [call.kwargs["gate"] for call in distill.await_args_list] == [gate, gate]
+    assert [call.kwargs["distillation_mode"] for call in distill.await_args_list] == [
+        "coding",
+        "coding",
+    ]
+    assert summary_mod.publish_session_summary.await_args.kwargs["distillation_mode"] == "coding"
     assert result.lessons == {
         "stored": [{"session_id": "a", **stored}],
         "rejected": [{"session_id": "b", **rejected}],
@@ -187,6 +192,8 @@ async def test_distill_passes_the_checkout_and_reports_the_lessons_in_coding_mod
     plain = await DistillSessionsStage().run(_inputs(checkout="/work/shop"))
     assert plain.lessons is None and plain.run_info_stamp is None
     assert distill.await_args.kwargs["gate"] is None
+    assert distill.await_args.kwargs["distillation_mode"] == "default"
+    assert summary_mod.publish_session_summary.await_args.kwargs["distillation_mode"] == "default"
     open_gate.assert_awaited_once()
 
 
