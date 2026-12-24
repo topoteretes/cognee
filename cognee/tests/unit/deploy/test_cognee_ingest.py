@@ -7,7 +7,7 @@ import stat
 import sys
 import tempfile
 import types
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.error import URLError
 
@@ -381,9 +381,9 @@ def test_only_directory_rules_become_allowlist_paths(tmp_path: Path) -> None:
     )
 
     assert len(regexes) == 1  # file rules are still scanned
-    assert _matches(regexes, f"{tmp_path}/OPENSRC/cognee/.local-cache/uv/a.md")
-    assert not _matches(regexes, f"{tmp_path}/OPENSRC/local-cache/a.md")
-    assert not _matches(regexes, f"{tmp_path}/docs/not.local-cache.md")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/OPENSRC/cognee/.local-cache/uv/a.md")
+    assert not _matches(regexes, f"{tmp_path.as_posix()}/OPENSRC/local-cache/a.md")
+    assert not _matches(regexes, f"{tmp_path.as_posix()}/docs/not.local-cache.md")
 
 
 def test_glob_and_anchored_directory_rules(tmp_path: Path) -> None:
@@ -391,24 +391,36 @@ def test_glob_and_anchored_directory_rules(tmp_path: Path) -> None:
         ["*-worktrees/", "**/build/lib/", "a/b/"], tmp_path
     )
 
-    assert _matches(regexes, f"{tmp_path}/ProjectMeta-worktrees/x/docs/a.md")
-    assert not _matches(regexes, f"{tmp_path}/ProjectMeta/worktrees-notes/a.md")
-    assert _matches(regexes, f"{tmp_path}/pkg/build/lib/x.py")
-    assert _matches(regexes, f"{tmp_path}/a/b/file.md")  # anchored to the root
-    assert not _matches(regexes, f"{tmp_path}/other/a/b/file.md")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/ProjectMeta-worktrees/x/docs/a.md")
+    assert not _matches(regexes, f"{tmp_path.as_posix()}/ProjectMeta/worktrees-notes/a.md")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/pkg/build/lib/x.py")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/a/b/file.md")  # anchored to the root
+    assert not _matches(regexes, f"{tmp_path.as_posix()}/other/a/b/file.md")
 
 
 def test_a_reincluded_directory_is_not_allowlisted(tmp_path: Path) -> None:
     regexes = ingest.directory_allowlist_regexes([".cache/", "!.cache/", "dist/"], tmp_path)
 
-    assert not _matches(regexes, f"{tmp_path}/x/.cache/a.md")
-    assert _matches(regexes, f"{tmp_path}/x/dist/a.md")
+    assert not _matches(regexes, f"{tmp_path.as_posix()}/x/.cache/a.md")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/x/dist/a.md")
+
+
+def test_folder_rules_match_only_inside_the_scan_folder() -> None:
+    regexes = ingest.directory_allowlist_regexes(["tmp/", "scan/"], Path("/tmp/scan"))
+
+    assert not _matches(regexes, "/tmp/scan/0-notes.md")
+    assert _matches(regexes, "/tmp/scan/tmp/notes.md")
+    assert _matches(regexes, "/tmp/scan/docs/scan/notes.md")
+
+    # Gitleaks reports "/" separators on Windows too.
+    windows = ingest.directory_allowlist_regexes(["dist/"], PureWindowsPath("C:/Temp/scan"))
+    assert _matches(windows, "C:/Temp/scan/x/dist/notes.md")
 
 
 def test_built_in_rules_are_case_insensitive_like_the_server(tmp_path: Path) -> None:
     regexes = ingest.directory_allowlist_regexes(["node_modules/"], tmp_path, ignore_case=True)
 
-    assert _matches(regexes, f"{tmp_path}/web/Node_Modules/pkg/README.md")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/web/Node_Modules/pkg/README.md")
 
 
 def test_config_extends_only_the_default_ruleset(tmp_path: Path) -> None:

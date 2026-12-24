@@ -428,21 +428,30 @@ async def add(
     # is not a server path. Their own gate refuses the local ones here, like the
     # screen does: before anything is written, so a refused call leaves no
     # dataset behind.
-    if codegraph_config.get("treat_as_repository"):
-        from cognee.tasks.ingestion.resolve_data_directories import is_documents_only_enabled
+    from cognee.tasks.ingestion.resolve_data_directories import is_documents_only_enabled
 
-        if is_documents_only_enabled():
-            from cognee.modules.ingestion.exceptions import IngestionError
+    include_documents = codegraph_config.get("include_documents", True)
+    treat_as_repository = codegraph_config.get("treat_as_repository", False)
+    # Both ask for a code graph, which the pin refuses.
+    if is_documents_only_enabled() and (treat_as_repository or not include_documents):
+        from cognee.modules.ingestion.exceptions import IngestionError
 
-            raise IngestionError(
-                message="Codegraph repository ingestion is refused by COGNEE_DOCUMENTS_ONLY=true.",
-                status_code=400,
-            )
+        raise IngestionError(
+            message="Codegraph repository ingestion is refused by COGNEE_DOCUMENTS_ONLY=true.",
+            status_code=400,
+        )
+    if treat_as_repository:
         from cognee.tasks.code_graph.code_repo import require_access_for_declared_repositories
 
         require_access_for_declared_repositories(data)
     else:
         data = screen_server_paths(data)
+
+    from cognee.modules.ingestion.exceptions import IngestionError
+    from cognee.modules.integrations.local_folder.preflight import (
+        IngestPreflightBlockedError,
+        preflight_ingest_data,
+    )
 
     # Strict ingest (COGNEE_STRICT_INGEST_PATHS) + FR-0033 folder gate: refuse the
     # whole request before anything is created, so a refused request leaves no
@@ -457,20 +466,15 @@ async def add(
     ):
         preflight_strict_ingest(data)
 
-    # Ingest preflight hook (FR-0032): with a hook registered (the team stack's
-    # secret scan), server-path files and staged upload bytes are scanned
-    # before anything is stored; a block refuses the request whole with 400.
-    # No hook registered (upstream default) costs one env read.
-    from cognee.modules.ingestion.exceptions import IngestionError
-    from cognee.modules.integrations.local_folder.preflight import (
-        IngestPreflightBlockedError,
-        preflight_ingest_data,
-    )
-
-    try:
-        await preflight_ingest_data(data)
-    except IngestPreflightBlockedError as error:
-        raise IngestionError(message=str(error), status_code=400) from error
+        # Ingest preflight hook (FR-0032): with a hook registered (the team stack's
+        # secret scan), server-path files and staged upload bytes are scanned
+        # before anything is stored; a block refuses the request whole with 400.
+        # Inside the scope, so a folder is scanned with the ignore options it is
+        # ingested with. No hook registered (upstream default) costs one env read.
+        try:
+            await preflight_ingest_data(data)
+        except IngestPreflightBlockedError as error:
+            raise IngestionError(message=str(error), status_code=400) from error
 
     if preferred_loaders is not None:
         # A dict is one entry mapping loader names to their options; iterating it
@@ -554,8 +558,6 @@ async def add(
     # the defaults: no credentials, documents included. A call that sets a
     # codegraph_config option runs the same resolver here first, with the options; the
     # runner and the task above then see already-resolved items and pass them through.
-    include_documents = codegraph_config.get("include_documents", True)
-    treat_as_repository = codegraph_config.get("treat_as_repository", False)
     if codegraph_config.get("repo_credentials") or not include_documents or treat_as_repository:
         with ingest_ignore_scope(
             exclude,
@@ -580,7 +582,9 @@ async def add(
             if isinstance(item, DataItem)
             and (item.system_metadata or {}).get("source") == "code_repo"
         ]
-        if not repositories:
+        # Under documents_only or the pin a repository is its documents, with no manifest.
+        documents = [item for item in data if isinstance(item, DataItem) and item.cognee_path]
+        if not repositories and not documents:
             raise CogneeValidationError(
                 "codegraph_config applies to repositories, but nothing in data is one: pass a "
                 "GitHub/GitLab repository URL or a local code project directory."

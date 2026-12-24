@@ -10,6 +10,7 @@ from cognee.infrastructure.files.utils.local_path_safety import (
 )
 from cognee.modules.ingestion.exceptions import IngestionError
 from cognee.tasks.ingestion.resolve_data_directories import (
+    _resolve_existing_local_path,
     list_local_directory_files,
     resolve_data_directories,
 )
@@ -121,8 +122,11 @@ import importlib  # noqa: E402
 import io  # noqa: E402
 import uuid  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
-from unittest.mock import AsyncMock, patch  # noqa: E402
+from unittest.mock import AsyncMock, Mock, patch  # noqa: E402
 
+from cognee.modules.integrations.local_folder.preflight import (  # noqa: E402
+    collect_preflight_inputs,
+)
 from cognee.tasks.ingestion.data_item import DataItem  # noqa: E402
 from cognee.tasks.ingestion.strict_ingest_preflight import (  # noqa: E402
     preflight_strict_code_repos,
@@ -328,6 +332,168 @@ async def test_documents_pin_refuses_a_file_url_that_decodes_to_another_one(
         preflight_strict_ingest(url)
     with pytest.raises(IngestionError, match=refusal):
         await save_data_item_to_storage(url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", ["true", "false"])
+@pytest.mark.parametrize("form", ["path", "home", "file-url", "nested-file-url"])
+async def test_secret_scan_reads_the_file_the_saver_stores(
+    monkeypatch, strict_sources_env, form, strict
+):
+    # A spelling only the saver understands would store the file unscanned.
+    monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, strict)
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    folder = strict_sources_env / "1"
+    monkeypatch.setenv("HOME", str(folder))
+    monkeypatch.setenv("USERPROFILE", str(folder))
+    document = folder / "my notes.md"
+    document.write_text("content to scan", encoding="utf-8")
+    stem = _url_path(document.with_suffix("")).replace("%20", "%2520")
+    item = {
+        "path": str(document),
+        "home": "~/my notes.md",
+        "file-url": document.as_uri(),
+        "nested-file-url": f"file:file%3A//{stem}%252Emd",
+    }[form]
+    if form == "nested-file-url" and (os.name == "nt" or strict == "false"):
+        # Only strict mode on POSIX decodes the inner URL. Elsewhere it names no file.
+        with pytest.raises(IngestionError):
+            await save_data_item_to_storage(item)
+        with pytest.raises(IngestionError):
+            await collect_preflight_inputs(item)
+        return
+
+    stored = await save_data_item_to_storage(item)
+    [(scanned, _, _, _)] = await collect_preflight_inputs(item)
+
+    assert scanned is not None
+    assert scanned.as_uri() == stored == document.resolve().as_uri()
+
+
+@pytest.mark.asyncio
+async def test_a_folder_url_is_scanned_and_listed_as_the_same_folder(
+    monkeypatch, strict_sources_env
+):
+    # "%41" is part of the folder's name here, not an encoded "A".
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    for name in ("%41", "A"):
+        folder = strict_sources_env / "1" / name
+        folder.mkdir()
+        (folder / ".cogneeignore").write_text("", encoding="utf-8")
+        (folder / "notes.md").write_text(name, encoding="utf-8")
+    named = strict_sources_env / "1" / "%41"
+
+    listed = await resolve_data_directories(named.as_uri())
+    scanned = [str(path) for path, _, _, _ in await collect_preflight_inputs(named.as_uri())]
+
+    assert scanned == listed == [str((named / "notes.md").resolve())]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("documents_only", [True, False])
+@pytest.mark.parametrize("scheme", ["http", "https", "s3"])
+async def test_a_web_or_s3_address_never_names_a_local_folder(
+    monkeypatch, strict_sources_env, scheme, documents_only
+):
+    # As a path, "http://../<folder>" climbs out of "http:" to a real folder, which would be
+    # listed while the scan and the strict check see a web address.
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    (strict_sources_env / "1" / "notes.md").write_text("notes", encoding="utf-8")
+    monkeypatch.chdir(strict_sources_env)
+    address = f"{scheme}://../1"
+    assert Path(os.path.realpath(address)) == (strict_sources_env / "1").resolve()
+
+    assert _resolve_existing_local_path(address) is None
+    if scheme != "s3":  # listing S3 needs a bucket
+        assert await resolve_data_directories(address, documents_only=documents_only) == [address]
+
+
+@pytest.mark.asyncio
+async def test_a_relative_path_cannot_reach_cognee_storage(
+    monkeypatch, strict_sources_env, tmp_path
+):
+    # Strict mode limits every string that names something on disk, not only absolute paths.
+    from cognee.base_config import get_base_config
+
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    folder = tmp_path / "system" / "other_user"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(get_base_config(), "system_root_directory", str(folder.parent))
+    (folder / ".cogneeignore").write_text("", encoding="utf-8")
+    (folder / "notes.md").write_text("another user's document", encoding="utf-8")
+    monkeypatch.chdir(folder.parent)
+
+    for item in ("other_user", "x/../other_user", "other_user/notes.md"):
+        assert Path(item.removeprefix("x/../")).exists()
+        assert _resolve_existing_local_path(item) is None
+        assert await resolve_data_directories(item) == [item]
+        [(scanned, _, _, _)] = await collect_preflight_inputs(item)
+        assert scanned is None
+    stored = await save_data_item_to_storage("other_user/notes.md")
+    assert Path(get_data_file_path(stored)).read_text(encoding="utf-8") == "other_user/notes.md"
+    with pytest.raises(IngestionError, match="outside allowed"):
+        await save_data_item_to_storage("file:other_user/notes.md")
+
+
+@pytest.mark.asyncio
+async def test_a_declared_repository_cannot_be_cognee_storage(
+    monkeypatch, strict_sources_env, tmp_path
+):
+    from cognee.base_config import get_base_config
+    from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError, resolve_repo_source
+
+    storage = tmp_path / "system"
+    storage.mkdir()
+    monkeypatch.setattr(get_base_config(), "system_root_directory", str(storage))
+    monkeypatch.chdir(tmp_path)
+
+    for spec in (str(storage), "system"):
+        with pytest.raises(CodeRepositoryError, match="outside the allowed"):
+            await resolve_repo_source(spec)
+    allowed = strict_sources_env / "1"
+    assert await resolve_repo_source(str(allowed)) == allowed.resolve()
+
+
+@pytest.mark.asyncio
+async def test_a_relative_path_inside_an_allowed_root_still_works(monkeypatch, strict_sources_env):
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    document = strict_sources_env / "1" / "notes.md"
+    document.write_text("notes", encoding="utf-8")
+    monkeypatch.chdir(strict_sources_env)
+
+    assert await resolve_data_directories("1") == [str(document.resolve())]
+    assert await save_data_item_to_storage("1/notes.md") == document.resolve().as_uri()
+
+
+@pytest.mark.asyncio
+async def test_add_scans_every_file_its_ignore_options_let_in(monkeypatch, strict_sources_env):
+    add_impl = importlib.import_module("cognee.api.v1.add.add")
+    preflight = importlib.import_module("cognee.modules.integrations.local_folder.preflight")
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    folder = strict_sources_env / "1"
+    # A code project is ingested with its excluded documents, so those are scanned as well.
+    # A plain folder is ingested with what a "!" pattern lets back in.
+    (folder / ".cogneeignore").write_text("private.md\n", encoding="utf-8")
+    for name in ("private.md", "go.mod", "notes.md", "node_modules/readme.md", "drafts/draft.md"):
+        (folder / name).parent.mkdir(exist_ok=True)
+        (folder / name).write_text(name, encoding="utf-8")
+    scanned = []
+
+    async def hook(_scan_dir, origin_map):
+        scanned.append(sorted(Path(origin).name for origin in origin_map.values()))
+        return preflight.PreflightResult(status="blocked")
+
+    monkeypatch.setattr(preflight, "_hook", hook)
+    monkeypatch.setattr(preflight, "_loaded_from_env", True)
+    for options in ({}, {"use_default_ignores": False}, {"exclude": ["drafts/", "!private.md"]}):
+        with pytest.raises(IngestionError, match="preflight scan"):
+            await add_impl.add(str(folder), dataset_name="probe", **options)
+
+    assert scanned == [
+        ["draft.md", "go.mod", "notes.md"],
+        [".cogneeignore", "draft.md", "go.mod", "notes.md", "readme.md"],
+        ["draft.md", "go.mod", "notes.md", "private.md"],
+    ]
 
 
 @pytest.mark.asyncio
@@ -666,3 +832,156 @@ async def test_remember_session_memory_is_not_preflighted(strict_sources_env):
     add_to_session.assert_awaited_once()
     # The path-shaped string reached the session cache unchanged, as text.
     assert add_to_session.await_args.args[1] == "/etc/hostname"
+
+
+def _write_code_project(folder):
+    for name in ("go.mod", "main.go", "README.md", "notes.txt", "docs/guide.md"):
+        (folder / name).parent.mkdir(exist_ok=True)
+        (folder / name).write_text(name, encoding="utf-8")
+
+
+def _fake_clone(monkeypatch, folder) -> list:
+    """Make every repository URL "clone" to ``folder``; return the credentials it was given."""
+    used = []
+
+    async def resolve_repo_source(spec, clones_dir=None, credentials=None, branch=None):
+        used.append(credentials)
+        return folder
+
+    for name in ("resolve_repo", "code_repo"):
+        module = importlib.import_module(f"cognee.tasks.code_graph.{name}")
+        monkeypatch.setattr(module, "resolve_repo_source", resolve_repo_source)
+    return used
+
+
+def _file_names(items):
+    return sorted(Path(getattr(item, "data", item)).name for item in items)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("documents_only", [None, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("as_url", [False, True])
+async def test_documents_pin_takes_only_the_documents_of_a_repository(
+    monkeypatch, strict_sources_env, tmp_path, as_url, wrapped, documents_only
+):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    if as_url:
+        from cognee.base_config import get_base_config
+
+        folder = tmp_path / "clones" / "repo"  # outside the ingest roots, like a real clone
+        folder.mkdir(parents=True)
+        monkeypatch.setattr(get_base_config(), "repos_root_directory", str(folder.parent))
+        spec = "https://github.com/acme/repo"
+        _fake_clone(monkeypatch, folder)
+        # A server that accepts no caller paths still reads the clone it made itself.
+        # (Strict mode refuses cloned documents in the saver, pin or no pin.)
+        saver = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
+        monkeypatch.setattr(saver.settings, "accept_local_file_path", False)
+        monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, "false")
+    else:
+        folder = strict_sources_env / "1"
+        spec = str(folder)
+    _write_code_project(folder)
+    item = DataItem(data=spec, label="Acme") if wrapped else spec
+
+    items = await resolve_data_directories([item], documents_only=documents_only)
+
+    assert _file_names(items) == ["README.md", "guide.md"]
+    if wrapped:
+        assert {resolved.label for resolved in items} == {"Acme"}
+    for resolved in items:
+        # The file itself is stored, not its path as a text note.
+        stored = await save_data_item_to_storage(resolved)
+        assert Path(get_data_file_path(stored)).is_relative_to(folder.resolve())
+
+
+@pytest.mark.asyncio
+async def test_documents_pin_keeps_every_document_type_of_a_plain_folder(
+    monkeypatch, strict_sources_env
+):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    folder = strict_sources_env / "1"
+    _write_code_project(folder)
+    (folder / "go.mod").unlink()
+
+    items = await resolve_data_directories(str(folder))
+
+    assert _file_names(items) == ["README.md", "guide.md", "notes.txt"]
+
+
+@pytest.mark.asyncio
+async def test_documents_pin_refuses_a_code_graph_only_add(monkeypatch):
+    add_impl = importlib.import_module("cognee.api.v1.add.add")
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    monkeypatch.setattr(
+        "cognee.modules.preflight.validate_provider_config",
+        Mock(side_effect=RuntimeError("not refused")),
+    )
+
+    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+        await add_impl.add(
+            "https://github.com/acme/repo",
+            dataset_name="probe",
+            codegraph_config={"include_documents": False},
+        )
+
+
+@pytest.mark.asyncio
+async def test_documents_pin_takes_a_private_repositorys_documents(monkeypatch, tmp_path):
+    add_impl = importlib.import_module("cognee.api.v1.add.add")
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    folder = tmp_path / "clones" / "repo"
+    folder.mkdir(parents=True)
+    _write_code_project(folder)
+    credentials = _fake_clone(monkeypatch, folder)
+    dataset = SimpleNamespace(id=uuid.uuid4(), name="probe")
+    resolved = AsyncMock(side_effect=RuntimeError("resolved"))
+    monkeypatch.setattr("cognee.modules.preflight.validate_provider_config", Mock())
+    monkeypatch.setattr("cognee.modules.migrations.startup.run_migrations_and_block", AsyncMock())
+    monkeypatch.setattr(add_impl, "setup", AsyncMock())
+    monkeypatch.setattr(
+        add_impl,
+        "resolve_authorized_user_dataset",
+        AsyncMock(return_value=(SimpleNamespace(id=uuid.uuid4(), tenant_id=None), dataset)),
+    )
+    monkeypatch.setattr(add_impl, "resolve_dlt_sources", resolved)
+
+    with pytest.raises(RuntimeError, match="resolved"):
+        await add_impl.add(
+            "https://github.com/acme/repo",
+            dataset_name="probe",
+            codegraph_config={"repo_credentials": "token"},
+        )
+
+    assert _file_names(resolved.await_args.args[0]) == ["README.md", "guide.md"]
+    assert credentials == ["token"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "spec", ["HTTPS://gitlab.com/../../private", " https://gitlab.com/acme/repo?x=1"]
+)
+async def test_documents_of_a_url_come_from_a_clone_of_that_user(monkeypatch, tmp_path, spec):
+    # Read as written, either spelling is a local path, not an address: it would be listed
+    # from the server's own disk. And one user's clone is never another's.
+    from cognee.tasks.code_graph.resolve_repo import is_remote_repo, owner_clones_dir
+
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    calls = []
+
+    async def resolve_repo_source(spec, clones_dir=None, credentials=None, branch=None):
+        calls.append((spec, clones_dir))
+        return tmp_path
+
+    module = importlib.import_module("cognee.tasks.code_graph.resolve_repo")
+    monkeypatch.setattr(module, "resolve_repo_source", resolve_repo_source)
+    user = SimpleNamespace(id=uuid.uuid4(), tenant_id=None)
+
+    await resolve_data_directories(spec, user=user)
+
+    [(cloned, clones_dir)] = calls
+    assert is_remote_repo(cloned)
+    assert clones_dir == owner_clones_dir(user)
