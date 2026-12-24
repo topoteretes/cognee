@@ -77,6 +77,20 @@ async def test_improve_forwards_every_option():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("config", [None, {}, 0, "", []])
+async def test_improve_leaves_validation_of_explicit_review_options_to_the_server(config):
+    client, posts = _client_with_recorder()
+
+    await client.improve("docs", review_conflicts_config=config)
+
+    payload = posts[0][1]
+    if config is None:
+        assert "review_conflicts_config" not in payload
+    else:
+        assert payload["review_conflicts_config"] == config
+
+
+@pytest.mark.asyncio
 async def test_improve_sends_an_explicit_review_conflicts_false():
     """False must reach the server, or its on-by-default review would run anyway."""
     client, posts = _client_with_recorder()

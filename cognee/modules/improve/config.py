@@ -29,7 +29,15 @@ Environment variables (prefix ``IMPROVE_``)::
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, ConfigDict, Field, TypeAdapter, field_validator, with_config
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    field_validator,
+    with_config,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from typing_extensions import TypedDict
 
@@ -41,24 +49,28 @@ from .constants import DEFAULT_FEEDBACK_ALPHA
 logger = get_logger("improve")
 
 
+_BatchSize = Annotated[int, Field(ge=1)]
+
+
 @with_config(ConfigDict(extra="forbid", strict=True))
 class ReviewConflictsConfig(TypedDict, total=False):
     """How much conflict review reads and runs at once, as ``improve(review_conflicts_config=...)``.
 
-    A key left out takes its ``IMPROVE_REVIEW_*`` setting. Both trade memory for speed
-    and neither leaves a fact out of the review.
+    A missing key takes its ``IMPROVE_REVIEW_*`` setting. The defaults are 1,000
+    evidence rows per batch and one concurrent batch. Larger values are allowed.
+    Each subject keeps all of its facts, even when it exceeds the batch size.
     """
 
     # Evidence rows the entities of one batch may be named by together, so about how
     # many facts one read holds. An entity named by more rows is a batch alone,
     # because a conflict is judged with all of its subject's facts in view. Larger
     # batches make fewer reads and put more subjects before the LLM at once.
-    evidence_rows_per_batch: Annotated[int, Field(ge=1)]
+    evidence_rows_per_batch: _BatchSize
     # Batches in flight at once: their reads and LLM calls wait together, their
     # writes stay one at a time, and a batch that shares a fact with an earlier one
     # still runs after it, so the result is that of 1. Each batch in flight holds
     # its own facts in memory.
-    concurrent_batches: Annotated[int, Field(ge=1)]
+    concurrent_batches: _BatchSize
 
 
 _REVIEW_CONFLICTS_CONFIG = TypeAdapter(ReviewConflictsConfig)
@@ -71,18 +83,13 @@ def validate_review_conflicts_config(
     return _REVIEW_CONFLICTS_CONFIG.validate_python({} if config is None else config)
 
 
-def resolve_review_conflicts_config(
-    config: ReviewConflictsConfig | None,
-) -> ReviewConflictsConfig:
-    """Every option of one review: the call's own, then the ``IMPROVE_REVIEW_*`` settings."""
-    options = validate_review_conflicts_config(config)
-    settings = get_improve_config()
-    return {
-        "evidence_rows_per_batch": options.get(
-            "evidence_rows_per_batch", settings.review_evidence_rows_per_batch
-        ),
-        "concurrent_batches": options.get("concurrent_batches", settings.review_concurrent_batches),
-    }
+class ReviewBatchOptions(BaseModel):
+    """Batch size and concurrency fixed for a local review, including the run's defaults."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    evidence_rows_per_batch: _BatchSize
+    concurrent_batches: _BatchSize
 
 
 class ImproveConfig(BaseSettings):
@@ -142,6 +149,16 @@ class ImproveConfig(BaseSettings):
     )
 
     model_config = SettingsConfigDict(env_prefix="IMPROVE_", extra="ignore")
+
+    def review_batch_options(self, options: ReviewConflictsConfig) -> ReviewBatchOptions:
+        """Fill missing keys of the validated overrides from this run's settings."""
+        # Both the caller's overrides and the settings have already been validated.
+        return ReviewBatchOptions.model_construct(
+            evidence_rows_per_batch=options.get(
+                "evidence_rows_per_batch", self.review_evidence_rows_per_batch
+            ),
+            concurrent_batches=options.get("concurrent_batches", self.review_concurrent_batches),
+        )
 
     @property
     def coding_distillation(self) -> bool:

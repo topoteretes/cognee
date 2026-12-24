@@ -8,8 +8,10 @@ from uuid import UUID
 from cognee.exceptions import CogneeValidationError
 from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.improve.config import (
+    ReviewBatchOptions,
     ReviewConflictsConfig,
-    resolve_review_conflicts_config,
+    get_improve_config,
+    validate_review_conflicts_config,
 )
 from cognee.modules.improve.result import first_run_info
 from cognee.modules.memify import run_memify_tasks
@@ -68,17 +70,21 @@ async def review_conflicts_pipeline(
     *,
     entity_ids: list[str] | None = None,
     since: datetime | None = None,
-    config: ReviewConflictsConfig | None = None,
+    config: ReviewConflictsConfig | ReviewBatchOptions | None = None,
 ) -> ConflictReviewResult:
     """Plan the entities to review in batches, then read, review and write one batch at a time.
 
     ``entity_ids=None`` reviews every entity that can be a subject. Each batch's facts
     are read when its turn comes and let go once its conflicts are written, so a run's
-    memory follows the batches in flight and not the size of the graph. ``config``
-    sets how large a batch is and how many are in flight at once; a key it leaves out
-    takes its ``IMPROVE_REVIEW_*`` setting.
+    memory during review follows the batches in flight. Planning still reads claim
+    pairs across the dataset. Direct calls use ``IMPROVE_REVIEW_*`` defaults for
+    omitted options. The improve stage supplies the options resolved for its run.
     """
-    options = resolve_review_conflicts_config(config)
+    if isinstance(config, ReviewBatchOptions):
+        options = config
+    else:
+        overrides = validate_review_conflicts_config(config)
+        options = get_improve_config().review_batch_options(overrides)
     dataset_id = await _resolve_writable_dataset_id(dataset, user)
     # The runner returns only the run's status, so the reviewer reports the subjects
     # it could not review, and those too large for one call, by filling these lists.
@@ -90,7 +96,7 @@ async def review_conflicts_pipeline(
                 plan_review,
                 entity_ids=entity_ids,
                 since=since,
-                evidence_rows_per_batch=options["evidence_rows_per_batch"],
+                evidence_rows_per_batch=options.evidence_rows_per_batch,
                 needs_llm=False,
             )
         ],
@@ -99,7 +105,7 @@ async def review_conflicts_pipeline(
                 review_batches,
                 failed_entity_ids=failed_entity_ids,
                 skipped_entity_ids=skipped_entity_ids,
-                concurrent_batches=options["concurrent_batches"],
+                concurrent_batches=options.concurrent_batches,
             ),
             Task(write_conflicts, batch_size=1, needs_llm=False),
         ],

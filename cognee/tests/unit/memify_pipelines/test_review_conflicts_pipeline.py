@@ -11,7 +11,6 @@ from cognee.modules.improve import ImproveConfig
 from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunCompleted
 
 module = importlib.import_module("cognee.memify_pipelines.review_conflicts_pipeline")
-improve_config = importlib.import_module("cognee.modules.improve.config")
 
 
 @pytest.mark.asyncio
@@ -85,7 +84,7 @@ async def test_a_key_the_call_leaves_out_takes_its_setting(monkeypatch):
     settings = ImproveConfig(
         _env_file=None, review_evidence_rows_per_batch=400, review_concurrent_batches=5
     )
-    monkeypatch.setattr(improve_config, "get_improve_config", lambda: settings)
+    monkeypatch.setattr(module, "get_improve_config", lambda: settings)
     completed = PipelineRunCompleted(
         pipeline_run_id=uuid4(), dataset_id=dataset_id, dataset_name="test", status="completed"
     )
@@ -105,12 +104,35 @@ async def test_a_key_the_call_leaves_out_takes_its_setting(monkeypatch):
     await module.review_conflicts_pipeline("test", user, config={"concurrent_batches": 2})
     assert sizes() == (400, 2)
 
+    # The stage has already validated overrides and filled defaults. The pipeline
+    # must use that snapshot even if the global settings have since changed.
+    options = settings.review_batch_options({"evidence_rows_per_batch": 5000})
+    monkeypatch.setattr(module, "get_improve_config", lambda: pytest.fail("read defaults again"))
+    monkeypatch.setattr(
+        module, "validate_review_conflicts_config", lambda _: pytest.fail("revalidated")
+    )
+    await module.review_conflicts_pipeline("test", user, config=options)
+    assert sizes() == (5000, 5)
+
 
 @pytest.mark.asyncio
 async def test_an_invalid_config_is_refused_before_the_dataset_is_read(monkeypatch):
     authorized = AsyncMock()
     monkeypatch.setattr(module, "get_authorized_existing_datasets", authorized)
-    for refused in ({"concurrent_batches": 0}, {"batches": 2}, {"evidence_rows_per_batch": "9"}):
+    for refused in (
+        0,
+        [],
+        "",
+        {"concurrent_batches": 0},
+        {"batches": 2},
+        {"evidence_rows_per_batch": "9"},
+    ):
         with pytest.raises(ValueError):
             await module.review_conflicts_pipeline("test", SimpleNamespace(), config=refused)
     authorized.assert_not_awaited()
+
+
+def test_explicit_batch_options_require_positive_integers():
+    for refused in (0, -1, True, "1"):
+        with pytest.raises(ValueError):
+            module.ReviewBatchOptions(evidence_rows_per_batch=5000, concurrent_batches=refused)

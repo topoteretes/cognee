@@ -373,9 +373,10 @@ async def improve(
     kwargs["global_context_index_config"] = validate_global_context_index_config(
         kwargs.get("global_context_index_config")
     )
-    kwargs["review_conflicts_config"] = validate_review_conflicts_config(
-        kwargs.get("review_conflicts_config")
-    )
+    if kwargs.get("review_conflicts_config") is not None:
+        kwargs["review_conflicts_config"] = validate_review_conflicts_config(
+            kwargs["review_conflicts_config"]
+        )
     session_ids = [s for s in map(normalize_session_id, session_ids or []) if s]
 
     # The remote path forwards the raw values: a server applies its own env.
@@ -617,8 +618,9 @@ async def _resolve_inputs(
         global_context_index_config=overrides.get("global_context_index_config", {}),
         build_truth_subspace=build_truth_subspace,
         review_conflicts=review_conflicts,
-        # Validated by improve() before it did anything else.
-        review_conflicts_config=overrides.get("review_conflicts_config", {}),
+        review_conflicts_config=config.review_batch_options(
+            overrides.get("review_conflicts_config") or {}
+        ),
         checkout=checkout,
         legacy_memify=legacy_memify,
     )
