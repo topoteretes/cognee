@@ -112,6 +112,26 @@ async def test_first_review_plans_every_entity_evidence_names_and_every_conflict
 
 
 @pytest.mark.asyncio
+async def test_moved_chunk_statements_select_the_canonical_once_and_keep_its_batch_weight(
+    setup, monkeypatch
+):
+    graph, evidence = setup.graph, setup.evidence
+    canonical, other = graph.node("Acme"), graph.node("Other")
+    chunk = graph.node("statement", "DocumentChunk")
+    old = str(uuid4())
+    edge_id = graph.edge(chunk, canonical, "contains", edge_text="Acme employed 10 staff.")
+    evidence.rows.update({old: 1, canonical: 1, other: 1})
+    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 2)
+    lookup = AsyncMock(return_value={str(edge_id): (chunk, old)})
+    monkeypatch.setattr(plan_review, "get_evidence_endpoints", lookup)
+
+    plan = await plan_review.plan_review(None, ctx=setup.ctx)
+
+    lookup.assert_awaited_once_with(UUID(setup.dataset_id), [old])
+    assert sorted(b.entity_ids for b in plan.batches) == sorted([[canonical], [other]])
+
+
+@pytest.mark.asyncio
 async def test_given_entities_are_planned_with_the_subjects_of_conflicts_to_repair(setup):
     graph, evidence = setup.graph, setup.evidence
     acme, alice, repaired = [graph.node(name) for name in ("Acme", "Alice", "Repaired")]
@@ -125,6 +145,26 @@ async def test_given_entities_are_planned_with_the_subjects_of_conflicts_to_repa
     assert sorted(plan.batch_of) == sorted([acme, repaired])
     assert plan.stored_conflicts.ids_to_review == [pending]
     assert plan.batches[0].conflict_ids_to_drop == []
+
+
+@pytest.mark.asyncio
+async def test_a_subject_to_repair_is_sized_and_ordered_by_its_evidence(setup, monkeypatch):
+    graph, evidence = setup.graph, setup.evidence
+    acme, alice, hub, partner = [graph.node(name) for name in ("Acme", "Alice", "Hub", "Partner")]
+    chunk = graph.node("source", "DocumentChunk")
+    evidence.rows.update({acme: 2, alice: 1, hub: 500, partner: 1})
+    link(evidence, hub, partner)
+    conflict(graph, setup.dataset_id, hub, [alice], [chunk], write_pending=True)
+    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 10)
+
+    # The run names three entities; the hub joins it only as the subject of a repair.
+    plan = await plan_review.plan_review([{}], entity_ids=[acme, alice, partner], ctx=setup.ctx)
+
+    # More rows name the hub than a batch holds, so it is a batch alone.
+    assert plan.batches[plan.batch_of[hub]].entity_ids == [hub]
+    # The claim that links it to an entity of the run keeps the two next to each other.
+    ordered = [entity_id for batch in plan.batches for entity_id in batch.entity_ids]
+    assert abs(ordered.index(hub) - ordered.index(partner)) == 1
 
 
 @pytest.mark.asyncio

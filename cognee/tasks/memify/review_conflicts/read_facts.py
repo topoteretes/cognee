@@ -8,7 +8,7 @@ the same way, against the conflicts the plan already holds. Which entities are
 worth a call is the reviewer's decision.
 """
 
-from collections.abc import Collection
+from collections.abc import AsyncIterator, Collection
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from uuid import UUID
@@ -68,17 +68,20 @@ async def _read_nodes_or_raise(graph_engine, node_ids) -> list[dict]:
     return _to_property_dicts(nodes)
 
 
-async def _read_node_kinds(graph_engine, node_ids: list[str]) -> dict[str, dict]:
-    """Which of these nodes exist, each with its type and internal flag only, read in pages."""
-    kinds: dict[str, dict] = {}
+async def read_nodes_in_pages(graph_engine, node_ids: list[str]) -> AsyncIterator[dict]:
+    """Yield existing nodes a page at a time without retaining their text across pages."""
     for start in range(0, len(node_ids), NODE_KIND_PAGE_SIZE):
         page = node_ids[start : start + NODE_KIND_PAGE_SIZE]
         for node in await _read_nodes_or_raise(graph_engine, page):
-            kinds[str(node["id"])] = {
-                "type": node.get("type"),
-                INTERNAL_PROPERTY: node.get(INTERNAL_PROPERTY),
-            }
-    return kinds
+            yield node
+
+
+async def _read_node_kinds(graph_engine, node_ids: list[str]) -> dict[str, dict]:
+    """Which of these nodes exist, each with its type and internal flag only, read in pages."""
+    return {
+        node["id"]: {"type": node.get("type"), INTERNAL_PROPERTY: node.get(INTERNAL_PROPERTY)}
+        async for node in read_nodes_in_pages(graph_engine, node_ids)
+    }
 
 
 async def read_dataset_node_ids(graph_engine, dataset_id: str) -> set[str] | None:
