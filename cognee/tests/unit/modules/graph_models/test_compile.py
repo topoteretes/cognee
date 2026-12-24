@@ -73,6 +73,33 @@ def test_identity_fields_emitted_in_metadata_defaults():
     assert org_default["identity_fields"] == ["name"]
 
 
+def test_type_marker_indexed_by_name_not_entity_index_fields():
+    # The marker only has name/metadata properties, so copying the entity's
+    # custom index_fields onto it would point at fields it does not have and
+    # index_data_points would silently drop the marker from the vector index.
+    spec = {
+        "root": "Person",
+        "entities": [
+            {
+                "name": "Person",
+                "index_fields": ["age"],
+                "fields": [
+                    {"kind": "primitive", "name": "age", "primitive_type": "number"},
+                ],
+            },
+        ],
+    }
+    schema = graph_spec_to_json_schema(spec)
+
+    marker = schema["$defs"]["PersonType"]
+    assert set(marker["properties"]) == {"name", "metadata"}
+    assert marker["properties"]["metadata"]["default"]["index_fields"] == ["name"]
+
+    # The entity itself keeps its custom index_fields.
+    person_default = schema["$defs"]["Person"]["properties"]["metadata"]["default"]
+    assert person_default["index_fields"] == ["age"]
+
+
 def test_identity_fields_opt_out():
     spec = {
         "entities": [
