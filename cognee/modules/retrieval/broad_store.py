@@ -14,6 +14,7 @@ import email
 import email.utils
 import io
 import json
+import math
 import re
 import sqlite3
 import time
@@ -31,6 +32,8 @@ TABLE_MIN_AGREEMENT = 0.95
 TABLE_SEPARATORS = (",", "\t", "|", ";")
 # A column is numeric when at least this share of its non-empty values are numbers.
 NUMERIC_SHARE = 0.95
+# Most digits a signed 64-bit integer can have.
+INT64_DIGITS = 19
 # Values of a line kept as columns v1 ... v8.
 LINE_VALUES = 8
 # Line shapes are shown only when the text is templated: at most this many distinct
@@ -95,16 +98,33 @@ class _Built:
     foreign_keys: set[str] = field(default_factory=set)
 
 
-def _number(value: str) -> int | float | None:
-    """The value as a number, or None. An id with a leading zero ("00123") stays text."""
+def _number_text(value: str) -> str | None:
+    """The number as written, without commas, or None. An id ("00123") is not a number."""
     cleaned = value.strip()
     if not _NUMBER.fullmatch(cleaned):
         return None
     digits = cleaned.lstrip("+-")
     if len(digits) > 1 and digits[0] == "0" and digits[1] != ".":
         return None
-    number = float(cleaned.replace(",", ""))
-    return int(number) if "." not in cleaned and number.is_integer() else number
+    return cleaned.replace(",", "")
+
+
+def _number(value: str) -> int | float | None:
+    """The value as a number, or None. An id with a leading zero ("00123") stays text."""
+    raw = _number_text(value)
+    if raw is None:
+        return None
+    if "." not in raw:
+        # Checked before int(), which refuses very long digit strings.
+        if len(raw.lstrip("+-")) > INT64_DIGITS:
+            return None
+        number = int(raw)
+        # SQLite INTEGER is signed 64-bit; larger ints stay TEXT instead of losing precision.
+        return number if -(1 << 63) <= number < (1 << 63) else None
+    number = float(raw)
+    if not math.isfinite(number):
+        return None
+    return number
 
 
 def _column_type(values: list[str]) -> str:
@@ -112,7 +132,11 @@ def _column_type(values: list[str]) -> str:
     numbers = [_number(v) for v in filled]
     if not filled or sum(n is not None for n in numbers) < NUMERIC_SHARE * len(filled):
         return "TEXT"
-    return "INTEGER" if all(isinstance(n, int) for n in numbers if n is not None) else "REAL"
+    if not all(isinstance(n, int) for n in numbers if n is not None):
+        return "REAL"
+    # INTEGER affinity would round an integer beyond 64 bits to REAL, merging distinct ids.
+    unparsed = (_number_text(v) for v, n in zip(filled, numbers) if n is None)
+    return "TEXT" if any(raw and "." not in raw for raw in unparsed) else "INTEGER"
 
 
 def _identifier(name: str, taken: set[str]) -> str:

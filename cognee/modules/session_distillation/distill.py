@@ -31,7 +31,7 @@ entries come back next run; the run still finishes by RAISING after publishing w
 survived, so the failure is reported. A run cut short by an exhausted LLM budget, in the
 curator or the writer phase, seals nothing and re-raises, so improve can stop.
 
-With ``DISTILLATION_MODE=coding`` (SDK-1335) the same flow runs with the coding
+In coding mode (SDK-1335) the same flow runs with the coding
 prompts under ``prompts/coding/``, the typed ``Coding*`` models, the unit's request and
 final answer pinned to every curator batch, the writer's compact STYLE line, evidence
 rules on the lesson type, and typed lesson documents with ``State-Key`` replacement
@@ -77,6 +77,7 @@ from cognee.modules.truth_subspace.constants import truth_session_node_set
 from cognee.modules.users.methods import get_default_user
 from cognee.modules.users.models import User
 from cognee.shared.async_utils import gather_with_concurrency_limit
+from cognee.shared.distillation import DistillationMode
 from cognee.shared.logging_utils import get_logger
 
 from .lesson_gate import GATE_PASSED, LessonGate, judge_statement
@@ -1339,6 +1340,8 @@ async def distill_session(
     user: User | None = None,
     max_batches: int | None = None,
     gate: LessonGate | None = None,
+    *,
+    distillation_mode: DistillationMode | None = None,
 ) -> DistillationResult:
     """Distill one finished session's distillable learnings into its dataset's knowledge graph.
 
@@ -1356,6 +1359,9 @@ async def distill_session(
     ``rejected`` list the lessons the run stored and rejected, each rejection with its
     reason.
 
+    ``distillation_mode`` selects ``"default"`` or ``"coding"`` for this call. Omit it
+    to follow ``DISTILLATION_MODE``. Both modes share the session's watermark.
+
     ``gate`` is the quality gate of the project's checkout (``lesson_gate.open_gate``),
     which a run over several sessions opens once. In coding mode the run is then held
     to it: the curator and the writer ask for instructions, each lesson must pass the
@@ -1370,7 +1376,7 @@ async def distill_session(
     cap); ``None`` reads ``IMPROVE_DISTILL_MAX_BATCHES_PER_RUN``. A failed step after
     the lessons' cognify run (``AfterRunHookError``) is raised once the watermark moved.
     """
-    coding = coding_distillation_enabled()
+    coding = coding_distillation_enabled(distillation_mode)
     scope = await resolve_distillation_scope(
         session_id=session_id, dataset=dataset, user=user, replaces_lessons=coding
     )

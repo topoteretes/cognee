@@ -572,6 +572,7 @@ async def test_remote_client_passthrough_forwards_every_option(harness, monkeypa
         build_global_context_index=True,
         build_truth_subspace=True,
         review_conflicts=True,
+        distillation_mode="default",
         run_in_background=True,
     )
 
@@ -583,6 +584,7 @@ async def test_remote_client_passthrough_forwards_every_option(harness, monkeypa
     assert kwargs["build_truth_subspace"] is True
     assert kwargs["review_conflicts"] is True
     assert "review_conflicts_config" not in kwargs
+    assert kwargs["distillation_mode"] == "default"
     assert kwargs["run_in_background"] is True
     assert isinstance(result, ImproveResult)
     assert result.stages == []
@@ -604,8 +606,52 @@ async def test_remote_result_stamps_the_span(harness, monkeypatch):
 
     result = await harness.improve_mod.improve("docs")
 
+    assert "distillation_mode" not in client.improve.await_args.kwargs
     assert result.stage("a").status == "completed"
     assert harness.span.attributes[COGNEE_IMPROVE_STAGES] == "a=completed,b=skipped"
+
+
+@pytest.mark.asyncio
+async def test_distillation_mode_is_local_to_overlapping_runs(harness):
+    from types import SimpleNamespace
+
+    harness.set_config(distillation_mode="coding")
+    release = asyncio.Event()
+    seen = {}
+
+    async def record(inputs):
+        if inputs.dataset_name == "docs":
+            await release.wait()
+        seen[inputs.session_ids[0]] = inputs.config.coding_distillation
+        return StageResult.completed("record")
+
+    harness.use_stages([FakeStage("record", run=record)])
+    background = await harness.improve(
+        session_ids=["chat"], distillation_mode="default", run_in_background=True
+    )
+    try:
+        harness.dataset = SimpleNamespace(id=uuid4(), name="repo", owner_id=harness.user.id)
+        await harness.improve(dataset="repo", session_ids=["code"], distillation_mode="coding")
+        await harness.improve(dataset="repo", session_ids=["inherited"])
+    finally:
+        release.set()
+        await background.wait()
+
+    assert seen == {"chat": False, "code": True, "inherited": True}
+    assert harness.config.coding_distillation is True
+
+    harness.set_config(distillation_mode="")
+    await harness.improve(session_ids=["opt-in"], distillation_mode="coding")
+    assert seen["opt-in"] is True
+    assert harness.config.coding_distillation is False
+
+
+@pytest.mark.asyncio
+async def test_bad_distillation_mode_fails_before_resolving_a_dataset(harness):
+    with pytest.raises(ValueError, match="distillation_mode"):
+        await harness.improve(distillation_mode="codign")
+    assert harness.resolve_calls == []
+    assert harness.operations == []
 
 
 @pytest.mark.asyncio

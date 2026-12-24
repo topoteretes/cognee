@@ -13,9 +13,9 @@ DEFAULT_CODE_GRAPH_BATCH_SIZE = 2000
 class CodeGraphConfig(TypedDict, total=False):
     """Options for code files and code repositories, passed as ``codegraph_config``.
 
-    ``cognify()`` reads ``batch_size`` and ``index_vectors``; ``add()`` reads
-    ``include_documents``, ``repo_credentials``, ``branch`` and ``treat_as_repository``. Each
-    accepts the whole dict and takes what it reads, so one dict serves both.
+    ``cognify()`` reads ``batch_size``, ``index_vectors`` and ``extract_first_lessons``.
+    ``add()`` reads ``include_documents``, ``repo_credentials``, ``branch`` and
+    ``treat_as_repository``. Both accept the same dict and use their own keys.
     """
 
     # Nodes per snapshot batch and per graph write (node and edge writes alike).
@@ -27,10 +27,12 @@ class CodeGraphConfig(TypedDict, total=False):
     # run writes new and changed facts only, so code that is already built and
     # unchanged gets no vectors from a later run.
     index_vectors: bool
+    # After indexing a local repository, use the server's LLM to write lessons
+    # from its guidance files in the background. Defaults to False in every mode.
+    extract_first_lessons: bool
     # Also ingest the repository's document files (README, docs, ...) as
-    # ordinary documents, alongside its code graph. On by default. False
-    # indexes the code graph only: no LLM extraction or embeddings for a
-    # repo's prose.
+    # ordinary documents, alongside its code graph. On by default. Independent
+    # of extract_first_lessons, which reads guidance files directly.
     include_documents: bool
     # Token for cloning private GitHub/GitLab repository URLs (e.g. a GitHub App
     # installation token). It reaches git only through environment config,
@@ -58,7 +60,7 @@ BRANCH_ARGUMENT_DEPRECATION_MESSAGE = (
     "The call behaves the same."
 )
 _POSITIVE_INT_KEYS = ("batch_size",)
-_BOOL_KEYS = ("index_vectors", "include_documents", "treat_as_repository")
+_BOOL_KEYS = ("index_vectors", "extract_first_lessons", "include_documents", "treat_as_repository")
 
 
 def validate_codegraph_config(codegraph_config: CodeGraphConfig | None) -> CodeGraphConfig:
@@ -155,14 +157,16 @@ def add_codegraph_options(codegraph_config: Mapping[str, object] | None) -> Code
 def cognify_codegraph_options(codegraph_config: Mapping[str, object] | None) -> CodeGraphConfig:
     """The keys ``cognify()`` reads, where they ask for anything beyond the defaults.
 
-    The defaults are ``batch_size=2000`` (``DEFAULT_CODE_GRAPH_BATCH_SIZE``) and
-    ``index_vectors=False``. What a remote instance is sent for a cognify: never
+    The defaults are ``batch_size=2000`` (``DEFAULT_CODE_GRAPH_BATCH_SIZE``),
+    ``index_vectors=False`` and ``extract_first_lessons=False``. A remote cognify never gets
     ``repo_credentials``, which only a clone uses.
     """
     config = codegraph_config or {}
     options: dict[str, object] = {}
     if config.get("index_vectors", False):
         options["index_vectors"] = True
+    if config.get("extract_first_lessons", False):
+        options["extract_first_lessons"] = True
     batch_size = config.get("batch_size", DEFAULT_CODE_GRAPH_BATCH_SIZE)
     if batch_size != DEFAULT_CODE_GRAPH_BATCH_SIZE:
         options["batch_size"] = batch_size

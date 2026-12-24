@@ -109,6 +109,7 @@ def test_forwards_every_option_to_improve(client, improve_stub):
             "reviewConflicts": True,
             "feedbackAlpha": 0.25,
             "reviewConflictsConfig": {"concurrent_batches": 4, "evidence_rows_per_batch": 500},
+            "distillationMode": "coding",
             "runInBackground": True,
             "checkout": "/work/shop",
         },
@@ -127,6 +128,7 @@ def test_forwards_every_option_to_improve(client, improve_stub):
         "concurrent_batches": 4,
         "evidence_rows_per_batch": 500,
     }
+    assert kwargs["distillation_mode"] == "coding"
     assert kwargs["run_in_background"] is True
     assert kwargs["user"] is MOCK_USER
 
@@ -141,6 +143,7 @@ def test_defaults_leave_feedback_alpha_to_the_server_config(client, improve_stub
     assert "feedback_alpha" not in kwargs
     # No key given: every one is left to the server's IMPROVE_REVIEW_* settings.
     assert kwargs["review_conflicts_config"] == {}
+    assert "distillation_mode" not in kwargs
     assert not {"data", "node_name", "extraction_tasks", "enrichment_tasks"} & set(kwargs)
     # None, not False: the server's IMPROVE_GLOBAL_CONTEXT_INDEX decides.
     assert kwargs["build_global_context_index"] is None
@@ -187,6 +190,22 @@ def test_null_deprecated_fields_are_not_forwarded(client, improve_stub):
     assert not {"data", "node_name", "extraction_tasks", "enrichment_tasks"} & set(
         improve_stub.call_args.kwargs
     )
+
+
+def test_openapi_advertises_both_distillation_modes(client):
+    schemas = client.get("/openapi.json").json()["components"]["schemas"]
+    field = schemas["ImprovePayloadDTO"]["properties"]["distillationMode"]
+    assert field["anyOf"][0]["enum"] == ["default", "coding"]
+
+
+def test_distillation_mode_validates_snake_case_input(client, improve_stub):
+    payload = {"dataset_name": "docs", "distillation_mode": "codign"}
+    assert client.post("/improve", json=payload).status_code == 422
+    improve_stub.assert_not_called()
+
+    payload["distillation_mode"] = "default"
+    assert client.post("/improve", json=payload).status_code == 200
+    assert improve_stub.call_args.kwargs["distillation_mode"] == "default"
 
 
 @pytest.mark.parametrize("alpha", [0, -0.1, 1.5])
@@ -370,3 +389,27 @@ def test_fatal_stage_stopped_on_the_budget_returns_402_with_the_partial_result(c
     stages = body["improve_result"]["stages"]
     assert [stage["status"] for stage in stages] == ["completed", "errored", "skipped"]
     assert stages[2]["reason"] == "budget_exhausted"
+
+
+def test_index_config_reaches_improve_and_a_bad_one_is_a_422(client, improve_stub):
+    resp = client.post(
+        "/improve",
+        json={"datasetName": "docs", "globalContextIndexConfig": {"documents_per_page": 200}},
+    )
+
+    assert resp.status_code == 200
+    kwargs = improve_stub.call_args.kwargs
+    assert kwargs["global_context_index_config"] == {"documents_per_page": 200}
+
+    improve_stub.reset_mock()
+    assert client.post("/improve", json={"datasetName": "docs"}).status_code == 200
+    # No key given: every one is left to the server's IMPROVE_INDEX_* settings.
+    assert improve_stub.call_args.kwargs["global_context_index_config"] == {}
+
+    improve_stub.reset_mock()
+    resp = client.post(
+        "/improve",
+        json={"datasetName": "docs", "globalContextIndexConfig": {"documents_per_page": 0}},
+    )
+    assert resp.status_code == 422
+    improve_stub.assert_not_called()
