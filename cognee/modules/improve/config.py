@@ -14,6 +14,7 @@ Environment variables (prefix ``IMPROVE_``)::
     IMPROVE_STAGES_DISABLED=a,b        # csv of stage names to skip
     IMPROVE_FEEDBACK_ALPHA=0.1         # learning rate for feedback weights, (0, 1]
     IMPROVE_REVIEW_CONFLICTS=true      # review source facts and dated conflicts
+    IMPROVE_REVIEW_EVIDENCE_ROWS_PER_BATCH=1000  # evidence rows one conflict review batch reads
     IMPROVE_REVIEW_CONCURRENT_BATCHES=1  # conflict review batches whose LLM calls wait together
     IMPROVE_GLOBAL_CONTEXT_INDEX=true  # build the global context index (dataset routing reads it)
     IMPROVE_INDEX_DOCUMENTS_PER_PAGE=50  # documents one read of the index build covers
@@ -40,6 +41,50 @@ from .constants import DEFAULT_FEEDBACK_ALPHA
 logger = get_logger("improve")
 
 
+@with_config(ConfigDict(extra="forbid", strict=True))
+class ReviewConflictsConfig(TypedDict, total=False):
+    """How much conflict review reads and runs at once, as ``improve(review_conflicts_config=...)``.
+
+    A key left out takes its ``IMPROVE_REVIEW_*`` setting. Both trade memory for speed
+    and neither leaves a fact out of the review.
+    """
+
+    # Evidence rows the entities of one batch may be named by together, so about how
+    # many facts one read holds. An entity named by more rows is a batch alone,
+    # because a conflict is judged with all of its subject's facts in view. Larger
+    # batches make fewer reads and put more subjects before the LLM at once.
+    evidence_rows_per_batch: Annotated[int, Field(ge=1)]
+    # Batches in flight at once: their reads and LLM calls wait together, their
+    # writes stay one at a time, and a batch that shares a fact with an earlier one
+    # still runs after it, so the result is that of 1. Each batch in flight holds
+    # its own facts in memory.
+    concurrent_batches: Annotated[int, Field(ge=1)]
+
+
+_REVIEW_CONFLICTS_CONFIG = TypeAdapter(ReviewConflictsConfig)
+
+
+def validate_review_conflicts_config(
+    config: ReviewConflictsConfig | None,
+) -> ReviewConflictsConfig:
+    """The call's own options; an unknown key or a value that is not an int >= 1 raises."""
+    return _REVIEW_CONFLICTS_CONFIG.validate_python({} if config is None else config)
+
+
+def resolve_review_conflicts_config(
+    config: ReviewConflictsConfig | None,
+) -> ReviewConflictsConfig:
+    """Every option of one review: the call's own, then the ``IMPROVE_REVIEW_*`` settings."""
+    options = validate_review_conflicts_config(config)
+    settings = get_improve_config()
+    return {
+        "evidence_rows_per_batch": options.get(
+            "evidence_rows_per_batch", settings.review_evidence_rows_per_batch
+        ),
+        "concurrent_batches": options.get("concurrent_batches", settings.review_concurrent_batches),
+    }
+
+
 class ImproveConfig(BaseSettings):
     """Settings for the self-improvement loop (env prefix ``IMPROVE_``)."""
 
@@ -58,12 +103,11 @@ class ImproveConfig(BaseSettings):
     index_documents_per_page: int = Field(default=50, ge=1)
     index_rows_per_write: int = Field(default=100, ge=1)
     effective_date_key: str = "effective_date"
-    # Conflict review reads, reviews and writes its entities in batches. This many
-    # batches are in flight at once: their reads and LLM calls wait together, their
-    # writes stay one at a time, and a batch that shares a fact with an earlier one
-    # still runs after it, so the result is that of 1. Each batch in flight holds its
-    # own facts in memory. improve(review_concurrent_batches=...) overrides it per call.
-    review_concurrent_batches: int = 1
+    # Conflict review reads, reviews and writes its entities in batches. These are the
+    # defaults of improve(review_conflicts_config=...), described on
+    # ReviewConflictsConfig: how large a batch is, and how many are in flight at once.
+    review_evidence_rows_per_batch: int = Field(default=1_000, ge=1)
+    review_concurrent_batches: int = Field(default=1, ge=1)
     # Debounce for automatic improves (plan item B6). The defaults mean "no
     # debounce": every trigger runs, exactly as today. With debounce_seconds
     # set and debounce_entries left at this default 1 — which fires on every
@@ -124,13 +168,6 @@ class ImproveConfig(BaseSettings):
     def _alpha_in_unit_interval(cls, value: float) -> float:
         if value <= 0 or value > 1:
             raise ValueError("feedback_alpha must be in range (0, 1]")
-        return value
-
-    @field_validator("review_concurrent_batches")
-    @classmethod
-    def _at_least_one_batch(cls, value: int) -> int:
-        if value < 1:
-            raise ValueError("review_concurrent_batches must be >= 1")
         return value
 
     @field_validator("trace_window_steps")

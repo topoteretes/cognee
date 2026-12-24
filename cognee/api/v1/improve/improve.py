@@ -58,7 +58,9 @@ from cognee.modules.improve import (
 )
 from cognee.modules.improve.config import (
     GlobalContextIndexConfig,
+    ReviewConflictsConfig,
     validate_global_context_index_config,
+    validate_review_conflicts_config,
 )
 from cognee.modules.improve.result import LEGACY_CUSTOM_TASKS_STAGE_NAME
 from cognee.modules.improve.stages import LegacyCustomTasksStage
@@ -98,9 +100,10 @@ class ImproveKwargs(TypedDict, total=False):
     ``user`` runs the call as that user instead of the default user; it must be
     allowed to write the dataset. ``feedback_alpha`` overrides
     ``IMPROVE_FEEDBACK_ALPHA``, the learning rate of the ``feedback_weights``
-    stage, for this call. ``review_concurrent_batches`` overrides
-    ``IMPROVE_REVIEW_CONCURRENT_BATCHES``, how many conflict review batches are in
-    flight at once, for this call; the stored result does not depend on it.
+    stage, for this call. ``review_conflicts_config`` sets, for this call, how much
+    conflict review reads and runs at once (``ReviewConflictsConfig``:
+    ``evidence_rows_per_batch``, ``concurrent_batches``); a key left out takes its
+    ``IMPROVE_REVIEW_*`` setting.
     """
 
     user: object
@@ -109,7 +112,7 @@ class ImproveKwargs(TypedDict, total=False):
     # key left out takes its IMPROVE_INDEX_* setting; the index stored is the same.
     global_context_index_config: GlobalContextIndexConfig
     feedback_alpha: float
-    review_concurrent_batches: int
+    review_conflicts_config: ReviewConflictsConfig
     # Deprecated, see LEGACY_TASK_OPTIONS / LEGACY_SCOPE_OPTIONS.
     extraction_tasks: list
     enrichment_tasks: list
@@ -587,9 +590,6 @@ async def _resolve_inputs(
     feedback_alpha = overrides.get("feedback_alpha")
     if feedback_alpha is None:
         feedback_alpha = config.feedback_alpha
-    review_concurrent_batches = overrides.get("review_concurrent_batches")
-    if review_concurrent_batches is None:
-        review_concurrent_batches = config.review_concurrent_batches
     if legacy_memify is not None:
         from cognee.api.v1.memify.memify import resolve_memify_tasks
 
@@ -614,7 +614,10 @@ async def _resolve_inputs(
         global_context_index_config=overrides.get("global_context_index_config", {}),
         build_truth_subspace=build_truth_subspace,
         review_conflicts=review_conflicts,
-        review_concurrent_batches=review_concurrent_batches,
+        # An unknown key or a value below 1 fails here, before the lock or any stage.
+        review_conflicts_config=validate_review_conflicts_config(
+            overrides.get("review_conflicts_config")
+        ),
         checkout=checkout,
         legacy_memify=legacy_memify,
     )

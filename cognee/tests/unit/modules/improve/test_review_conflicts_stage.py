@@ -34,7 +34,7 @@ def review(monkeypatch):
         config=ImproveConfig(),
         capabilities=GraphCapabilities.assume_supported(),
         review_conflicts=True,
-        review_concurrent_batches=4,
+        review_conflicts_config={"concurrent_batches": 4},
         improve_operation_id=uuid4(),
     )
     completed = PipelineRunCompleted(
@@ -102,9 +102,8 @@ async def test_completed_review_reads_and_stamps_the_watermark(review):
         watermark,
         dataset=review.inputs.dataset,
         user=review.inputs.user,
-        concurrent_batches=review.inputs.review_concurrent_batches,
+        config={"concurrent_batches": 4},
     )
-    assert review.inputs.review_concurrent_batches == 4
 
 
 @pytest.mark.asyncio

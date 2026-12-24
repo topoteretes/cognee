@@ -1,9 +1,13 @@
 """ImproveConfig owns only the loop's own knobs (plan Part 5.9)."""
 
+import importlib
+
 import pytest
 from pydantic import ValidationError
 
 from cognee.modules.improve import DEFAULT_FEEDBACK_ALPHA, ImproveConfig, get_improve_config
+
+config_module = importlib.import_module("cognee.modules.improve.config")
 
 
 @pytest.fixture(autouse=True)
@@ -83,18 +87,67 @@ def test_distill_cap_reads_env(monkeypatch):
     assert ImproveConfig(_env_file=None).distill_max_batches_per_run == 3
 
 
-def test_review_batches_run_one_at_a_time_by_default(monkeypatch):
+def test_review_batches_are_1000_rows_and_run_one_at_a_time_by_default(monkeypatch):
+    monkeypatch.delenv("IMPROVE_REVIEW_EVIDENCE_ROWS_PER_BATCH", raising=False)
     monkeypatch.delenv("IMPROVE_REVIEW_CONCURRENT_BATCHES", raising=False)
-    assert ImproveConfig(_env_file=None).review_concurrent_batches == 1
+    settings = ImproveConfig(_env_file=None)
+    assert (settings.review_evidence_rows_per_batch, settings.review_concurrent_batches) == (
+        1_000,
+        1,
+    )
 
+    monkeypatch.setenv("IMPROVE_REVIEW_EVIDENCE_ROWS_PER_BATCH", "5000")
     monkeypatch.setenv("IMPROVE_REVIEW_CONCURRENT_BATCHES", "4")
-    assert ImproveConfig(_env_file=None).review_concurrent_batches == 4
+    settings = ImproveConfig(_env_file=None)
+    assert (settings.review_evidence_rows_per_batch, settings.review_concurrent_batches) == (
+        5_000,
+        4,
+    )
 
 
-@pytest.mark.parametrize("batches", [0, -1])
-def test_review_needs_at_least_one_batch_at_a_time(batches):
-    with pytest.raises(ValueError, match="review_concurrent_batches"):
-        ImproveConfig(_env_file=None, review_concurrent_batches=batches)
+@pytest.mark.parametrize("field", ["review_evidence_rows_per_batch", "review_concurrent_batches"])
+@pytest.mark.parametrize("value", [0, -1])
+def test_review_batch_settings_are_at_least_one(field, value):
+    with pytest.raises(ValueError, match=field):
+        ImproveConfig(_env_file=None, **{field: value})
+
+
+def test_review_conflicts_config_takes_the_calls_keys_then_the_settings(monkeypatch):
+    settings = ImproveConfig(
+        _env_file=None, review_evidence_rows_per_batch=400, review_concurrent_batches=5
+    )
+    monkeypatch.setattr(config_module, "get_improve_config", lambda: settings)
+    resolve = config_module.resolve_review_conflicts_config
+
+    assert resolve(None) == {"evidence_rows_per_batch": 400, "concurrent_batches": 5}
+    assert resolve({}) == {"evidence_rows_per_batch": 400, "concurrent_batches": 5}
+    assert resolve({"concurrent_batches": 2}) == {
+        "evidence_rows_per_batch": 400,
+        "concurrent_batches": 2,
+    }
+    assert resolve({"evidence_rows_per_batch": 9, "concurrent_batches": 1}) == {
+        "evidence_rows_per_batch": 9,
+        "concurrent_batches": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        {"concurrent_batches": 0},
+        {"evidence_rows_per_batch": -3},
+        {"concurrent_batches": True},  # an int to Python, never a batch count
+        {"concurrent_batches": "4"},
+        {"concurrent_batches": 2.0},
+        {"concurrent_batches": None},
+        {"batches": 2},  # a misspelled key is refused, not ignored
+        [4],
+        "4",
+    ],
+)
+def test_review_conflicts_config_refuses_unknown_keys_and_values_below_one(refused):
+    with pytest.raises(ValueError):
+        config_module.validate_review_conflicts_config(refused)
 
 
 def test_config_declares_no_shared_knobs():
@@ -110,6 +163,7 @@ def test_config_declares_no_shared_knobs():
         "index_documents_per_page",
         "index_rows_per_write",
         "effective_date_key",
+        "review_evidence_rows_per_batch",
         "review_concurrent_batches",
         "trace_window_steps",
         "trace_windows_per_run",

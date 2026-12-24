@@ -7,6 +7,10 @@ from uuid import UUID
 
 from cognee.exceptions import CogneeValidationError
 from cognee.modules.data.methods import get_authorized_existing_datasets
+from cognee.modules.improve.config import (
+    ReviewConflictsConfig,
+    resolve_review_conflicts_config,
+)
 from cognee.modules.improve.result import first_run_info
 from cognee.modules.memify import run_memify_tasks
 from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunCompleted
@@ -64,28 +68,38 @@ async def review_conflicts_pipeline(
     *,
     entity_ids: list[str] | None = None,
     since: datetime | None = None,
-    concurrent_batches: int,
+    config: ReviewConflictsConfig | None = None,
 ) -> ConflictReviewResult:
     """Plan the entities to review in batches, then read, review and write one batch at a time.
 
     ``entity_ids=None`` reviews every entity that can be a subject. Each batch's facts
     are read when its turn comes and let go once its conflicts are written, so a run's
-    memory follows the batches in flight and not the size of the graph.
-    ``concurrent_batches`` is how many are in flight at once.
+    memory follows the batches in flight and not the size of the graph. ``config``
+    sets how large a batch is and how many are in flight at once; a key it leaves out
+    takes its ``IMPROVE_REVIEW_*`` setting.
     """
+    options = resolve_review_conflicts_config(config)
     dataset_id = await _resolve_writable_dataset_id(dataset, user)
     # The runner returns only the run's status, so the reviewer reports the subjects
     # it could not review, and those too large for one call, by filling these lists.
     failed_entity_ids: list[str] = []
     skipped_entity_ids: list[str] = []
     result = await run_memify_tasks(
-        extraction_tasks=[Task(plan_review, entity_ids=entity_ids, since=since, needs_llm=False)],
+        extraction_tasks=[
+            Task(
+                plan_review,
+                entity_ids=entity_ids,
+                since=since,
+                evidence_rows_per_batch=options["evidence_rows_per_batch"],
+                needs_llm=False,
+            )
+        ],
         enrichment_tasks=[
             Task(
                 review_batches,
                 failed_entity_ids=failed_entity_ids,
                 skipped_entity_ids=skipped_entity_ids,
-                concurrent_batches=concurrent_batches,
+                concurrent_batches=options["concurrent_batches"],
             ),
             Task(write_conflicts, batch_size=1, needs_llm=False),
         ],

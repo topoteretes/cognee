@@ -66,10 +66,9 @@ def test_linked_entities_follow_each_other_in_the_same_order_every_time():
         assert plan_review._order_linked_together(ids, linked) == ["a", "m", "z", "b", "c"]
 
 
-def test_batches_fill_to_the_row_limit_and_a_larger_entity_is_a_batch_alone(monkeypatch):
-    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 10)
+def test_batches_fill_to_the_row_limit_and_a_larger_entity_is_a_batch_alone():
     rows = {"a": 4, "b": 6, "c": 1, "hub": 500, "d": 3}
-    assert plan_review._pack_batches(["a", "b", "c", "hub", "d", "no evidence"], rows) == [
+    assert plan_review._pack_batches(["a", "b", "c", "hub", "d", "no evidence"], rows, 10) == [
         ["a", "b"],  # 10 rows: full
         ["c"],  # the hub would overflow it
         ["hub"],  # never split: its conflicts are judged with all of its facts
@@ -77,13 +76,30 @@ def test_batches_fill_to_the_row_limit_and_a_larger_entity_is_a_batch_alone(monk
     ]
 
 
-def test_entities_without_evidence_still_fill_a_batch(monkeypatch):
-    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 3)
-    assert plan_review._pack_batches(list("abcdefg"), {}) == [
+def test_entities_without_evidence_still_fill_a_batch():
+    assert plan_review._pack_batches(list("abcdefg"), {}, 3) == [
         ["a", "b", "c"],
         ["d", "e", "f"],
         ["g"],
     ]
+
+
+@pytest.mark.asyncio
+async def test_the_batch_size_decides_how_many_batches_a_run_has_and_never_which_entities(setup):
+    entities, _ = build_company_graph(setup)
+    planned = {}
+    for size in (1, 10, 30, 1_000_000):
+        plan = await plan_review.plan_review([{}], evidence_rows_per_batch=size, ctx=setup.ctx)
+        planned[size] = [batch.entity_ids for batch in plan.batches]
+        assert sorted(entity for batch in planned[size] for entity in batch) == sorted(entities)
+
+    assert len(planned[1]) == len(entities)  # one entity each
+    assert len(planned[1]) > len(planned[10]) > len(planned[30]) > len(planned[1_000_000]) == 1
+    # The order entities are reviewed in is the same at every size.
+    orders = {
+        tuple(entity for batch in batches for entity in batch) for batches in planned.values()
+    }
+    assert len(orders) == 1
 
 
 # --- what a run selects ------------------------------------------------------
@@ -101,7 +117,7 @@ async def test_first_review_plans_every_entity_evidence_names_and_every_conflict
     link(evidence, acme, year)
     conflict(graph, setup.dataset_id, owner, [alice], [chunk])
 
-    plan = await plan_review.plan_review([{}], ctx=setup.ctx)
+    plan = await plan_review.plan_review([{}], evidence_rows_per_batch=1_000, ctx=setup.ctx)
 
     assert sorted(plan.batch_of) == sorted([acme, alice, year, owner])
     assert unnamed not in plan.batch_of  # it can form no group and no pair
@@ -121,11 +137,10 @@ async def test_moved_chunk_statements_select_the_canonical_once_and_keep_its_bat
     old = str(uuid4())
     edge_id = graph.edge(chunk, canonical, "contains", edge_text="Acme employed 10 staff.")
     evidence.rows.update({old: 1, canonical: 1, other: 1})
-    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 2)
     lookup = AsyncMock(return_value={str(edge_id): (chunk, old)})
     monkeypatch.setattr(plan_review, "get_evidence_endpoints", lookup)
 
-    plan = await plan_review.plan_review(None, ctx=setup.ctx)
+    plan = await plan_review.plan_review(None, evidence_rows_per_batch=2, ctx=setup.ctx)
 
     lookup.assert_awaited_once_with(UUID(setup.dataset_id), [old])
     assert sorted(b.entity_ids for b in plan.batches) == sorted([[canonical], [other]])
@@ -140,7 +155,9 @@ async def test_given_entities_are_planned_with_the_subjects_of_conflicts_to_repa
     evidence.rows.update({acme: 2, untouched: 9})
     pending = conflict(graph, setup.dataset_id, repaired, [alice], [chunk], write_pending=True)
 
-    plan = await plan_review.plan_review([{}], entity_ids=[acme], ctx=setup.ctx)
+    plan = await plan_review.plan_review(
+        [{}], entity_ids=[acme], evidence_rows_per_batch=1_000, ctx=setup.ctx
+    )
 
     assert sorted(plan.batch_of) == sorted([acme, repaired])
     assert plan.stored_conflicts.ids_to_review == [pending]
@@ -148,17 +165,18 @@ async def test_given_entities_are_planned_with_the_subjects_of_conflicts_to_repa
 
 
 @pytest.mark.asyncio
-async def test_a_subject_to_repair_is_sized_and_ordered_by_its_evidence(setup, monkeypatch):
+async def test_a_subject_to_repair_is_sized_and_ordered_by_its_evidence(setup):
     graph, evidence = setup.graph, setup.evidence
     acme, alice, hub, partner = [graph.node(name) for name in ("Acme", "Alice", "Hub", "Partner")]
     chunk = graph.node("source", "DocumentChunk")
     evidence.rows.update({acme: 2, alice: 1, hub: 500, partner: 1})
     link(evidence, hub, partner)
     conflict(graph, setup.dataset_id, hub, [alice], [chunk], write_pending=True)
-    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 10)
 
     # The run names three entities; the hub joins it only as the subject of a repair.
-    plan = await plan_review.plan_review([{}], entity_ids=[acme, alice, partner], ctx=setup.ctx)
+    plan = await plan_review.plan_review(
+        [{}], entity_ids=[acme, alice, partner], evidence_rows_per_batch=10, ctx=setup.ctx
+    )
 
     # More rows name the hub than a batch holds, so it is a batch alone.
     assert plan.batches[plan.batch_of[hub]].entity_ids == [hub]
@@ -175,7 +193,9 @@ async def test_conflicts_of_deleted_subjects_go_to_the_first_batch_even_with_not
     chunk = graph.node("source", "DocumentChunk")
     orphan = conflict(graph, setup.dataset_id, str(uuid4()), [], [chunk])
 
-    plan = await plan_review.plan_review([{}], entity_ids=[], ctx=setup.ctx)
+    plan = await plan_review.plan_review(
+        [{}], entity_ids=[], evidence_rows_per_batch=1_000, ctx=setup.ctx
+    )
 
     assert [(batch.entity_ids, batch.conflict_ids_to_drop) for batch in plan.batches] == [
         ([], [orphan])
@@ -187,7 +207,9 @@ async def test_conflicts_of_deleted_subjects_go_to_the_first_batch_even_with_not
 
 @pytest.mark.asyncio
 async def test_nothing_to_review_and_nothing_to_drop_plans_no_batch(setup):
-    plan = await plan_review.plan_review([{}], entity_ids=[], ctx=setup.ctx)
+    plan = await plan_review.plan_review(
+        [{}], entity_ids=[], evidence_rows_per_batch=1_000, ctx=setup.ctx
+    )
     assert plan.batches == []
 
 
@@ -200,7 +222,7 @@ async def test_shared_graph_plans_only_this_datasets_entities(setup, monkeypatch
     monkeypatch.setattr(read_facts, "stores_provenance_in_graph", AsyncMock(return_value=True))
     graph.find_node_source_refs_by_dataset = AsyncMock(return_value=[ours])
 
-    plan = await plan_review.plan_review([{}], ctx=setup.ctx)
+    plan = await plan_review.plan_review([{}], evidence_rows_per_batch=1_000, ctx=setup.ctx)
 
     assert list(plan.batch_of) == [ours]
     assert plan.dataset_node_ids == {ours}
@@ -252,10 +274,9 @@ def sections_by_subject(scope):
 async def test_batches_together_read_what_one_read_of_every_entity_does(setup, monkeypatch):
     entities, records = build_company_graph(setup)
     monkeypatch.setattr(read_facts, "get_edge_sources", answer_for_requested_edges(records))
-    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 6)
 
     whole = await read_facts.read_entity_facts([{}], entity_ids=None, ctx=setup.ctx)
-    plan = await plan_review.plan_review([{}], ctx=setup.ctx)
+    plan = await plan_review.plan_review([{}], evidence_rows_per_batch=6, ctx=setup.ctx)
     scopes = [await plan.read_batch(batch) for batch in plan.batches]
 
     assert len(scopes) > 3  # the run really is cut into batches
@@ -278,10 +299,9 @@ async def test_batches_together_read_what_one_read_of_every_entity_does(setup, m
 
 
 @pytest.mark.asyncio
-async def test_a_batch_holds_only_its_own_entities_and_their_neighbours(setup, monkeypatch):
+async def test_a_batch_holds_only_its_own_entities_and_their_neighbours(setup):
     build_company_graph(setup)
-    monkeypatch.setattr(plan_review, "BATCH_EVIDENCE_ROWS", 6)
-    plan = await plan_review.plan_review([{}], ctx=setup.ctx)
+    plan = await plan_review.plan_review([{}], evidence_rows_per_batch=6, ctx=setup.ctx)
     whole = await read_facts.read_entity_facts([{}], entity_ids=None, ctx=setup.ctx)
 
     for batch in plan.batches:
@@ -302,7 +322,7 @@ async def test_a_finished_batch_leaves_its_conflicts_for_the_batches_after_it(se
     chunk = graph.node("source", "DocumentChunk")
     evidence.rows.update({acme: 1, alice: 1})
     dropped = conflict(graph, setup.dataset_id, acme, [alice], [chunk])
-    plan = await plan_review.plan_review([{}], ctx=setup.ctx)
+    plan = await plan_review.plan_review([{}], evidence_rows_per_batch=1_000, ctx=setup.ctx)
     scope = await plan.read_batch(plan.batches[0])
 
     written = SimpleNamespace(id="written-by-this-batch")

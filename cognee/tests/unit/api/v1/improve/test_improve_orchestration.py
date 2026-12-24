@@ -667,19 +667,25 @@ async def test_feedback_alpha_kwarg_overrides_config(harness):
 
 
 @pytest.mark.asyncio
-async def test_review_concurrent_batches_kwarg_overrides_config(harness):
+async def test_review_conflicts_config_reaches_the_stages_validated(harness):
     stage = FakeStage("a")
     harness.use_stages([stage])
-    harness.set_config(review_concurrent_batches=2)
 
     await harness.improve()
-    assert stage.seen_inputs[0].review_concurrent_batches == 2
+    assert stage.seen_inputs[0].review_conflicts_config == {}
 
-    await harness.improve(review_concurrent_batches=6)
-    assert stage.seen_inputs[1].review_concurrent_batches == 6
+    await harness.improve(review_conflicts_config={"concurrent_batches": 6})
+    assert stage.seen_inputs[1].review_conflicts_config == {"concurrent_batches": 6}
 
-    with pytest.raises(ValueError, match="review_concurrent_batches must be >= 1"):
-        await harness.improve(review_concurrent_batches=0)
+    for refused in (
+        {"concurrent_batches": 0},
+        {"evidence_rows_per_batch": True},
+        {"evidence_rows_per_batch": "500"},
+        {"batches": 2},
+        [4],
+    ):
+        with pytest.raises(ValueError):
+            await harness.improve(review_conflicts_config=refused)
     assert len(stage.seen_inputs) == 2  # refused before any stage ran
 
 

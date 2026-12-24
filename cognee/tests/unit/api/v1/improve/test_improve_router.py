@@ -14,7 +14,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from cognee.api.v1.improve.routers.get_improve_router import get_improve_router
+from cognee.api.v1.improve.routers.get_improve_router import (
+    ImprovePayloadDTO,
+    get_improve_router,
+)
 from cognee.modules.improve import ImproveResult, StageResult
 from cognee.modules.pipelines.models import PipelineRunCompleted
 from cognee.modules.users.methods import get_authenticated_user
@@ -105,7 +108,7 @@ def test_forwards_every_option_to_improve(client, improve_stub):
             "buildTruthSubspace": True,
             "reviewConflicts": True,
             "feedbackAlpha": 0.25,
-            "reviewConcurrentBatches": 4,
+            "reviewConflictsConfig": {"concurrent_batches": 4, "evidence_rows_per_batch": 500},
             "distillationMode": "coding",
             "runInBackground": True,
             "checkout": "/work/shop",
@@ -121,7 +124,10 @@ def test_forwards_every_option_to_improve(client, improve_stub):
     assert kwargs["build_truth_subspace"] is True
     assert kwargs["review_conflicts"] is True
     assert kwargs["feedback_alpha"] == 0.25
-    assert kwargs["review_concurrent_batches"] == 4
+    assert kwargs["review_conflicts_config"] == {
+        "concurrent_batches": 4,
+        "evidence_rows_per_batch": 500,
+    }
     assert kwargs["distillation_mode"] == "coding"
     assert kwargs["run_in_background"] is True
     assert kwargs["user"] is MOCK_USER
@@ -135,8 +141,8 @@ def test_defaults_leave_feedback_alpha_to_the_server_config(client, improve_stub
     assert resp.status_code == 200
     kwargs = improve_stub.call_args.kwargs
     assert "feedback_alpha" not in kwargs
-    # Left to the server's IMPROVE_REVIEW_CONCURRENT_BATCHES in the same way.
-    assert "review_concurrent_batches" not in kwargs
+    # No key given: every one is left to the server's IMPROVE_REVIEW_* settings.
+    assert kwargs["review_conflicts_config"] == {}
     assert "distillation_mode" not in kwargs
     assert not {"data", "node_name", "extraction_tasks", "enrichment_tasks"} & set(kwargs)
     # None, not False: the server's IMPROVE_GLOBAL_CONTEXT_INDEX decides.
@@ -210,12 +216,36 @@ def test_rejects_feedback_alpha_outside_unit_interval(client, improve_stub, alph
     improve_stub.assert_not_called()
 
 
-@pytest.mark.parametrize("batches", [0, -2])
-def test_rejects_fewer_than_one_review_batch_at_a_time(client, improve_stub, batches):
-    resp = client.post("/improve", json={"datasetName": "docs", "reviewConcurrentBatches": batches})
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"concurrent_batches": 0},
+        {"evidence_rows_per_batch": -2},
+        {"concurrent_batches": "4"},
+        {"batches": 4},  # a misspelled key is refused, not ignored
+        {"concurrentBatches": 4},  # the keys inside the object are snake_case only
+    ],
+)
+def test_rejects_a_review_conflicts_config_it_cannot_apply(client, improve_stub, config):
+    resp = client.post("/improve", json={"datasetName": "docs", "reviewConflictsConfig": config})
 
     assert resp.status_code == 422
     improve_stub.assert_not_called()
+
+
+def test_review_conflicts_config_takes_one_key_and_is_in_the_schema(client, improve_stub):
+    resp = client.post(
+        "/improve",
+        json={"datasetName": "docs", "review_conflicts_config": {"evidence_rows_per_batch": 250}},
+    )
+
+    assert resp.status_code == 200
+    assert improve_stub.call_args.kwargs["review_conflicts_config"] == {
+        "evidence_rows_per_batch": 250
+    }
+    schema = ImprovePayloadDTO.model_json_schema()["$defs"]["ReviewConflictsConfig"]
+    assert sorted(schema["properties"]) == ["concurrent_batches", "evidence_rows_per_batch"]
+    assert schema["additionalProperties"] is False
 
 
 def test_non_fatal_stage_error_is_reported_in_the_body(client, monkeypatch):

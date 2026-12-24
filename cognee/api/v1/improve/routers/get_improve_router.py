@@ -9,7 +9,7 @@ from cognee import __version__ as cognee_version
 from cognee.api.DTO import InDTO
 from cognee.exceptions import CogneeApiError
 from cognee.modules.improve import ImproveResult
-from cognee.modules.improve.config import GlobalContextIndexConfig
+from cognee.modules.improve.config import GlobalContextIndexConfig, ReviewConflictsConfig
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
 from cognee.shared.distillation import DistillationMode
@@ -54,9 +54,11 @@ class ImprovePayloadDTO(InDTO):
     # server's IMPROVE_FEEDBACK_ALPHA applies; the stage's formula is fixed,
     # only the rate is tunable.
     feedback_alpha: float | None = Field(default=None, gt=0, le=1)
-    # How many conflict review batches are in flight at once. Omitted (None)
-    # means the server's IMPROVE_REVIEW_CONCURRENT_BATCHES applies.
-    review_concurrent_batches: int | None = Field(default=None, ge=1)
+    # How much conflict review reads and runs at once. A key left out, or the
+    # whole object, means the server's IMPROVE_REVIEW_* setting applies.
+    review_conflicts_config: ReviewConflictsConfig | None = Field(
+        default=None, examples=[{"evidence_rows_per_batch": 1000, "concurrent_batches": 1}]
+    )
     # Session IDs to bridge into the permanent graph. Without them the
     # session-kind stages (feedback weights, Q&A / trace persistence,
     # distillation, preferences, truth subspace) are skipped with
@@ -118,10 +120,13 @@ def get_improve_router() -> APIRouter:
           backend with truth state).
         - **feedback_alpha** (Optional[float]): Learning rate in (0, 1] for the
           feedback-weight stage. Omitted means the server's `IMPROVE_FEEDBACK_ALPHA`.
-        - **review_concurrent_batches** (Optional[int]): How many conflict review batches
-          are in flight at once, at least 1. Their LLM calls wait together and the stored
-          result is the same. Omitted means the server's
-          `IMPROVE_REVIEW_CONCURRENT_BATCHES` (default 1).
+        - **review_conflicts_config** (Optional[object]): How much conflict review reads
+          and runs at once, each an integer of at least 1. `evidence_rows_per_batch`:
+          evidence rows one batch reads, so about how many facts are in memory at once
+          (`IMPROVE_REVIEW_EVIDENCE_ROWS_PER_BATCH`, default 1000).
+          `concurrent_batches`: batches in flight at once; their LLM calls wait together
+          and the stored result is the same (`IMPROVE_REVIEW_CONCURRENT_BATCHES`,
+          default 1). A key left out takes the server's setting.
         - **sessionIds** (Optional[List[str]]): Session identifiers whose cached memory
           is bridged into the permanent graph.
         - **distillation_mode** (Optional[str]): Choose `coding` or `default` for this run.
@@ -175,8 +180,6 @@ def get_improve_router() -> APIRouter:
             improve_kwargs = {}
             if payload.feedback_alpha is not None:
                 improve_kwargs["feedback_alpha"] = payload.feedback_alpha
-            if payload.review_concurrent_batches is not None:
-                improve_kwargs["review_concurrent_batches"] = payload.review_concurrent_batches
             if payload.distillation_mode is not None:
                 improve_kwargs["distillation_mode"] = payload.distillation_mode
 
@@ -200,6 +203,7 @@ def get_improve_router() -> APIRouter:
                 global_context_index_config=payload.global_context_index_config or {},
                 build_truth_subspace=bool(payload.build_truth_subspace),
                 review_conflicts=payload.review_conflicts,
+                review_conflicts_config=payload.review_conflicts_config or {},
                 checkout=payload.checkout,
                 user=user,
                 run_in_background=bool(payload.run_in_background),
