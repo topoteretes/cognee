@@ -163,6 +163,42 @@ def bearer_token(value: object, label: str) -> str:
     return token
 
 
+# What became of the cleanup a dlt add owes: forgetting the documents and rows that left the
+# source. Reported on the add's result as ``dlt_cleanup``; any value but the first means
+# data removed upstream is still in the dataset, and names what to do about it.
+DLT_CLEANUP_COMPLETED = "completed"
+# The add ran in the background: sync the source again in the foreground.
+DLT_CLEANUP_SKIPPED_BACKGROUND = "skipped_background"
+# The add did not complete, so nothing proves its replacement rows are stored: fix the
+# failure and sync again.
+DLT_CLEANUP_SKIPPED_RUN_NOT_COMPLETED = "skipped_run_not_completed"
+# The caller may write to the dataset but not delete from it: sync again as a user with
+# delete permission.
+DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION = "skipped_no_delete_permission"
+# Some records could not be deleted (logged with their ids): the next sync retries them.
+DLT_CLEANUP_INCOMPLETE = "incomplete"
+# A table source loaded empty and its record is kept, since nothing tells a source that
+# lost its rows from one read at the wrong moment or from the wrong place: sync again
+# with ``forget_empty_source`` (``dlt_config``) to forget it.
+DLT_CLEANUP_SKIPPED_EMPTY_SOURCE = "skipped_empty_source"
+# The tables read are empty, but the source's record holds tables this load did not read,
+# so the record is kept whole: sync the whole source.
+DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ = "skipped_empty_partial_read"
+# Worst last: an add with several sources reports the worst outcome of any of them.
+_DLT_CLEANUP_SEVERITY = (
+    DLT_CLEANUP_COMPLETED,
+    DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ,
+    DLT_CLEANUP_SKIPPED_EMPTY_SOURCE,
+    DLT_CLEANUP_INCOMPLETE,
+    DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION,
+)
+
+
+def worst_dlt_cleanup(*outcomes: str) -> str:
+    """The outcome to report for several cleanups of one add."""
+    return max(outcomes, key=_DLT_CLEANUP_SEVERITY.index)
+
+
 def document_source_tag(item) -> str | None:
     """Return the document-source tag a dlt source opted into, else ``None``."""
     tag = getattr(item, DOCUMENT_SOURCE_ATTR, None)
