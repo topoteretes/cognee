@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import secrets
 import shutil
 import sqlite3
@@ -62,6 +63,9 @@ def fake_gitleaks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     binary.parent.mkdir()
     binary.write_text(FAKE_GITLEAKS, encoding="utf-8")
     binary.chmod(0o755)
+    if os.name == "nt":  # Windows ignores the shebang; start the script through a command file.
+        script, binary = binary, binary.with_suffix(".cmd")
+        binary.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
     log = tmp_path / "gitleaks-calls.jsonl"
     monkeypatch.setenv("FAKE_GITLEAKS_LOG", str(log))
     monkeypatch.delenv("FAKE_GITLEAKS_EXIT", raising=False)
@@ -123,9 +127,13 @@ def test_source_root_findings_use_host_fingerprints_and_fail_unreviewed(
     assert finding["fingerprint"] == f"{root / 'docs' / 'notes.md'}:fake-rule:2"
     assert finding["reviewed"] is False
     assert finding["origin"] == "source-root"
-    assert stat.S_IMODE(report_path.stat().st_mode) == 0o600
+    if os.name != "nt":  # Windows has no POSIX file modes
+        assert stat.S_IMODE(report_path.stat().st_mode) == 0o600
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="a reviewed file must have mode 0600, which Windows cannot set"
+)
 def test_reviewed_fingerprints_clear_the_audit(tmp_path: Path, fake_gitleaks: Path) -> None:
     root = _tree(tmp_path / "root").resolve()
     reviewed = _reviewed_file(

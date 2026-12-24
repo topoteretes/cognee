@@ -10,6 +10,7 @@ from cognee.modules.integrations.local_folder import gitleaks_preflight
 from cognee.modules.integrations.local_folder.preflight import (
     IngestPreflightBlockedError,
     PreflightResult,
+    collect_preflight_inputs,
     load_preflight_hook_from_env,
     preflight_ingest_data,
     register_preflight_hook,
@@ -197,6 +198,17 @@ async def test_gitleaks_hook_blocks_upload_origin_findings(tmp_path, monkeypatch
     report = json.loads(Path(result.report_ref).read_text())
     assert report[0]["File"] == "LEAK2.md"
     assert report[0]["Secret"] == "REDACTED"
+
+
+@pytest.mark.asyncio
+async def test_a_file_url_is_scanned_as_the_file_it_names(tmp_path):
+    # On Windows the URL is file:///C:/..., whose path is not the file's path as it stands.
+    document = tmp_path / "my notes.md"
+    document.write_text("content to scan", encoding="utf-8")
+
+    inputs = await collect_preflight_inputs(document.as_uri())
+
+    assert inputs == [(document, None, str(document), document.name)]
 
 
 def test_gitleaks_version_gate(monkeypatch):
