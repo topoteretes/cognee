@@ -444,6 +444,12 @@ async def add(
     else:
         data = screen_server_paths(data)
 
+    from cognee.modules.ingestion.exceptions import IngestionError
+    from cognee.modules.integrations.local_folder.preflight import (
+        IngestPreflightBlockedError,
+        preflight_ingest_data,
+    )
+
     # Strict ingest (COGNEE_STRICT_INGEST_PATHS) + FR-0033 folder gate: refuse the
     # whole request before anything is created, so a refused request leaves no
     # empty dataset behind. The reconcile choice travels in the ignore scope so
@@ -457,20 +463,15 @@ async def add(
     ):
         preflight_strict_ingest(data)
 
-    # Ingest preflight hook (FR-0032): with a hook registered (the team stack's
-    # secret scan), server-path files and staged upload bytes are scanned
-    # before anything is stored; a block refuses the request whole with 400.
-    # No hook registered (upstream default) costs one env read.
-    from cognee.modules.ingestion.exceptions import IngestionError
-    from cognee.modules.integrations.local_folder.preflight import (
-        IngestPreflightBlockedError,
-        preflight_ingest_data,
-    )
-
-    try:
-        await preflight_ingest_data(data)
-    except IngestPreflightBlockedError as error:
-        raise IngestionError(message=str(error), status_code=400) from error
+        # Ingest preflight hook (FR-0032): with a hook registered (the team stack's
+        # secret scan), server-path files and staged upload bytes are scanned
+        # before anything is stored; a block refuses the request whole with 400.
+        # Inside the scope, so a folder is scanned with the ignore options it is
+        # ingested with. No hook registered (upstream default) costs one env read.
+        try:
+            await preflight_ingest_data(data)
+        except IngestPreflightBlockedError as error:
+            raise IngestionError(message=str(error), status_code=400) from error
 
     if preferred_loaders is not None:
         # A dict is one entry mapping loader names to their options; iterating it

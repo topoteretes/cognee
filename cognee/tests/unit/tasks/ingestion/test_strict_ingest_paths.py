@@ -447,6 +447,34 @@ async def test_a_relative_path_inside_an_allowed_root_still_works(monkeypatch, s
 
 
 @pytest.mark.asyncio
+async def test_add_scans_every_file_its_ignore_options_let_in(monkeypatch, strict_sources_env):
+    add_impl = importlib.import_module("cognee.api.v1.add.add")
+    preflight = importlib.import_module("cognee.modules.integrations.local_folder.preflight")
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    folder = strict_sources_env / "1"
+    for name in ("notes.md", "node_modules/readme.md", "drafts/draft.md"):
+        (folder / name).parent.mkdir(exist_ok=True)
+        (folder / name).write_text(name, encoding="utf-8")
+    scanned = []
+
+    async def hook(_scan_dir, origin_map):
+        scanned.append(sorted(Path(origin).name for origin in origin_map.values()))
+        return preflight.PreflightResult(status="blocked")
+
+    monkeypatch.setattr(preflight, "_hook", hook)
+    monkeypatch.setattr(preflight, "_loaded_from_env", True)
+    for options in ({}, {"use_default_ignores": False}, {"exclude": ["drafts/"]}):
+        with pytest.raises(IngestionError, match="preflight scan"):
+            await add_impl.add(str(folder), dataset_name="probe", **options)
+
+    assert scanned == [
+        ["draft.md", "notes.md"],
+        [".cogneeignore", "draft.md", "notes.md", "readme.md"],  # ingested too, as asked
+        ["notes.md"],
+    ]
+
+
+@pytest.mark.asyncio
 async def test_documents_pin_saver_refuses_code_and_keeps_documents(
     monkeypatch, strict_sources_env
 ):

@@ -148,11 +148,13 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
 
     # Deferred: the ingestion package imports this one.
     from cognee.modules.ingestion.exceptions import IngestionError
+    from cognee.tasks.ingestion.ignore import scoped_ignore_options
     from cognee.tasks.ingestion.resolve_data_directories import (
         _resolve_existing_local_path,
         list_local_directory_files,
     )
 
+    exclude, use_default_ignores = scoped_ignore_options()
     inputs: list[tuple[Path | None, bytes | None, str, str]] = []
 
     async def _one(item) -> None:
@@ -189,8 +191,13 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
                 return
             if local_path is not None and local_path.is_dir():
                 # A one-shot folder ingest scans exactly the files the
-                # ingest listing would take from it.
-                for found in list_local_directory_files(local_path, ingesting=False):
+                # ingest listing would take from it, with add()'s ignore options.
+                for found in list_local_directory_files(
+                    local_path,
+                    exclude=exclude,
+                    use_default_ignores=use_default_ignores,
+                    ingesting=False,
+                ):
                     found_path = Path(found)
                     inputs.append((found_path, None, str(found_path), found_path.name))
                 return
