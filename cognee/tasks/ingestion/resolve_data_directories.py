@@ -68,9 +68,22 @@ def is_documents_only_enabled() -> bool:
 
 
 def is_document_extension(filename: str) -> bool:
-    """Return True for extensionless names and the deployment document ceiling."""
+    """Return True for extensionless names and the deployment document ceiling.
+
+    For a direct upload or a named file: an extensionless name there is a text
+    payload label, not a file type. Folder walks use ``is_listed_document``.
+    """
     suffix = Path(filename).suffix.lstrip(".").lower()
     return not suffix or suffix in DOCUMENT_EXTENSIONS
+
+
+def is_listed_document(filename: str) -> bool:
+    """Return True when a file found by a folder walk is inside the document ceiling.
+
+    A walk needs a real document extension: extensionless files (``Makefile``,
+    ``Dockerfile``, ``LICENSE``) and dotfiles are skipped under the pin.
+    """
+    return Path(filename).suffix.lstrip(".").lower() in DOCUMENT_EXTENSIONS
 
 
 def is_linked_git_worktree(directory: Path) -> bool:
@@ -214,7 +227,7 @@ def list_local_directory_files(
     if ingesting and (summary := ignore.summary()) is not None:
         logger.info(summary)
     if is_documents_only_enabled():
-        document_files = [path for path in files if is_document_extension(Path(path).name)]
+        document_files = [path for path in files if is_listed_document(Path(path).name)]
         skipped_count = len(files) - len(document_files)
         if skipped_count:
             logger.info(

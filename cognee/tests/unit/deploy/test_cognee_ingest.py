@@ -573,6 +573,43 @@ def test_subcommand_source_list_and_add_map_to_one_rest_call(
     assert '"ok": true' in capsys.readouterr().out
 
 
+_ABSENT = object()
+
+
+@pytest.mark.parametrize("command", ["add", "edit"])
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [([], _ABSENT), (["--documents-only"], True), (["--no-documents-only"], False)],
+)
+def test_subcommand_documents_only_is_tri_state(
+    monkeypatch: pytest.MonkeyPatch, command: str, flags: list[str], expected: object
+) -> None:
+    # FR-0035 review D3: the host shell's pin must not pick the default, and an
+    # explicit --no-documents-only must reach the server as False.
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    calls = _fake_api(monkeypatch, lambda m, p, b: {"ok": True})
+    target = (
+        ["add", "--root", "/sources/1/docs", "--dataset-id", "ds-1"]
+        if command == "add"
+        else ["edit", "src-1"]
+    )
+
+    assert ingest.run_subcommand(["source", *target, *flags]) == 0
+
+    payload = calls[-1][2]
+    options = payload["options"] if command == "add" else payload  # type: ignore[index]
+    assert options.get("documents_only", _ABSENT) == expected  # type: ignore[union-attr]
+
+
+def test_subcommand_has_no_doubled_negative_documents_only_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_api(monkeypatch, lambda m, p, b: {"ok": True})
+    with pytest.raises(SystemExit) as exc:
+        ingest.run_subcommand(["source", "edit", "src-1", "--no-no-documents-only"])
+    assert exc.value.code == 2
+
+
 def test_subcommand_sync_preview_and_run_send_cli_trigger(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

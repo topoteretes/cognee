@@ -4,7 +4,7 @@ This repository is a team fork of [topoteretes/cognee](https://github.com/topote
 The upstream `README.md` and its installation guides describe upstream's setup, not this fork's
 secure local deployment.
 
-**Start here:** [docs/guides/cognee-team-local-deployment.md](docs/guides/cognee-team-local-deployment.md)
+**Start here:** [docs/guides-this-custom-fork/cognee-team-local-deployment.md](docs/guides-this-custom-fork/cognee-team-local-deployment.md)
 is the canonical guide. It runs the API headless in Docker and connects MCP clients to it. The Web
 UI starts with the stack by default (`up --no-ui` skips it) and is not needed to set up or verify the service.
 
@@ -24,9 +24,9 @@ UI starts with the stack by default (`up --no-ui` skips it) and is not needed to
 
 Rebuild both images after every upstream sync, always keeping `--build-arg COGNEE_EXTRAS=docs`.
 Legacy `.doc/.ppt`, Outlook `.msg` and Visio files are not supported by this image; see
-[Document formats](docs/guides/cognee-team-local-deployment.md#document-formats-and-the-docs-extra).
+[Document formats](docs/guides-this-custom-fork/cognee-team-local-deployment.md#document-formats-and-the-docs-extra).
 
-Other fork guides are indexed in [docs/guides/README.md](docs/guides/README.md). Fork changes and
+Other fork guides are indexed in [docs/guides-this-custom-fork/README.md](docs/guides-this-custom-fork/README.md). Fork changes and
 upstream conflict hotspots are listed in [docs/divergence-register.md](docs/divergence-register.md).
 
 ## Status
@@ -44,7 +44,7 @@ open.
 | FR-0015 Windows launcher process handling | Draft | Windows manual criteria are open. |
 | FR-0016 `cognee-mcp` API mode import cost | Code landed | The targeted MCP test (`cognee-mcp/tests/test_api_mode_import_light.py`) passed. |
 | FR-0017 Fork-specific Claude Code guidance | Partial | `.github/copilot-instructions.md` exists. `docs/fork-agent-guide.md` and its test do not exist yet. |
-| FR-0018 Unified fork history and two-remote sync | Draft | The one-time upstream history link has not been made. See the [sync guide](docs/guides/cognee-fork-upstream-sync.md). |
+| FR-0018 Unified fork history and two-remote sync | Draft | The one-time upstream history link has not been made. See the [sync guide](docs/guides-this-custom-fork/cognee-fork-upstream-sync.md). |
 | FR-0019 Strict upload and orphan-dataset completeness | Implemented | All acceptance criteria are met by unit and integration tests. The manual Docker image check (8 steps in the work order) was run on 2026-11-14 and passed. |
 | FR-0020 Team image fail-fast and persistence | Draft | Code landed. The `docker compose config` check is pending because Docker was unavailable. |
 

@@ -113,7 +113,9 @@ async def test_strict_save_refuses_symlink_inside_allowed_root_to_managed_root(
 
 # ── FR-0019: upload filename deny and pre-dataset preflight ───────────────────
 
+import importlib  # noqa: E402
 import io  # noqa: E402
+import uuid  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 from unittest.mock import AsyncMock, patch  # noqa: E402
 
@@ -220,6 +222,102 @@ def test_documents_pin_allows_documents_extensionless_and_literal_text(monkeypat
     preflight_strict_ingest("literal text")
     preflight_strict_ingest(_upload("notes.pdf", b"%PDF"))
     preflight_strict_ingest(_upload("notes.docx", b"PK"))
+
+
+DOTTED_PLAIN_TEXT = [
+    "Cognee is great. It works",
+    "Version 1.2 shipped",
+    "Dr. Smith approved",
+    "see config.py for details",
+    "example.py",
+]
+
+
+@pytest.mark.parametrize("strict", ["true", "false"])
+@pytest.mark.parametrize("text", DOTTED_PLAIN_TEXT)
+def test_documents_pin_allows_dotted_one_line_text(monkeypatch, text, strict):
+    # Regression (FR-0035 review N1): add, remember and update all pass strings
+    # through this gate; a last dot in plain text is not a file extension.
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, strict)
+
+    preflight_strict_ingest(text)
+    preflight_strict_ingest([text, "literal text"])
+    preflight_strict_ingest(DataItem(data=text))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", DOTTED_PLAIN_TEXT)
+async def test_documents_pin_resolver_keeps_dotted_text(monkeypatch, text):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+
+    assert await resolve_data_directories(text) == [text]
+
+
+@pytest.mark.parametrize("form", ["plain", "file-url", "missing"])
+def test_documents_pin_still_refuses_code_by_path(monkeypatch, strict_sources_env, form):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    code_file = strict_sources_env / "1" / "tool.py"
+    code_file.write_text("print('x')", encoding="utf-8")
+    probe = {
+        "plain": str(code_file),
+        "file-url": f"file://{code_file}",
+        "missing": "/missing/dir/tool.py",
+    }[form]
+
+    with pytest.raises(IngestionError) as exc:
+        preflight_strict_ingest(probe)
+    assert exc.value.status_code == 400
+
+
+def test_documents_pin_allows_dotted_document_path(monkeypatch, strict_sources_env):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    doc_file = strict_sources_env / "1" / "v1.2-notes.md"
+    doc_file.write_text("notes", encoding="utf-8")
+
+    preflight_strict_ingest(str(doc_file))
+
+
+def test_documents_pin_refuses_code_by_path_when_not_strict(monkeypatch, tmp_path):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, "false")
+    missing = str(tmp_path / "missing.py")
+
+    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+        preflight_strict_ingest(missing)
+
+
+def test_documents_pin_refuses_code_by_s3_key(monkeypatch):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    url = "s3://bucket/src/tool.py"
+
+    for data in (url, DataItem(data=url)):
+        with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY") as exc:
+            preflight_strict_ingest(data)
+        assert exc.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "s3://bucket/docs/notes.md",
+        "s3://bucket/docs/",
+        "https://example.com/guide",
+        "https://example.com/docs/v1.2",
+        "https://en.wikipedia.org/wiki/Node.js",
+    ],
+)
+def test_documents_pin_allows_s3_documents_and_web_pages(monkeypatch, url):
+    # A web address is fetched and stored as an HTML page, whatever its last dot looks like.
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+
+    preflight_strict_ingest(url)
+
+
+def test_code_by_s3_key_is_accepted_without_the_pin(monkeypatch):
+    monkeypatch.delenv("COGNEE_DOCUMENTS_ONLY", raising=False)
+
+    preflight_strict_ingest("s3://bucket/src/tool.py")
 
 
 def test_documents_pin_refuses_codegraph_repositories(monkeypatch):
@@ -343,6 +441,52 @@ async def test_add_refuses_before_resolving_dataset(strict_sources_env):
 
 
 @pytest.mark.asyncio
+async def test_documents_pin_refuses_add_before_resolving_dataset(monkeypatch, strict_sources_env):
+    add_impl = importlib.import_module("cognee.api.v1.add.add")
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    code_file = strict_sources_env / "1" / "tool.py"
+    code_file.write_text("print('x')", encoding="utf-8")
+    refused = [
+        str(code_file),
+        [_upload("tool.py")],
+        DataItem(data=_upload("tool.py")),
+        "s3://bucket/tool.py",
+    ]
+    with patch.object(add_impl, "resolve_authorized_user_dataset", new=AsyncMock()) as resolve:
+        for data in refused:
+            with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY") as exc:
+                await add_impl.add(data, dataset_name="probe")
+            assert exc.value.status_code == 400
+    resolve.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_documents_pin_refuses_update_before_touching_the_document(monkeypatch):
+    update_impl = importlib.import_module("cognee.api.v1.update.update")
+    data_methods = importlib.import_module("cognee.modules.data.methods")
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    user = SimpleNamespace(id=uuid.uuid4())
+    with (
+        patch.object(update_impl, "_run_replacement_preflight", new=AsyncMock()) as scan,
+        patch.object(data_methods, "get_authorized_dataset", new=AsyncMock()) as authorize,
+    ):
+        with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY") as exc:
+            await update_impl.update(
+                data_id=uuid.uuid4(), data=_upload("tool.py"), dataset_id=uuid.uuid4(), user=user
+            )
+        assert exc.value.status_code == 400
+        scan.assert_not_called()
+        authorize.assert_not_called()
+
+        # A document replacement passes the ceiling and goes on to the secret scan.
+        scan.side_effect = RuntimeError("reached the scan")
+        with pytest.raises(RuntimeError, match="reached the scan"):
+            await update_impl.update(
+                data_id=uuid.uuid4(), data=_upload("notes.md"), dataset_id=uuid.uuid4(), user=user
+            )
+
+
+@pytest.mark.asyncio
 async def test_remember_refuses_before_resolving_dataset(strict_sources_env):
     import importlib
 
@@ -365,7 +509,6 @@ async def test_remember_refuses_before_resolving_dataset(strict_sources_env):
 async def test_remember_session_memory_is_not_preflighted(strict_sources_env):
     """Path-shaped text in a session entry is stored as text, never file-checked."""
     import importlib
-    import uuid
 
     remember_impl = importlib.import_module("cognee.api.v1.remember.remember")
     user = SimpleNamespace(id=uuid.uuid4())

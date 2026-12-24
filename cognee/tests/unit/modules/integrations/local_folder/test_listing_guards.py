@@ -1,6 +1,7 @@
 """Fail-closed listing (E12), root guards, options and exclude validation."""
 
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -122,6 +123,34 @@ def test_documents_pin_limits_explicit_false_to_document_ceiling(tmp_path, monke
     listing = list_source_files(root, LocalFolderOptions(documents_only=False))
     assert set(listing.listed) == {"a.md", "b.txt", "d.pdf"}
     assert ("c.py", "non-document") in listing.skipped
+
+
+def _extensionless_tree(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.md").write_text("a")
+    (root / "Makefile").write_text("all:\n\techo x\n")
+    (root / "LICENSE").write_text("MIT")
+    return root
+
+
+def test_documents_pin_source_listing_skips_extensionless_files(tmp_path, monkeypatch):
+    # FR-0035 review N4: a walk needs a real document extension.
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    root = _extensionless_tree(tmp_path)
+    listing = list_source_files(root, LocalFolderOptions(documents_only=False))
+    assert set(listing.listed) == {"a.md"}
+    assert ("Makefile", "non-document") in listing.skipped
+    assert ("LICENSE", "non-document") in listing.skipped
+
+
+def test_documents_pin_directory_walk_skips_extensionless_files(tmp_path, monkeypatch):
+    from cognee.tasks.ingestion.resolve_data_directories import list_local_directory_files
+
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    root = _extensionless_tree(tmp_path)
+    found = {Path(p).name for p in list_local_directory_files(root, ingesting=True)}
+    assert found == {"a.md"}
 
 
 def test_documents_pin_defaults_source_to_prose_and_reports_skip_reason(tmp_path, monkeypatch):

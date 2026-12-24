@@ -314,6 +314,49 @@ async def test_listing_error_blocks_preview_run(db, world):
         sealed.chmod(0o755)
     assert run.state == "blocked"
     assert run.error_class == "listing_error"
+    # FR-0035 AC8: the message names the exact failing path.
+    assert str(sealed) in run.error_message
+
+
+@pytest.mark.asyncio
+async def test_secret_scan_block_lists_first_five_findings(db, world, monkeypatch):
+    from cognee.modules.integrations.local_folder.preflight import PreflightResult
+
+    dataset_id_holder[0] = world.dataset_id
+    _write(world.root, "A.md", "alpha")
+    credential = await service.create_source(
+        world.user, root=str(world.root), dataset_id=world.dataset_id
+    )
+    findings = [f"aws-access-token {world.root}/A.md:{line}" for line in range(1, 8)]
+
+    async def blocked_preflight(scan_dir, origin_map):
+        return PreflightResult(status="blocked", finding_count=7, details=findings)
+
+    monkeypatch.setattr(service, "run_preflight", blocked_preflight)
+    run = await service.execute_run(credential, mode="preview", trigger="ui", actor_user=world.user)
+
+    assert run.state == "blocked"
+    assert run.error_class == "secret_scan"
+    assert run.error_message == "Blocked by secret scan: " + "; ".join(findings[:5])
+    assert "REDACTED" not in run.error_message  # details carry rule and place only
+
+
+def test_block_messages_without_details_and_with_os_filename():
+    from cognee.modules.integrations.local_folder.preflight import PreflightResult
+
+    assert service.scan_block_message(PreflightResult(status="blocked")) == (
+        "Blocked by secret scan"
+    )
+    error = PermissionError(13, "Permission denied", "/sources/1/sealed")
+    assert service.listing_block_message(error) == (
+        "Listing failed fail-closed: PermissionError: "
+        "[Errno 13] Permission denied: '/sources/1/sealed'"
+    )
+    long_details = [f"rule /sources/1/{'x' * 400}.md:{n}" for n in range(6)]
+    message = service.scan_block_message(PreflightResult(status="blocked", details=long_details))
+    parts = message.removeprefix("Blocked by secret scan: ").split("; ")
+    assert len(parts) == service.SCAN_BLOCK_DETAIL_LIMIT
+    assert all(len(part) == service.SCAN_DETAIL_CHARS for part in parts)
 
 
 # --------------------------------------------------------------------------- #

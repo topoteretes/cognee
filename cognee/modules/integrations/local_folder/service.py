@@ -71,6 +71,41 @@ class BlockedRunError(RuntimeError):
         self.message = message
 
 
+# FR-0035 AC8: a blocked run's message says what to fix. Finding details are
+# already redacted (`rule file:line`, never the secret); paths are the same
+# ones the source views and run-file rows show the operator.
+SCAN_BLOCK_DETAIL_LIMIT = 5
+SCAN_DETAIL_CHARS = 300  # one finding: rule id plus a host path and line
+ERROR_MESSAGE_LIMIT = 2000
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else f"{text[: limit - 3]}..."
+
+
+def scan_block_message(scan: PreflightResult) -> str:
+    """``Blocked by secret scan`` plus the first five redacted findings, each whole."""
+    message = "Blocked by secret scan"
+    details = [_clip(detail, SCAN_DETAIL_CHARS) for detail in scan.details if detail][
+        :SCAN_BLOCK_DETAIL_LIMIT
+    ]
+    if details:
+        message = f"{message}: {'; '.join(details)}"
+    return message
+
+
+def listing_block_message(error: BaseException) -> str:
+    """Name the failing path: the walk's own message, or the OSError's filename."""
+    detail = str(error)
+    filename = getattr(error, "filename", None)
+    if filename is not None and str(filename) not in detail:
+        detail = f"{detail} ({filename})" if detail else str(filename)
+    message = f"Listing failed fail-closed: {type(error).__name__}"
+    if detail:
+        message = f"{message}: {detail}"
+    return _clip(message, ERROR_MESSAGE_LIMIT)
+
+
 class SourceConflictError(RuntimeError):
     """HTTP-409 shaped refusal: overlapping root, or a run already active."""
 
@@ -188,10 +223,7 @@ def options_of(credential: IntegrationCredential) -> LocalFolderOptions:
 
 def server_default_options() -> dict:
     from cognee.modules.cognify.config import get_cognify_config
-    from cognee.tasks.ingestion.resolve_data_directories import (
-        is_document_extension,
-        is_documents_only_enabled,
-    )
+    from cognee.tasks.ingestion.resolve_data_directories import is_documents_only_enabled
 
     config = get_cognify_config()
     return {
@@ -372,8 +404,8 @@ def list_source_files(root: Path, options: LocalFolderOptions) -> Listing:
     from cognee.tasks.ingestion.ignore import CogneeIgnore
     from cognee.tasks.ingestion.resolve_data_directories import (
         REPOSITORY_PROSE_EXTENSIONS,
-        is_document_extension,
         is_documents_only_enabled,
+        is_listed_document,
         iter_repository_files,
         list_local_directory_files,
         list_repository_documents,
@@ -422,7 +454,7 @@ def list_source_files(root: Path, options: LocalFolderOptions) -> Listing:
             REPOSITORY_PROSE_EXTENSIONS
         ):
             reason = "documents-only"
-        elif is_documents_only_enabled() and not is_document_extension(path.name):
+        elif is_documents_only_enabled() and not is_listed_document(path.name):
             reason = "non-document"
         elif not was_skipped:
             reason = "no-loader"
@@ -1259,9 +1291,7 @@ async def execute_run(
             try:
                 listing = await asyncio.to_thread(list_source_files, root, options)
             except Exception as error:
-                raise BlockedRunError(
-                    "listing_error", f"Listing failed fail-closed: {type(error).__name__}"
-                ) from error
+                raise BlockedRunError("listing_error", listing_block_message(error)) from error
             rows = classify_now(listing)
             run_guards(
                 credential,
@@ -1293,7 +1323,7 @@ async def execute_run(
                     state="blocked",
                     scan=scan,
                     error_class="secret_scan",
-                    error_message="Blocked by secret scan",
+                    error_message=scan_block_message(scan),
                     ended=True,
                 )
                 return await _get_run(run_id)
@@ -1336,7 +1366,7 @@ async def execute_run(
                     state="blocked",
                     scan=scan,
                     error_class="secret_scan",
-                    error_message="Blocked by secret scan",
+                    error_message=scan_block_message(scan),
                     ended=True,
                 )
                 return await _get_run(run_id)
@@ -1765,7 +1795,7 @@ async def resync_item(credential: IntegrationCredential, data_id: UUID, actor_us
                 {staged[member.relative_path]: str(path)},
             )
             if scan.blocked:
-                raise BlockedRunError("secret_scan", "Blocked by secret scan")
+                raise BlockedRunError("secret_scan", scan_block_message(scan))
             if current_hash != member.content_hash:
                 from fastapi import UploadFile
 

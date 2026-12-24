@@ -17,3 +17,9 @@ examples/python/.dlt
 
 .idea
 .vscode
+
+# Local state and settings created by running cognee from this checkout. They are
+# git-ignored, so without these rules `COPY ./cognee` bakes them into the image.
+**/.cognee_system
+**/.data_storage
+**/.env

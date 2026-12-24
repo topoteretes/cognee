@@ -30,5 +30,5 @@ preflight hook and refuses codegraph repository ingestion.
 - Direct add/update/codegraph preflight: `cognee/tasks/ingestion/strict_ingest_preflight.py:64-140`, `cognee/api/v1/add/add.py:434-442`, and `cognee/api/v1/update/update.py:299-305`.
 - Mandatory startup gitleaks coupling: `cognee/modules/integrations/local_folder/preflight.py:80-92`.
 - Team compose and startup-pin mirrors: `distributed/deploy/team/docker-compose.yml:19`, `distributed/deploy/team/cognee_team.py:390`.
-- Legacy audit script: `scripts/audit_legacy_document_secrets.py`.
+- Legacy audit script: `scripts/audit_legacy_document_leaks.py`.
 - Verification: 169 affected unit tests passed; 226 broader local-folder/cogneeignore/strict-ingest tests passed; Enola worktree baseline check passed.

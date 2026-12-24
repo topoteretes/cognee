@@ -75,10 +75,17 @@ def enforce_documents_only_filename(filename: Any) -> None:
 def _preflight_string(item: str, strict: bool) -> None:
     if "\n" in item or "\r" in item:
         return  # multi-line text is never a path
-    if urlparse(item).scheme in _NOT_LOCAL_SCHEMES:
+    parsed = urlparse(item)
+    if parsed.scheme in _NOT_LOCAL_SCHEMES:
+        # An S3 key names a file. A web address does not: it is fetched and stored
+        # as an HTML page, and pages are often named like files ("/wiki/Node.js").
+        if parsed.scheme == "s3":
+            enforce_documents_only_filename(parsed.path)
         return  # web pages, git URLs and S3 keys are not local paths
-    if is_documents_only_enabled():
-        enforce_documents_only_filename(item)
+    # Only a path carries an extension. Plain one-line text ("Version 1.2 shipped",
+    # "Dr. Smith approved") is stored as text, so the documents-only ceiling must
+    # not read its last dot as a suffix.
+    path_shaped = is_path_shaped_ingest_input(item)
     local_path = _resolve_existing_local_path(item)  # 400 outside roots / managed roots
     if local_path is not None and local_path.is_dir():
         # FR-0033 gate runs here too, so a refusal leaves no dataset behind.
@@ -91,7 +98,10 @@ def _preflight_string(item: str, strict: bool) -> None:
         enforce_documents_only_filename(local_path.name)
         refuse_denied_named_file(local_path)
         return
-    if strict and is_path_shaped_ingest_input(item):
+    if path_shaped:
+        # A missing path still names a file type; refuse it before the strict check.
+        enforce_documents_only_filename(item)
+    if strict and path_shaped:
         raise IngestionError(
             message=(
                 "Path-shaped input is outside allowed ingest roots, missing, "
@@ -114,10 +124,10 @@ def preflight_strict_ingest(data: Any) -> None:
         if isinstance(item, DataItem):
             if item.literal_text:
                 continue  # stored verbatim as text, never read as a path (DataItem.literal_text)
-            if is_documents_only_enabled():
-                filename_hint = getattr(item, "filename", None) or getattr(item, "name", None)
-                if filename_hint:
-                    enforce_documents_only_filename(filename_hint)
+            # No-op unless the pin is on and the item names a file.
+            enforce_documents_only_filename(
+                getattr(item, "filename", None) or getattr(item, "name", None)
+            )
             preflight_strict_ingest(item.data)
         elif hasattr(item, "file"):
             enforce_documents_only_filename(getattr(item, "filename", None))

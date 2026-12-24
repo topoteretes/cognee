@@ -246,7 +246,7 @@ def require_image(cli_image: str | None = None) -> str:
         raise TeamDeployError(
             f"No team image is set. Build one (docker build -t cognee-team:dev .) and pass it "
             f"with --image cognee-team:dev, or set {IMAGE_ENV_KEY}. See "
-            "docs/guides/cognee-team-local-deployment.md."
+            "docs/guides-this-custom-fork/cognee-team-local-deployment.md."
         )
     return image
 

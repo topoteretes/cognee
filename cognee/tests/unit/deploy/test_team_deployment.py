@@ -138,13 +138,26 @@ def test_compose_persists_model_caches_outside_the_container() -> None:
     assert "cognee_cache" in compose["volumes"]
 
 
+def test_guide_named_by_the_deployment_files_exists() -> None:
+    guide = "docs/guides-this-custom-fork/cognee-team-local-deployment.md"
+
+    assert (REPO_ROOT / guide).is_file()
+    assert guide in (REPO_ROOT / "FORK-SETUP.md").read_text(encoding="utf-8")
+
+
+def test_image_build_excludes_local_databases_and_settings() -> None:
+    rules = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+
+    assert {"**/.cognee_system", "**/.data_storage", "**/.env"} <= set(rules)
+
+
 def test_compose_requires_an_explicit_image_and_has_no_fallback_digest() -> None:
     compose = load_compose()
     image = compose["services"]["cognee"]["image"]
 
     # `${VAR:?message}` makes Compose fail before any registry contact when the variable is unset.
     assert image.startswith("${COGNEE_IMAGE:?")
-    assert "docs/guides/cognee-team-local-deployment.md" in image
+    assert "docs/guides-this-custom-fork/cognee-team-local-deployment.md" in image
     assert "sha256:" not in COMPOSE_PATH.read_text(encoding="utf-8")
     assert ":-" not in image
 
