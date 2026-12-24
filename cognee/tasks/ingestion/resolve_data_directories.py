@@ -504,6 +504,9 @@ async def _resolve_detected_repository(
     credentials,
     include_documents: bool,
     branch,
+    documents_only: bool,
+    exclude: list[str] | None,
+    use_default_ignores: bool,
 ) -> list | None:
     """The items of the repository ``spec`` names, or None when it names none.
 
@@ -512,6 +515,9 @@ async def _resolve_detected_repository(
     repository's documents. A local directory with a project marker is resolved in
     place (only when subdirectories are read). ``attributes`` (label,
     external_metadata, node_set the caller gave the spec) go on every item.
+
+    With ``documents_only``, or the deployment pin, a repository is its
+    ``.md``/``.mdx``/``.html`` files and nothing else: no code_repo manifest.
     Deferred imports: code_repo reaches back into this package (dlt_utils).
     """
     from cognee.tasks.code_graph.code_repo import (
@@ -520,9 +526,23 @@ async def _resolve_detected_repository(
         resolve_code_repository,
         resolve_code_repository_url,
     )
-    from cognee.tasks.code_graph.resolve_repo import code_repo_clone_url
+    from cognee.tasks.code_graph.resolve_repo import code_repo_clone_url, resolve_repo_source
+
+    documents_only = documents_only or is_documents_only_enabled()
+
+    def documents_of(root: Path) -> list:
+        # Items, not strings: a clone lies outside the caller's ingest roots, and
+        # only a path cognee produced itself is read from there.
+        documents = list_repository_documents(
+            root, exclude=exclude, use_default_ignores=use_default_ignores
+        )
+        return repository_document_items(documents, attributes)
 
     if code_repo_clone_url(spec) is not None:
+        if documents_only:
+            return documents_of(
+                await resolve_repo_source(spec, credentials=credentials, branch=branch)
+            )
         manifest_item, document_paths, _skipped = await resolve_code_repository_url(
             spec,
             user=user,
@@ -542,6 +562,8 @@ async def _resolve_detected_repository(
     if local_path is None or not local_path.is_dir() or not detect_code_project(local_path):
         return None
     _reconcile_local_root(local_path)
+    if documents_only:
+        return documents_of(local_path)
     manifest_item, document_paths, _skipped = await resolve_code_repository(
         local_path,
         user=user,
@@ -655,38 +677,21 @@ async def resolve_data_directories(
         # A repository spec may come wrapped in a DataItem that carries the caller's
         # label, external_metadata or node_set; it is still a repository.
         spec, attributes = split_repository_spec(item)
-        if documents_only and isinstance(item, str) and isinstance(spec, str):
-            # Documents-only ingest (fork strict scope): a repository contributes
-            # only its documents, never a code manifest. Deferred imports:
-            # code_repo reaches back into this package (dlt_utils).
-            from cognee.tasks.code_graph.resolve_repo import code_repo_clone_url
-
-            if code_repo_clone_url(spec) is not None:
-                from cognee.tasks.code_graph.resolve_repo import resolve_repo_source
-
-                cloned = await resolve_repo_source(spec, credentials=credentials, branch=branch)
+        # Documents-only ingest (fork strict scope): a folder the caller names
+        # directly contributes only its prose documents, project or not.
+        if documents_only and include_subdirectories and isinstance(item, str):
+            local_candidate = _resolve_existing_local_path(item)
+            if local_candidate is not None and local_candidate.is_dir():
+                _reconcile_local_root(local_candidate)
                 resolved_data.extend(
                     list_repository_documents(
-                        cloned,
+                        local_candidate,
                         include_subdirectories=True,
                         exclude=exclude,
                         use_default_ignores=use_default_ignores,
                     )
                 )
                 continue
-            if include_subdirectories:
-                local_candidate = _resolve_existing_local_path(spec)
-                if local_candidate is not None and local_candidate.is_dir():
-                    _reconcile_local_root(local_candidate)
-                    resolved_data.extend(
-                        list_repository_documents(
-                            local_candidate,
-                            include_subdirectories=True,
-                            exclude=exclude,
-                            use_default_ignores=use_default_ignores,
-                        )
-                    )
-                    continue
         if isinstance(spec, str):
             repository = await _resolve_detected_repository(
                 spec,
@@ -697,6 +702,9 @@ async def resolve_data_directories(
                 credentials=credentials,
                 include_documents=include_documents,
                 branch=branch,
+                documents_only=documents_only,
+                exclude=exclude,
+                use_default_ignores=use_default_ignores,
             )
             if repository is not None:
                 refuse_repository_identity(item)
