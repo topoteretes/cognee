@@ -93,23 +93,31 @@ def parse_judge_output(raw: str) -> dict[str, Any]:
     if not text:
         return {"label": None, "reason": "empty judge output"}
 
-    candidate = text
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if fence:
-        candidate = fence.group(1)
-    else:
-        brace = re.search(r"\{.*\}", text, re.DOTALL)
-        if brace:
-            candidate = brace.group(0)
+    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
+    candidate = fence.group(1) if fence else text
 
-    try:
-        payload = json.loads(candidate)
-        if isinstance(payload, dict):
-            label = str(payload.get("label", "")).strip().upper()
-            if label in {"CORRECT", "WRONG"}:
-                return {"label": label, "reason": str(payload.get("reason", "")).strip()}
-    except json.JSONDecodeError:
-        pass
+    payload = None
+    decoder = json.JSONDecoder()
+    idx = candidate.find("{")
+    while idx != -1:
+        try:
+            obj, _ = decoder.raw_decode(candidate, idx)
+        except json.JSONDecodeError:
+            idx = candidate.find("{", idx + 1)
+            continue
+        if isinstance(obj, dict):
+            payload = obj
+            break
+        idx = candidate.find("{", idx + 1)
+
+    if isinstance(payload, dict):
+        label = str(payload.get("label", "")).strip().upper()
+        if label in {"CORRECT", "WRONG"}:
+            return {"label": label, "reason": str(payload.get("reason", "")).strip()}
+        return {"label": None, "reason": f"invalid judge label in JSON output: {text[:200]}"}
+
+    if "{" in candidate and re.search(r'"label"\s*:', candidate):
+        return {"label": None, "reason": f"unparseable JSON judge output: {text[:200]}"}
 
     match = _LABEL_RE.search(text)
     if match:
