@@ -129,8 +129,8 @@ async def remember_capture(
             **{
                 k: v
                 for k, v in normalized.items()
-                # node_set lives on the session pin, not on the cached entry.
-                if k not in {"type", "generate_feedback_with_llm", "node_set"}
+                # Keep the session pin and capture options out of the stored trace.
+                if k not in {"type", "generate_feedback_with_llm", "distillation_mode", "node_set"}
             },
         )
 
@@ -217,6 +217,7 @@ async def remember_capture(
                     user_id=user_id,
                     session_id=session_id,
                     trace_id=entry_id,
+                    distillation_mode=entry.distillation_mode,
                     origin_function=entry.origin_function,
                     status=entry.status,
                     error_message=entry.error_message,

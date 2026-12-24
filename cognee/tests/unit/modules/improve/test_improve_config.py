@@ -107,6 +107,8 @@ def test_config_declares_no_shared_knobs():
         "feedback_alpha",
         "review_conflicts",
         "global_context_index",
+        "index_documents_per_page",
+        "index_rows_per_write",
         "effective_date_key",
         "review_concurrent_batches",
         "trace_window_steps",
@@ -143,17 +145,16 @@ def test_distillation_mode_rejects_unknown_values(monkeypatch):
         ImproveConfig(_env_file=None)
 
 
-def test_the_mode_has_one_source_for_the_whole_process(monkeypatch):
-    """The stage gate reads ``inputs.config`` (the cached config) and the distillation
-    and the per-trace hook read ``coding_distillation_enabled()``; they must agree, so
-    the function reads the same cached config instead of the live env."""
+def test_explicit_modes_leave_the_cached_default_unchanged(monkeypatch):
     from cognee.modules.improve.config import coding_distillation_enabled
 
     monkeypatch.setenv("DISTILLATION_MODE", "coding")
     assert get_improve_config().coding_distillation and coding_distillation_enabled()
+    assert not coding_distillation_enabled("default")
 
     monkeypatch.delenv("DISTILLATION_MODE")
     assert coding_distillation_enabled() is get_improve_config().coding_distillation is True
 
     get_improve_config.cache_clear()
+    assert coding_distillation_enabled("coding")
     assert coding_distillation_enabled() is get_improve_config().coding_distillation is False
