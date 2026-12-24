@@ -270,6 +270,68 @@ def test_documents_pin_still_refuses_code_by_path(monkeypatch, strict_sources_en
     assert exc.value.status_code == 400
 
 
+FILE_URL_FORMS = [
+    "file://{stem}%2Epy",
+    "FILE://{stem}.py",
+    "file:{stem}.py",
+    "file://{stem}.py?name=a.md",
+    "file://{stem}.py#a.md",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", ["true", "false"])
+@pytest.mark.parametrize("form", FILE_URL_FORMS)
+async def test_documents_pin_refuses_code_by_any_file_url(
+    monkeypatch, strict_sources_env, form, strict
+):
+    # The saver decodes these to the same code file, so each must be refused before a dataset
+    # exists, and by the saver itself.
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, strict)
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    code_file = strict_sources_env / "1" / "tool.py"
+    code_file.write_text("print('x')", encoding="utf-8")
+    url = form.format(stem=code_file.with_suffix(""))
+
+    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+        preflight_strict_ingest(url)
+    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+        await save_data_item_to_storage(url)
+
+
+@pytest.mark.asyncio
+async def test_documents_pin_saver_refuses_code_and_keeps_documents(
+    monkeypatch, strict_sources_env
+):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    for name in ("tool.py", "notes.md"):
+        (strict_sources_env / "1" / name).write_text("x", encoding="utf-8")
+
+    for refused in (str(strict_sources_env / "1" / "tool.py"), "s3://bucket/tool.py"):
+        with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+            await save_data_item_to_storage(refused)
+    assert await save_data_item_to_storage(str(strict_sources_env / "1" / "notes.md"))
+
+
+def test_documents_pin_filters_files_found_under_an_s3_folder(monkeypatch):
+    from cognee.tasks.ingestion.resolve_data_directories import _filter_s3_files
+
+    class _NoIgnoreFile:
+        def cat_file(self, _key):
+            raise FileNotFoundError
+
+    names = ["notes.md", "report.pdf", "tool.py", "Makefile"]
+    files = [f"s3://bucket/docs/{name}" for name in names]
+
+    monkeypatch.delenv("COGNEE_DOCUMENTS_ONLY", raising=False)
+    assert _filter_s3_files(_NoIgnoreFile(), "s3://bucket/docs/", files, None, True) == files
+
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    assert _filter_s3_files(_NoIgnoreFile(), "s3://bucket/docs/", files, None, True) == files[:2]
+
+
 def test_documents_pin_allows_dotted_document_path(monkeypatch, strict_sources_env):
     monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
     doc_file = strict_sources_env / "1" / "v1.2-notes.md"
@@ -291,7 +353,8 @@ def test_documents_pin_refuses_code_by_s3_key(monkeypatch):
     monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
     url = "s3://bucket/src/tool.py"
 
-    for data in (url, DataItem(data=url)):
+    # "#" and "?" are ordinary characters in an S3 key.
+    for data in (url, DataItem(data=url), "s3://bucket/a.md#.py", "s3://bucket/a.md?.py"):
         with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY") as exc:
             preflight_strict_ingest(data)
         assert exc.value.status_code == 400

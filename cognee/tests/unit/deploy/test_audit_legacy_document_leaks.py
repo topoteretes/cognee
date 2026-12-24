@@ -185,7 +185,7 @@ def _team_db(path: Path, rows: list[tuple[str, str | None, str | None, str]]) ->
     return path
 
 
-def test_database_rows_rescan_originals_then_stored_copies_and_list_unscannable(
+def test_database_rows_rescan_originals_and_stored_copies_and_list_unscannable(
     tmp_path: Path, fake_gitleaks: Path
 ) -> None:
     slot_host = _tree(tmp_path / "slot2").resolve()
@@ -234,6 +234,99 @@ def test_database_rows_rescan_originals_then_stored_copies_and_list_unscannable(
     # Read-only: the database and the sources are byte-identical afterwards.
     assert hashlib.sha256(database.read_bytes()).hexdigest() == before["db"]
     assert _digest(slot_host) == before["src"]
+
+
+def _audit_rows(tmp_path: Path, gitleaks: Path, rows: list[tuple]) -> tuple[int, dict]:
+    report_path = tmp_path / "report.json"
+    code = audit.main(
+        [
+            "--db",
+            str(_team_db(tmp_path / "cognee_db", rows)),
+            "--slot",
+            f"1={tmp_path / 'slot'}",
+            "--storage-root",
+            str(tmp_path / "state"),
+            "--report",
+            str(report_path),
+            "--gitleaks",
+            str(gitleaks),
+        ]
+    )
+    return code, _report(report_path)
+
+
+@pytest.fixture
+def stored(tmp_path: Path) -> Path:
+    (tmp_path / "slot").mkdir()
+    data = tmp_path / "state" / "data"
+    data.mkdir(parents=True)
+    return data.resolve()
+
+
+def test_a_secret_removed_from_the_original_is_still_found_in_the_stored_copy(
+    tmp_path: Path, fake_gitleaks: Path, stored: Path
+) -> None:
+    (tmp_path / "slot" / "notes.md").write_text("cleaned up\n", encoding="utf-8")
+    (stored / "text_1.txt").write_text(f"{MARKER}\n", encoding="utf-8")
+
+    code, report = _audit_rows(
+        tmp_path,
+        fake_gitleaks,
+        [("row", "/sources/1/notes.md", "/cognee-storage/data/text_1.txt", "ds")],
+    )
+
+    assert code == 1
+    assert [finding["origin"] for finding in report["findings"]] == ["stored-copy"]
+    assert report["summary"]["scanned_files"] == 2
+
+
+def test_a_missing_stored_copy_is_unscannable_even_when_the_original_is_clean(
+    tmp_path: Path, fake_gitleaks: Path, stored: Path
+) -> None:
+    (tmp_path / "slot" / "notes.md").write_text("clean\n", encoding="utf-8")
+
+    code, report = _audit_rows(
+        tmp_path,
+        fake_gitleaks,
+        [("row", "/sources/1/notes.md", "/cognee-storage/data/gone.txt", "ds")],
+    )
+
+    assert code == 1
+    assert [entry["row_id"] for entry in report["unscannable"]] == ["row"]
+
+
+def test_a_binary_document_is_audited_through_its_stored_text(
+    tmp_path: Path, fake_gitleaks: Path, stored: Path
+) -> None:
+    (tmp_path / "slot" / "report.pdf").write_bytes(b"%PDF")
+    (stored / "text_1.txt").write_text("clean\n", encoding="utf-8")
+
+    code, report = _audit_rows(
+        tmp_path,
+        fake_gitleaks,
+        [("row", "/sources/1/report.pdf", "/cognee-storage/data/text_1.txt", "ds")],
+    )
+
+    assert code == 0
+    assert report["summary"]["scanned_files"] == 1
+
+
+def test_a_binary_document_without_stored_text_is_never_reported_as_scanned(
+    tmp_path: Path, fake_gitleaks: Path
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "report.pdf").write_bytes(b"%PDF")
+    report_path = tmp_path / "report.json"
+
+    code = audit.main(
+        ["--source-root", str(root), "--report", str(report_path), "--gitleaks", str(fake_gitleaks)]
+    )
+
+    assert code == 1
+    report = _report(report_path)
+    assert report["summary"]["scanned_files"] == 0
+    assert "binary format" in report["unscannable"][0]["reason"]
 
 
 def test_report_inside_a_scanned_folder_is_refused(tmp_path: Path, fake_gitleaks: Path) -> None:

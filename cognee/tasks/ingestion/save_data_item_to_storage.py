@@ -179,6 +179,11 @@ async def save_data_item_to_storage_detailed(
         return await save_data_to_file_detailed(data_item.file, filename=data_item.filename)
 
     if isinstance(data_item, str):
+        # Deferred: that module imports this one.
+        from cognee.tasks.ingestion.resolve_data_directories import (
+            enforce_documents_only_filename,
+        )
+
         parsed_url = urlparse(data_item)
 
         # data is s3 file path
@@ -186,6 +191,7 @@ async def save_data_item_to_storage_detailed(
             # Read with cognee's own AWS credentials, so it is a server-side
             # path like a local one: same gate.
             require_server_path_access()
+            enforce_documents_only_filename(data_item)
             return StoredFile(file_path=data_item)
         elif parsed_url.scheme == "http" or parsed_url.scheme == "https":
             # Guard against SSRF: reject disabled outbound HTTP, non-http(s) schemes,
@@ -198,7 +204,9 @@ async def save_data_item_to_storage_detailed(
         # data is local file path
         elif parsed_url.scheme == "file":
             require_server_path_access()
-            local_uri = _resolve_local_file_uri(url2pathname(parsed_url.path), strict=True)
+            local_path = url2pathname(parsed_url.path)
+            enforce_documents_only_filename(local_path)
+            local_uri = _resolve_local_file_uri(local_path, strict=True)
             if local_uri:
                 return StoredFile(file_path=local_uri)
             raise IngestionError(
@@ -211,6 +219,7 @@ async def save_data_item_to_storage_detailed(
         # file, e.g. a plain note such as "/remember to call Bob".
         local_uri = _caller_file_uri(data_item)
         if local_uri:
+            enforce_documents_only_filename(data_item)
             return StoredFile(file_path=local_uri)
         # Strict mode: path-shaped input that is not an allowed file is refused, never text.
         if is_strict_ingest_paths_enabled() and is_path_shaped_ingest_input(data_item):

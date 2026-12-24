@@ -4,10 +4,15 @@ Rescans what a Cognee deployment already holds, so secrets ingested before the
 documents-only pin and the mandatory preflight scan are dispositioned finding
 by finding by a human. Two inputs, either or both:
 
-- ``--db``: the team's relational SQLite file, opened read-only. Every ``data``
-  row's original is rescanned; when the original is gone, the stored copy is.
-  A row with neither on this host is listed as unscannable, never skipped.
+- ``--db``: the team's relational SQLite file, opened read-only. For every
+  ``data`` row both files are rescanned: the stored copy, which is the text
+  Cognee holds, and the original, which may have changed since. A row whose
+  stored copy is not on this host is listed as unscannable, never skipped.
 - ``--source-root``: host folders whose document files are rescanned.
+
+gitleaks cannot read text inside binary formats (PDF, Office, EPUB). A binary
+original is covered by the row's stored text copy; any other binary file is
+listed as unscannable.
 
 Findings use the reviewed-fingerprint format (``host_file:rule:line``) of the
 team preflight, so a reviewed finding is marked as such and the same file is
@@ -63,6 +68,10 @@ DOCUMENT_EXTENSIONS = frozenset(
         "xls",
         "xlsx",
     }
+)
+# Compressed or binary containers: gitleaks sees no text in them.
+BINARY_EXTENSIONS = frozenset(
+    {"doc", "docx", "epub", "odt", "odp", "ods", "pdf", "ppt", "pptx", "xls", "xlsx"}
 )
 SKIPPED_DIRECTORIES = frozenset({".git", ".venv", "node_modules", "__pycache__"})
 TEAM_SLOTS = ("1", "2", "3")
@@ -155,6 +164,10 @@ def _is_document(path: Path) -> bool:
     return path.suffix.lstrip(".").lower() in DOCUMENT_EXTENSIONS
 
 
+def _is_binary(path: Path) -> bool:
+    return path.suffix.lstrip(".").lower() in BINARY_EXTENSIONS
+
+
 def _regular_file(path: Path) -> bool:
     return not path.is_symlink() and path.is_file()
 
@@ -193,7 +206,7 @@ def _data_columns(connection: sqlite3.Connection) -> set[str]:
 def database_targets(
     database: Path, host_paths: HostPaths, report: AuditReport, dataset_id: str | None
 ) -> list[Target]:
-    """One target per ``data`` row: its original, else its stored copy, else unscannable."""
+    """Targets for each ``data`` row's stored copy and original; unreachable rows are reported."""
     if not _regular_file(database):
         raise AuditInputError(f"database is not a regular file: {database}")
     try:
@@ -221,25 +234,28 @@ def database_targets(
     targets: dict[Path, Target] = {}
     for row_id, original, raw in rows:
         row = str(row_id)
-        chosen: tuple[Path, str] | None = None
-        for location, origin in ((original, "original"), (raw, "stored-copy")):
+        found: dict[str, Path] = {}
+        for location, origin in ((raw, "stored-copy"), (original, "original")):
             host = host_paths.to_host(location)
             if host is not None and _regular_file(host):
-                chosen = (host, origin)
-                break
-        if chosen is None:
+                found[origin] = host
+        copy = found.get("stored-copy")
+        if copy is None and (raw or not found):
             report.unscannable.append(
                 {
                     "kind": "row",
                     "row_id": row,
                     "original_data_location": original,
                     "raw_data_location": raw,
-                    "reason": "neither the original nor the stored copy is a file on this host",
+                    "reason": "the content Cognee holds is not a file on this host",
                 }
             )
-            continue
-        target = targets.setdefault(chosen[0], Target(path=chosen[0], origin=chosen[1]))
-        target.row_ids.append(row)
+        if copy is not None and not _is_binary(copy) and _is_binary(found.get("original", copy)):
+            del found["original"]  # its text is the stored copy
+        for origin, path in found.items():
+            target = targets.setdefault(path, Target(path=path, origin=origin))
+            if row not in target.row_ids:
+                target.row_ids.append(row)
     return list(targets.values())
 
 
@@ -334,6 +350,9 @@ def _finding(raw: dict, staged: dict[Path, Target], reviewed: set[str]) -> dict[
 def scan_targets(
     binary: str, targets: list[Target], reviewed: set[str], report: AuditReport
 ) -> None:
+    binary_files = [target for target in targets if _is_binary(target.path)]
+    _mark_batch_unscannable(report, binary_files, "binary format: gitleaks cannot read its text")
+    targets = [target for target in targets if not _is_binary(target.path)]
     for start in range(0, len(targets), SCAN_BATCH_SIZE):
         batch = targets[start : start + SCAN_BATCH_SIZE]
         with tempfile.TemporaryDirectory(prefix="cognee-leak-audit-") as temporary:

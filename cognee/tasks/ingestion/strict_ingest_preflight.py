@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 from typing import Any
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from cognee.infrastructure.files.utils.local_path_safety import (
     is_path_shaped_ingest_input,
@@ -34,9 +35,8 @@ from cognee.tasks.ingestion.ignore import (
     scoped_reconcile_options,
 )
 from cognee.tasks.ingestion.resolve_data_directories import (
-    DOCUMENTS_ONLY_ENV,
     _resolve_existing_local_path,
-    is_document_extension,
+    enforce_documents_only_filename,
     is_documents_only_enabled,
     refuse_denied_named_file,
 )
@@ -61,27 +61,20 @@ def enforce_upload_filename_policy(filename: Any) -> None:
         )
 
 
-def enforce_documents_only_filename(filename: Any) -> None:
-    """Refuse a named upload or DataItem replacement outside the document ceiling."""
-    if not is_documents_only_enabled() or not isinstance(filename, str) or not filename:
-        return
-    if not is_document_extension(filename):
-        raise IngestionError(
-            message=f"Non-document input is refused by {DOCUMENTS_ONLY_ENV}=true.",
-            status_code=400,
-        )
-
-
 def _preflight_string(item: str, strict: bool) -> None:
     if "\n" in item or "\r" in item:
         return  # multi-line text is never a path
     parsed = urlparse(item)
     if parsed.scheme in _NOT_LOCAL_SCHEMES:
-        # An S3 key names a file. A web address does not: it is fetched and stored
-        # as an HTML page, and pages are often named like files ("/wiki/Node.js").
+        # An S3 key names a file, and "?" or "#" in it are ordinary characters. A web
+        # address does not name a file: it is fetched and stored as an HTML page, and
+        # pages are often named like files ("/wiki/Node.js").
         if parsed.scheme == "s3":
-            enforce_documents_only_filename(parsed.path)
+            enforce_documents_only_filename(item)
         return  # web pages, git URLs and S3 keys are not local paths
+    if parsed.scheme == "file":
+        # Judge the path the saver will open, not the spelling of the URL.
+        enforce_documents_only_filename(url2pathname(parsed.path))
     # Only a path carries an extension. Plain one-line text ("Version 1.2 shipped",
     # "Dr. Smith approved") is stored as text, so the documents-only ceiling must
     # not read its last dot as a suffix.

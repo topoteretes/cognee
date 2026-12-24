@@ -77,6 +77,17 @@ def is_document_extension(filename: str) -> bool:
     return not suffix or suffix in DOCUMENT_EXTENSIONS
 
 
+def enforce_documents_only_filename(filename: object) -> None:
+    """Refuse (400) a named file outside the document ceiling when the pin is on."""
+    if not is_documents_only_enabled() or not isinstance(filename, str) or not filename:
+        return
+    if not is_document_extension(filename):
+        raise IngestionError(
+            message=f"Non-document input is refused by {DOCUMENTS_ONLY_ENV}=true.",
+            status_code=400,
+        )
+
+
 def is_listed_document(filename: str) -> bool:
     """Return True when a file found by a folder walk is inside the document ceiling.
 
@@ -322,11 +333,23 @@ def _filter_s3_files(
         directory_ignore_text=directory_text,
     )
     kept = []
+    skipped_non_documents = 0
     for file_url in files:
         key = PurePosixPath(file_url.removeprefix("s3://"))
-        if key != root and root in key.parents and ignore.should_skip(key)[0]:
-            continue
+        if key != root and root in key.parents:
+            if ignore.should_skip(key)[0]:
+                continue
+            if is_documents_only_enabled() and not is_listed_document(key.name):
+                skipped_non_documents += 1
+                continue
         kept.append(file_url)
+    if skipped_non_documents:
+        logger.info(
+            "Skipped %s non-document file(s) under %s because %s=true",
+            skipped_non_documents,
+            directory_url,
+            DOCUMENTS_ONLY_ENV,
+        )
     if (summary := ignore.summary()) is not None:
         logger.info(summary)
     return kept
