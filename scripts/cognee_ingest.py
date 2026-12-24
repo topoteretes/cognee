@@ -507,8 +507,12 @@ def _print_counts(run: dict[str, object]) -> None:
 
 def _options_from_args(args: argparse.Namespace) -> dict[str, object]:
     options: dict[str, object] = {}
-    if getattr(args, "documents_only", False):
-        options["documents_only"] = True
+    # Tri-state (FR-0035): omitted leaves the server default (prose under the
+    # documents-only pin) or, on edit, the stored value; an explicit False widens
+    # a source to every document type and must be sent.
+    documents_only = getattr(args, "documents_only", None)
+    if documents_only is not None:
+        options["documents_only"] = documents_only
     for name in ("processing_mode", "data_per_batch", "chunks_per_batch"):
         value = getattr(args, name, None)
         if value is not None:
@@ -530,12 +534,15 @@ def _options_from_args(args: argparse.Namespace) -> dict[str, object]:
 def _add_option_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--documents-only",
-        "--no-documents-only",
         dest="documents_only",
         action=argparse.BooleanOptionalAction,
-        default=os.getenv("COGNEE_DOCUMENTS_ONLY", "").strip().lower()
-        in {"1", "true", "yes", "on"},
-        help="Ingest only .md/.mdx/.html files.",
+        default=None,
+        help=(
+            "--documents-only: only .md/.mdx/.html. --no-documents-only: every document "
+            "type (pdf, docx, xlsx, pptx, txt, csv, ...); code stays refused by the "
+            "server's COGNEE_DOCUMENTS_ONLY pin. Omitted: the server default (prose "
+            "under the pin), or the stored value on edit."
+        ),
     )
     parser.add_argument("--processing-mode", choices=PROCESSING_MODES, default=None)
     parser.add_argument("--data-per-batch", type=positive_int, default=None)
@@ -859,12 +866,14 @@ def main() -> int:
     )
     parser.add_argument(
         "--documents-only",
-        "--no-documents-only",
         dest="documents_only",
         action=argparse.BooleanOptionalAction,
-        default=os.getenv("COGNEE_DOCUMENTS_ONLY", "").strip().lower()
-        in {"1", "true", "yes", "on"},
-        help="Ingest only .md, .mdx, and .html files from the repository.",
+        default=None,
+        help=(
+            "--documents-only: only .md, .mdx and .html files from the repository. "
+            "Omitted or --no-documents-only: every document type the server allows "
+            "(the COGNEE_DOCUMENTS_ONLY pin is the server's setting, not this shell's)."
+        ),
     )
     parser.add_argument(
         "--cogneeignore",
@@ -935,7 +944,7 @@ def main() -> int:
                 api_key=api_key,
                 timeout_seconds=args.timeout,
                 background=args.background,
-                documents_only=args.documents_only,
+                documents_only=args.documents_only is True,
                 processing_mode=args.processing_mode,
                 data_per_batch=args.data_per_batch,
                 chunks_per_batch=args.chunks_per_batch,

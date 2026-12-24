@@ -7,11 +7,11 @@ import stat
 import sys
 import tempfile
 import types
-from pathlib import Path
-from typing import Self
+from pathlib import Path, PureWindowsPath
 from urllib.error import URLError
 
 import pytest
+from typing_extensions import Self
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "cognee_ingest.py"
@@ -380,9 +380,9 @@ def test_only_directory_rules_become_allowlist_paths(tmp_path: Path) -> None:
     )
 
     assert len(regexes) == 1  # file rules are still scanned
-    assert _matches(regexes, f"{tmp_path}/OPENSRC/cognee/.local-cache/uv/a.md")
-    assert not _matches(regexes, f"{tmp_path}/OPENSRC/local-cache/a.md")
-    assert not _matches(regexes, f"{tmp_path}/docs/not.local-cache.md")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/OPENSRC/cognee/.local-cache/uv/a.md")
+    assert not _matches(regexes, f"{tmp_path.as_posix()}/OPENSRC/local-cache/a.md")
+    assert not _matches(regexes, f"{tmp_path.as_posix()}/docs/not.local-cache.md")
 
 
 def test_glob_and_anchored_directory_rules(tmp_path: Path) -> None:
@@ -390,24 +390,36 @@ def test_glob_and_anchored_directory_rules(tmp_path: Path) -> None:
         ["*-worktrees/", "**/build/lib/", "a/b/"], tmp_path
     )
 
-    assert _matches(regexes, f"{tmp_path}/ProjectMeta-worktrees/x/docs/a.md")
-    assert not _matches(regexes, f"{tmp_path}/ProjectMeta/worktrees-notes/a.md")
-    assert _matches(regexes, f"{tmp_path}/pkg/build/lib/x.py")
-    assert _matches(regexes, f"{tmp_path}/a/b/file.md")  # anchored to the root
-    assert not _matches(regexes, f"{tmp_path}/other/a/b/file.md")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/ProjectMeta-worktrees/x/docs/a.md")
+    assert not _matches(regexes, f"{tmp_path.as_posix()}/ProjectMeta/worktrees-notes/a.md")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/pkg/build/lib/x.py")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/a/b/file.md")  # anchored to the root
+    assert not _matches(regexes, f"{tmp_path.as_posix()}/other/a/b/file.md")
 
 
 def test_a_reincluded_directory_is_not_allowlisted(tmp_path: Path) -> None:
     regexes = ingest.directory_allowlist_regexes([".cache/", "!.cache/", "dist/"], tmp_path)
 
-    assert not _matches(regexes, f"{tmp_path}/x/.cache/a.md")
-    assert _matches(regexes, f"{tmp_path}/x/dist/a.md")
+    assert not _matches(regexes, f"{tmp_path.as_posix()}/x/.cache/a.md")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/x/dist/a.md")
+
+
+def test_folder_rules_match_only_inside_the_scan_folder() -> None:
+    regexes = ingest.directory_allowlist_regexes(["tmp/", "scan/"], Path("/tmp/scan"))
+
+    assert not _matches(regexes, "/tmp/scan/0-notes.md")
+    assert _matches(regexes, "/tmp/scan/tmp/notes.md")
+    assert _matches(regexes, "/tmp/scan/docs/scan/notes.md")
+
+    # Gitleaks reports "/" separators on Windows too.
+    windows = ingest.directory_allowlist_regexes(["dist/"], PureWindowsPath("C:/Temp/scan"))
+    assert _matches(windows, "C:/Temp/scan/x/dist/notes.md")
 
 
 def test_built_in_rules_are_case_insensitive_like_the_server(tmp_path: Path) -> None:
     regexes = ingest.directory_allowlist_regexes(["node_modules/"], tmp_path, ignore_case=True)
 
-    assert _matches(regexes, f"{tmp_path}/web/Node_Modules/pkg/README.md")
+    assert _matches(regexes, f"{tmp_path.as_posix()}/web/Node_Modules/pkg/README.md")
 
 
 def test_config_extends_only_the_default_ruleset(tmp_path: Path) -> None:
@@ -571,6 +583,43 @@ def test_subcommand_source_list_and_add_map_to_one_rest_call(
     assert payload["root"] == "/sources/1/docs"  # type: ignore[index]
     assert payload["options"]["processing_mode"] == "sequential"  # type: ignore[index]
     assert '"ok": true' in capsys.readouterr().out
+
+
+_ABSENT = object()
+
+
+@pytest.mark.parametrize("command", ["add", "edit"])
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [([], _ABSENT), (["--documents-only"], True), (["--no-documents-only"], False)],
+)
+def test_subcommand_documents_only_is_tri_state(
+    monkeypatch: pytest.MonkeyPatch, command: str, flags: list[str], expected: object
+) -> None:
+    # FR-0035 review D3: the host shell's pin must not pick the default, and an
+    # explicit --no-documents-only must reach the server as False.
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    calls = _fake_api(monkeypatch, lambda m, p, b: {"ok": True})
+    target = (
+        ["add", "--root", "/sources/1/docs", "--dataset-id", "ds-1"]
+        if command == "add"
+        else ["edit", "src-1"]
+    )
+
+    assert ingest.run_subcommand(["source", *target, *flags]) == 0
+
+    payload = calls[-1][2]
+    options = payload["options"] if command == "add" else payload  # type: ignore[index]
+    assert options.get("documents_only", _ABSENT) == expected  # type: ignore[union-attr]
+
+
+def test_subcommand_has_no_doubled_negative_documents_only_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_api(monkeypatch, lambda m, p, b: {"ok": True})
+    with pytest.raises(SystemExit) as exc:
+        ingest.run_subcommand(["source", "edit", "src-1", "--no-no-documents-only"])
+    assert exc.value.code == 2
 
 
 def test_subcommand_sync_preview_and_run_send_cli_trigger(

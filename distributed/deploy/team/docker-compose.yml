@@ -2,7 +2,7 @@ services:
   cognee:
     container_name: cognee-team
     restart: unless-stopped
-    image: ${COGNEE_IMAGE:?Set COGNEE_IMAGE to a built image tag or pinned digest; see docs/guides/cognee-team-local-deployment.md}
+    image: ${COGNEE_IMAGE:?Set COGNEE_IMAGE to a built image tag or pinned digest; see docs/guides-this-custom-fork/cognee-team-local-deployment.md}
     env_file:
       - ./.env
     environment:

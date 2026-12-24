@@ -342,6 +342,39 @@ async def test_create_source_default_choice_creates_template(db, world, tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "stored", "listed"),
+    [
+        (False, False, {"a.md", "b.txt", "d.pdf"}),  # explicit false: document ceiling
+        (None, True, {"a.md"}),  # omitted: the pin's prose default
+    ],
+)
+async def test_create_source_under_documents_pin_stores_requested_scope(
+    db, world, monkeypatch, requested, stored, listed
+):
+    # FR-0035 review D3: `--no-documents-only` must survive to the stored source.
+    from cognee.modules.integrations.local_folder.options import LocalFolderOptions
+
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    for name, text in (("a.md", "a"), ("b.txt", "b"), ("c.py", "print(1)"), ("d.pdf", "%PDF")):
+        _write(world.root, name, text)
+
+    credential = await service.create_source(
+        world.user,
+        root=str(world.root),
+        dataset_id=world.dataset_id,
+        options=LocalFolderOptions(documents_only=requested),
+    )
+
+    options = service.options_of(credential)
+    assert options.documents_only is stored
+    listing = service.list_source_files(world.root, options)
+    assert set(listing.listed) == listed
+    skipped = dict(listing.skipped)
+    assert skipped["c.py"] == ("non-document" if requested is False else "documents-only")
+
+
+@pytest.mark.asyncio
 async def test_restore_cogneeignore_after_delete(db, world):
     credential = await service.create_source(
         world.user, root=str(world.root), dataset_id=world.dataset_id

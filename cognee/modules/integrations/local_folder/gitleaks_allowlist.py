@@ -55,9 +55,13 @@ def directory_allowlist_regexes(
     re-included somewhere (``!pattern``) is left out. File rules (``.env``, ``*.pem``, ``*.html``)
     are not allowlisted, so those files are still scanned: the preflight stays at least as strict
     as the ingest for everything that would actually be read.
+
+    Every regex is rooted at ``host_path``. Gitleaks matches against the whole file path, so an
+    unrooted ``tmp/`` would allowlist all of a scan folder that itself lies under ``/tmp``.
     """
     reincluded = {p.strip()[1:].strip() for p in patterns if p.strip().startswith("!")}
     prefix = "(?i)" if ignore_case else ""
+    root = re.escape(host_path.as_posix().rstrip("/"))  # gitleaks reports "/" separators
     regexes: list[str] = []
     for raw in patterns:
         line = raw.strip()
@@ -69,10 +73,10 @@ def directory_allowlist_regexes(
         if not body:
             continue
         converted = glob_to_regex(body)
-        if "/" in body:  # anchored to the ingestion root, like the server's matcher
-            regexes.append(f"{prefix}^{re.escape(str(host_path))}/{converted}/")
-        else:
-            regexes.append(f"{prefix}(?:^|/){converted}/")
+        # A pattern with a "/" is anchored to the ingestion root, like the server's matcher;
+        # any other names a folder at any depth below it.
+        depth = "" if "/" in body else "(?:.*/)?"
+        regexes.append(f"{prefix}^{root}/{depth}{converted}/")
     return regexes
 
 

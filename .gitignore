@@ -275,3 +275,6 @@ data/logistics_system_worlds/
 
 # Local benchmark / eval run artifacts (BEAM and LoCoMo default output dirs)
 temp/
+
+# Local folder-sync review exports (they list host paths)
+preview-review/

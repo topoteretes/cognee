@@ -2,18 +2,25 @@
 
 import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from cognee.modules.integrations.local_folder import gitleaks_preflight
+from cognee.modules.integrations.local_folder.gitleaks_allowlist import fingerprint_parts
 from cognee.modules.integrations.local_folder.preflight import (
     IngestPreflightBlockedError,
     PreflightResult,
+    collect_preflight_inputs,
     load_preflight_hook_from_env,
     preflight_ingest_data,
+    preflight_staged_inputs,
     register_preflight_hook,
 )
+from cognee.tasks.ingestion.data_item import DataItem
 
 
 @pytest.fixture(autouse=True)
@@ -199,8 +206,78 @@ async def test_gitleaks_hook_blocks_upload_origin_findings(tmp_path, monkeypatch
     assert report[0]["Secret"] == "REDACTED"
 
 
+@pytest.mark.asyncio
+async def test_a_file_url_is_scanned_as_the_file_it_names(tmp_path):
+    # On Windows the URL is file:///C:/..., whose path is not the file's path as it stands.
+    document = tmp_path / "my notes.md"
+    document.write_text("content to scan", encoding="utf-8")
+
+    inputs = await collect_preflight_inputs(document.as_uri())
+
+    assert inputs == [(document.resolve(), None, str(document.resolve()), document.name)]
+
+
+@pytest.mark.asyncio
+async def test_literal_text_is_scanned_as_text(tmp_path):
+    document = tmp_path / "notes.md"
+    document.write_text("not what is stored", encoding="utf-8")
+
+    for text in (str(document), "file:///no/such/file.md"):
+        inputs = await collect_preflight_inputs(DataItem(data=text, literal_text=True))
+        assert [(path, content) for path, content, _, _ in inputs] == [(None, text.encode())]
+
+
+@pytest.mark.asyncio
+async def test_only_a_server_file_can_match_a_reviewed_fingerprint(tmp_path, monkeypatch):
+    # The origin becomes the finding's file name: in the report, in the error, and in the
+    # fingerprint that is looked up in the reviewed file. Callers choose texts and upload names.
+    reviewed = "/sources/1/notes.md"
+    text = "/sources/1".ljust(80 - len("notes.md"), "/") + "notes.md secret-value"
+    upload = SimpleNamespace(filename=reviewed, read=lambda: b"secret-value")
+    literal = DataItem(data=text, literal_text=True)
+    monkeypatch.delenv("COGNEE_STRICT_INGEST_PATHS", raising=False)
+
+    for item in (text, literal, "secret-value", upload):
+        [(_, _, origin, _)] = await collect_preflight_inputs(item)
+        host_file = gitleaks_preflight._slot_host_path(origin)
+        assert "secret-value" not in origin
+        with pytest.raises(ValueError, match="absolute"):
+            fingerprint_parts(f"{host_file}:rule:1")
+
+
 def test_gitleaks_version_gate(monkeypatch):
     monkeypatch.setenv("COGNEE_GITLEAKS_BINARY", "definitely-not-a-real-binary-xyz")
     monkeypatch.setenv("COGNEE_GITLEAKS_EXPECTED_VERSION", "8.30.1")
     with pytest.raises(RuntimeError):
         gitleaks_preflight.validate_gitleaks_installation()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="needs the gitleaks binary")
+@pytest.mark.parametrize(
+    ("global_rules", "temp_folder"),
+    [("tmp/\n", "tmp"), ("", ".idea")],
+    ids=["global-rule", "built-in-rule"],
+)
+async def test_folder_rules_never_match_above_the_scan_folder(
+    tmp_path, monkeypatch, global_rules, temp_folder
+):
+    # The scan folder is created in the system temp folder. A rule naming a folder on the way
+    # there ("tmp/" for /tmp/...) must not allowlist everything that is staged.
+    (tmp_path / ".cognee").mkdir()
+    (tmp_path / ".cognee" / ".cogneeignore").write_text(global_rules, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("COGNEE_GITLEAKS_REPORT_DIR", str(tmp_path / "reports"))
+    monkeypatch.delenv("COGNEE_GITLEAKS_IGNORE_FILE", raising=False)
+    (tmp_path / temp_folder).mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / temp_folder))
+    monkeypatch.setattr(gitleaks_preflight, "validate_gitleaks_installation", lambda: None)
+    register_preflight_hook(gitleaks_preflight.gitleaks_hook)
+    token = "ghp_" + "aZ3kP9qL2mX7vB4nR8" + "tY1cW6dF5hJ0sGuE2i"  # not a real one
+
+    result = await preflight_staged_inputs(
+        [(None, f"token = {token}\n".encode(), "upload:notes.md", "notes.md")]
+    )
+
+    assert result.status == "blocked"
