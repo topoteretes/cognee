@@ -9,7 +9,7 @@ from cognee.infrastructure.files.utils.local_path_safety import (
     is_path_shaped_ingest_input,
     is_strict_ingest_paths_enabled,
     resolve_caller_ingest_path,
-    resolve_local_path,
+    resolve_ingest_path,
 )
 from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError, IngestionError
 from cognee.shared.logging_utils import get_logger
@@ -482,7 +482,7 @@ def _resolve_existing_local_path(item: str) -> Path | None:
                 status_code=400,
             ) from error
     try:
-        return resolve_local_path(item, must_exist=True)
+        return resolve_ingest_path(item, must_exist=True)
     except FileNotFoundError:
         return None
     except OSError:

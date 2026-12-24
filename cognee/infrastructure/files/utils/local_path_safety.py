@@ -229,8 +229,23 @@ def resolve_caller_ingest_path(value: str | Path, *, must_exist: bool = False) -
     candidate = _candidate_local_path(value)
     if candidate is None:
         return None
+    return _resolve_within_ingest_roots(candidate, must_exist)
 
-    resolved = os.path.realpath(os.path.expanduser(candidate))
+
+def resolve_ingest_path(path: str | Path, *, must_exist: bool = False) -> Path:
+    """Resolve a caller's string that may or may not be a path ("docs", "a/../b.md").
+
+    Strict mode applies the caller-ingest roots whatever the string looks like: outside
+    them, cognee's own storage included, it raises ValueError. Otherwise this is
+    :func:`resolve_local_path`.
+    """
+    if is_strict_ingest_paths_enabled():
+        return _resolve_within_ingest_roots(path, must_exist)
+    return resolve_local_path(path, must_exist=must_exist)
+
+
+def _resolve_within_ingest_roots(path: str | Path, must_exist: bool) -> Path:
+    resolved = os.path.realpath(os.path.expanduser(os.fspath(path)))
 
     # Deny cognee-managed roots for caller-supplied ingest.
     for managed_root in _managed_ingest_roots():
@@ -245,7 +260,7 @@ def resolve_caller_ingest_path(value: str | Path, *, must_exist: bool = False) -
         if _path_is_within(resolved, os.fspath(root)):
             resolved_path = Path(resolved)
             if must_exist and not resolved_path.exists():
-                raise FileNotFoundError(value)
+                raise FileNotFoundError(path)
             return resolved_path
 
     raise ValueError("Caller-supplied ingest path is outside allowed roots.")

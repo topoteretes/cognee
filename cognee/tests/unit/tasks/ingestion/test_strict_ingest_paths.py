@@ -409,6 +409,44 @@ async def test_a_web_or_s3_address_never_names_a_local_folder(
 
 
 @pytest.mark.asyncio
+async def test_a_relative_path_cannot_reach_cognee_storage(
+    monkeypatch, strict_sources_env, tmp_path
+):
+    # Strict mode limits every string that names something on disk, not only absolute paths.
+    from cognee.base_config import get_base_config
+
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    folder = tmp_path / "system" / "other_user"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(get_base_config(), "system_root_directory", str(folder.parent))
+    (folder / ".cogneeignore").write_text("", encoding="utf-8")
+    (folder / "notes.md").write_text("another user's document", encoding="utf-8")
+    monkeypatch.chdir(folder.parent)
+
+    for item in ("other_user", "x/../other_user", "other_user/notes.md"):
+        assert Path(item.removeprefix("x/../")).exists()
+        assert _resolve_existing_local_path(item) is None
+        assert await resolve_data_directories(item) == [item]
+        [(scanned, _, _, _)] = await collect_preflight_inputs(item)
+        assert scanned is None
+    stored = await save_data_item_to_storage("other_user/notes.md")
+    assert Path(get_data_file_path(stored)).read_text(encoding="utf-8") == "other_user/notes.md"
+    with pytest.raises(IngestionError, match="outside allowed"):
+        await save_data_item_to_storage("file:other_user/notes.md")
+
+
+@pytest.mark.asyncio
+async def test_a_relative_path_inside_an_allowed_root_still_works(monkeypatch, strict_sources_env):
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    document = strict_sources_env / "1" / "notes.md"
+    document.write_text("notes", encoding="utf-8")
+    monkeypatch.chdir(strict_sources_env)
+
+    assert await resolve_data_directories("1") == [str(document.resolve())]
+    assert await save_data_item_to_storage("1/notes.md") == document.resolve().as_uri()
+
+
+@pytest.mark.asyncio
 async def test_documents_pin_saver_refuses_code_and_keeps_documents(
     monkeypatch, strict_sources_env
 ):
