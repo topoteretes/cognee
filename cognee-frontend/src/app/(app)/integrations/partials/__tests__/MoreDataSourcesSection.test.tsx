@@ -74,4 +74,39 @@ describe("MoreDataSourcesSection", () => {
       ]),
     );
   });
+
+  it("opens a request modal from 'Let us know' and submits without needing a mail client", () => {
+    render(<MoreDataSourcesSection />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Let us know" }));
+    const dialog = screen.getByRole("dialog", { name: "Request an integration" });
+    expect(dialog).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Data source name"), { target: { value: "Airtable" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send request" }));
+
+    expect(mockTrackEvent).toHaveBeenLastCalledWith({
+      pageName: "Integrations",
+      eventName: "data_source_notify_requested",
+      additionalProperties: { data_source: "Airtable" },
+    });
+    expect(screen.getByText(/recorded your request for/i)).toBeTruthy();
+  });
+
+  it("pre-fills the search query when opening the request modal from 'Request it'", () => {
+    render(<MoreDataSourcesSection />);
+
+    fireEvent.change(screen.getByLabelText("Search data sources"), { target: { value: "ClickUp" } });
+    fireEvent.click(screen.getByRole("button", { name: "Request it" }));
+
+    const input = screen.getByLabelText("Data source name") as HTMLInputElement;
+    expect(input.value).toBe("ClickUp");
+
+    fireEvent.click(screen.getByRole("button", { name: "Send request" }));
+    expect(mockTrackEvent).toHaveBeenLastCalledWith({
+      pageName: "Integrations",
+      eventName: "data_source_notify_requested",
+      additionalProperties: { data_source: "ClickUp" },
+    });
+  });
 });
