@@ -102,13 +102,19 @@ async def test_session_recall_falls_through_to_graph_when_session_has_no_match(
         dataset_name=DATASET,
     )
     assert seed.status == "completed"
-    await cognee.remember("Reminder: buy oat milk.", dataset_name=DATASET, session_id=SESSION)
-
-    results = await cognee.recall("Who cast the Quillon bell tower?", session_id=SESSION)
-    assert results, "recall returned nothing"
-    assert "ness" in _texts(results), (
-        f"graph fact not reached when the session had no keyword match: {_texts(results)[:300]}"
+    session_write = await cognee.remember(
+        "Reminder: buy oat milk.", dataset_name=DATASET, session_id=SESSION
     )
+
+    try:
+        results = await cognee.recall("Who cast the Quillon bell tower?", session_id=SESSION)
+        assert results, "recall returned nothing"
+        assert "ness" in _texts(results), (
+            f"graph fact not reached when the session had no keyword match: {_texts(results)[:300]}"
+        )
+    finally:
+        # Wait for background improvement before pytest closes the event loop.
+        await session_write
 
 
 # ---------------------------------------------------------------------------

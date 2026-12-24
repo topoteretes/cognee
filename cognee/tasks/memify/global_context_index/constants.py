@@ -5,7 +5,6 @@ SUMMARY_GRAPH_NODE_TYPES = ["TextSummary", "DocumentChunk", "GlobalContextSummar
 
 # Deterministic document index (method="from_entities").
 SUMMARIZES = "summarizes"
-DOCUMENT_INDEX_NODE_TYPES = ["DocumentChunk", "Entity", "EntityType", "GlobalContextSummary"]
 DEFAULT_ENTITY_TYPE_NAME = "Entity"
 # The longest entity or type name that bucket and root text state; a longer one is cut.
 ENTITY_NAME_MAX_CHARS = 80
