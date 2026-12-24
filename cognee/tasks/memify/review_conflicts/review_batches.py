@@ -131,6 +131,9 @@ async def review_batches(
                     if isinstance(result, ConflictsToFinalize):
                         plan.keep_conflict_changes(review[0], result)
                 lane.step = asyncio.ensure_future(_next_item(review[1]))
+            # These still name the lanes that finished or were put back in this pass, and
+            # through them their batches' facts. Let go before the next read starts.
+            done = lane = read = result = review = None
     finally:
         # Reached with lanes only when the run stops early: nothing may keep running.
         for lane in lanes:
