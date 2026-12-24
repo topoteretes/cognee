@@ -26,7 +26,7 @@ class FileTypeException(Exception):
         self.message = message
 
 
-def guess_file_type(file: BinaryIO, name: str | None = None) -> filetype.Type:
+def guess_file_type(file: BinaryIO | str, name: str | None = None) -> filetype.Type:
     """
     Guess the file type from the given binary file stream.
 
@@ -36,7 +36,10 @@ def guess_file_type(file: BinaryIO, name: str | None = None) -> filetype.Type:
     Parameters:
     -----------
 
-        - file (BinaryIO): A binary file stream to analyze for determining the file type.
+        - file (BinaryIO | str): A binary file stream, or a path string, to analyze
+          for determining the file type.
+        - name (str | None): An explicit file name whose extension takes precedence
+          over the path's when ``file`` is a string.
 
     Returns:
     --------
@@ -47,10 +50,12 @@ def guess_file_type(file: BinaryIO, name: str | None = None) -> filetype.Type:
     # Note: If file has .txt or .text extension, consider it a plain text file as filetype.guess may not detect it properly
     # as it contains no magic number encoding
     ext = None
-    if isinstance(file, str):
-        ext = Path(file).suffix
-    elif name is not None:
+    # An explicitly provided name wins over a path string: callers pass a logical
+    # name (e.g. an upload's original filename) that may differ from the local path.
+    if name is not None:
         ext = Path(name).suffix
+    elif isinstance(file, str):
+        ext = Path(file).suffix
 
     # File extensions are case-insensitive: a file named "data.CSV" must be
     # detected the same as "data.csv". Without this, uppercase extensions for

@@ -42,3 +42,15 @@ def test_extension_detection_is_case_insensitive(name, expected_mime, expected_e
 def test_uppercase_txt_is_still_plain_text():
     file_type = guess_file_type(io.BytesIO(b"just some text"), name="README.TXT")
     assert file_type.mime == "text/plain"
+
+
+def test_explicit_name_takes_precedence_over_path_string():
+    """A logical name passed explicitly must win over the path used to open the file.
+
+    When a path string is given together with an explicit name, the extension of
+    ``name`` is authoritative — e.g. a PDF-looking path holding an uploaded CSV
+    must still be classified as CSV.
+    """
+    file_type = guess_file_type("/data/report.PDF", name="notes.csv")
+    assert file_type.mime == "text/csv"
+    assert file_type.extension == "csv"
