@@ -472,7 +472,9 @@ async def test_add_scans_every_file_its_ignore_options_let_in(monkeypatch, stric
     monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
     folder = strict_sources_env / "1"
     # A code project is ingested with its excluded documents, so those are scanned as well.
-    for name in ("go.mod", "notes.md", "node_modules/readme.md", "drafts/draft.md"):
+    # A plain folder is ingested with what a "!" pattern lets back in.
+    (folder / ".cogneeignore").write_text("private.md\n", encoding="utf-8")
+    for name in ("private.md", "go.mod", "notes.md", "node_modules/readme.md", "drafts/draft.md"):
         (folder / name).parent.mkdir(exist_ok=True)
         (folder / name).write_text(name, encoding="utf-8")
     scanned = []
@@ -483,14 +485,14 @@ async def test_add_scans_every_file_its_ignore_options_let_in(monkeypatch, stric
 
     monkeypatch.setattr(preflight, "_hook", hook)
     monkeypatch.setattr(preflight, "_loaded_from_env", True)
-    for options in ({}, {"use_default_ignores": False}, {"exclude": ["drafts/"]}):
+    for options in ({}, {"use_default_ignores": False}, {"exclude": ["drafts/", "!private.md"]}):
         with pytest.raises(IngestionError, match="preflight scan"):
             await add_impl.add(str(folder), dataset_name="probe", **options)
 
     assert scanned == [
         ["draft.md", "go.mod", "notes.md"],
         [".cogneeignore", "draft.md", "go.mod", "notes.md", "readme.md"],
-        ["draft.md", "go.mod", "notes.md"],
+        ["draft.md", "go.mod", "notes.md", "private.md"],
     ]
 
 

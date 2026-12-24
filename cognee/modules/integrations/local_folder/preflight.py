@@ -154,7 +154,7 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
         list_local_directory_files,
     )
 
-    _exclude, use_default_ignores = scoped_ignore_options()
+    exclude, use_default_ignores = scoped_ignore_options()
     inputs: list[tuple[Path | None, bytes | None, str, str]] = []
 
     async def _one(item) -> None:
@@ -190,13 +190,19 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
                 inputs.append((local_path, None, str(local_path), local_path.name))
                 return
             if local_path is not None and local_path.is_dir():
-                # Every file the ingest could take. ``exclude`` is left out on purpose: a
-                # code project is ingested without it, so its excluded files are scanned.
-                for found in list_local_directory_files(
-                    local_path,
-                    use_default_ignores=use_default_ignores,
-                    ingesting=False,
-                ):
+                # Every file the ingest could take. ``exclude`` can take files out, which a
+                # code project ignores, and let files back in ("!name"), so list both ways.
+                listed = [
+                    path
+                    for patterns in ([None, exclude] if exclude else [None])
+                    for path in list_local_directory_files(
+                        local_path,
+                        exclude=patterns,
+                        use_default_ignores=use_default_ignores,
+                        ingesting=False,
+                    )
+                ]
+                for found in dict.fromkeys(listed):
                     found_path = Path(found)
                     inputs.append((found_path, None, str(found_path), found_path.name))
                 return
