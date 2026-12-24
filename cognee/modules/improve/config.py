@@ -31,6 +31,7 @@ from pydantic import AliasChoices, ConfigDict, Field, TypeAdapter, field_validat
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from typing_extensions import TypedDict
 
+from cognee.shared.distillation import DistillationMode, validate_distillation_mode
 from cognee.shared.logging_utils import get_logger
 
 from .constants import DEFAULT_FEEDBACK_ALPHA
@@ -154,15 +155,12 @@ class ImproveConfig(BaseSettings):
         return value
 
 
-def coding_distillation_enabled() -> bool:
-    """True when ``DISTILLATION_MODE=coding`` is set.
-
-    Read from the cached config, the one an improve run's stages get as
-    ``inputs.config``: the stage gate, the distillation and the per-trace hook then
-    agree on the mode for the life of the process, and a trace write builds nothing.
-    Code that changes the env afterwards clears ``get_improve_config``'s cache.
-    """
-    return get_improve_config().coding_distillation
+def coding_distillation_enabled(distillation_mode: DistillationMode | None = None) -> bool:
+    """Use the caller's mode when supplied, otherwise the cached process default."""
+    if distillation_mode is None:
+        return get_improve_config().coding_distillation
+    validate_distillation_mode(distillation_mode)
+    return distillation_mode == "coding"
 
 
 @lru_cache
