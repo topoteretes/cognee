@@ -5,7 +5,7 @@ Every test builds a ``DatasetContent`` by hand, so no database is involved.
 
 from importlib import import_module
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -238,6 +238,11 @@ def test_root_document_line_falls_back_to_the_id_of_a_document_with_no_name():
 # --- write path ------------------------------------------------------------
 
 
+async def every_id_embedded(vector_engine, ids):
+    """Every index node has its vector: the state a completed build leaves."""
+    return set(ids)
+
+
 @pytest.mark.asyncio
 async def test_only_changed_nodes_are_written_and_everything_else_is_deleted(monkeypatch):
     """The whole point of deterministic text: a re-run over unchanged data writes nothing."""
@@ -279,6 +284,7 @@ async def test_only_changed_nodes_are_written_and_everything_else_is_deleted(mon
     monkeypatch.setattr(build_document_index_module, "persist_context_summaries", fake_persist)
     monkeypatch.setattr(build_document_index_module, "persist_context_index_edges", fake_edges)
     monkeypatch.setattr(build_document_index_module, "sync_dataset_routes", fake_sync_routes)
+    monkeypatch.setattr(build_document_index_module, "embedded_context_ids", every_id_embedded)
 
     changed = await build_document_index_module.build_document_index(content)
 
@@ -329,6 +335,7 @@ async def test_a_rebuilt_root_relinks_every_surviving_bucket(monkeypatch):
     monkeypatch.setattr(build_document_index_module, "persist_context_summaries", noop)
     monkeypatch.setattr(build_document_index_module, "sync_dataset_routes", noop)
     monkeypatch.setattr(build_document_index_module, "persist_context_index_edges", fake_edges)
+    monkeypatch.setattr(build_document_index_module, "embedded_context_ids", every_id_embedded)
 
     changed = await build_document_index_module.build_document_index(content)
 
@@ -339,6 +346,185 @@ async def test_a_rebuilt_root_relinks_every_surviving_bucket(monkeypatch):
             "summarizes": [(str(beta.id), "d2")],
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_node_with_current_text_but_no_vector_is_embedded_again(monkeypatch, caplog):
+    """CLO-1863: the graph node is written before its text is embedded, so a run
+    stopped in between leaves a node whose text the next build computes again
+    but which has no vector. Compared by text alone it was never rewritten, and
+    the routing mirror, which copies its vector, failed on every later run."""
+    alpha, beta, root = build_context_summaries(two_document_content())
+    content = two_document_content(
+        existing_summary_texts={
+            str(alpha.id): alpha.text,  # current text and its vector
+            str(beta.id): beta.text,  # current text, no vector
+            str(root.id): root.text,  # current text, no vector
+        }
+    )
+    persisted, dropped_vectors = [], []
+
+    async def fake_engine():
+        return SimpleNamespace(graph="graph", vector="vector")
+
+    async def only_alpha_embedded(vector_engine, ids):
+        assert vector_engine == "vector"
+        return {str(alpha.id)} & set(ids)
+
+    async def noop(*args, **kwargs):
+        return None
+
+    async def fake_drop_vectors(vector_engine, ids):
+        dropped_vectors.extend(ids)
+
+    async def fake_persist(summaries, ctx):
+        persisted.extend(summaries)
+
+    monkeypatch.setattr(build_document_index_module, "get_unified_engine", fake_engine)
+    monkeypatch.setattr(build_document_index_module, "embedded_context_ids", only_alpha_embedded)
+    monkeypatch.setattr(build_document_index_module, "delete_context_index_nodes", noop)
+    monkeypatch.setattr(
+        build_document_index_module, "safe_delete_context_vectors", fake_drop_vectors
+    )
+    monkeypatch.setattr(build_document_index_module, "persist_context_summaries", fake_persist)
+    monkeypatch.setattr(build_document_index_module, "persist_context_index_edges", noop)
+    monkeypatch.setattr(build_document_index_module, "sync_dataset_routes", noop)
+
+    with caplog.at_level("WARNING", logger="global_context_index"):
+        changed = await build_document_index_module.build_document_index(content)
+
+    assert [summary.id for summary in changed] == [beta.id, root.id]
+    assert [summary.id for summary in persisted] == [beta.id, root.id]
+    assert dropped_vectors == [str(beta.id), str(root.id)]
+    assert "2 node(s) have no vector in GlobalContextSummary_text" in caplog.text
+
+
+class _InMemoryVectorStore:
+    """A vector store holding rows by id; enough for the index and the routing mirror."""
+
+    def __init__(self, collection):
+        self.collection = collection
+        self.rows = {}  # id -> payload, vector included under "vector"
+
+    async def retrieve(self, collection_name, data_point_ids, *, include_vector=False):
+        assert collection_name == self.collection
+        return [
+            SimpleNamespace(
+                id=UUID(row_id),
+                payload={
+                    key: value
+                    for key, value in self.rows[row_id].items()
+                    if include_vector or key != "vector"
+                },
+            )
+            for row_id in map(str, data_point_ids)
+            if row_id in self.rows
+        ]
+
+    async def delete_data_points(self, collection_name, data_point_ids):
+        assert collection_name == self.collection
+        for row_id in data_point_ids:
+            self.rows.pop(str(row_id), None)
+
+    async def upsert_raw_vectors(self, collection_name, points, payload_schema=None):
+        assert collection_name == self.collection
+        for point in points:
+            self.rows[str(point["id"])] = {**point["payload"], "vector": point["vector"]}
+
+    async def compact(self, collection_name=None):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_run_stopped_between_node_write_and_embedding_heals_on_the_next_run(
+    monkeypatch,
+):
+    """CLO-1863 end to end, through the real routing sync: the first run is killed
+    after the graph write (an OOM kill, a failed embedding call) and leaves
+    index nodes without vectors. The next run embeds them and completes instead
+    of raising "index row(s) ... have no vector" forever."""
+    from cognee.modules.search.dataset_routing import DATASET_ROUTE_COLLECTION, dataset_route_ids
+    from cognee.tasks.memify.global_context_index.constants import (
+        GLOBAL_CONTEXT_SUMMARY_COLLECTION,
+    )
+
+    index_module = import_module("cognee.modules.search.dataset_routing.index")
+    dataset_id = str(uuid4())
+    documents = {"d1": uuid4(), "d2": uuid4()}
+
+    def content_with(existing_summary_texts):
+        return make_content(
+            documents={str(documents["d1"]): "alpha.md", str(documents["d2"]): "beta.md"},
+            document_by_chunk={
+                "c1": str(documents["d1"]),
+                "c2": str(documents["d1"]),
+                "c3": str(documents["d2"]),
+            },
+            entities={
+                "e_acme": ("Acme", "Organization", {"c1", "c2"}),
+                "e_cara": ("Cara", "Person", {"c3"}),
+            },
+            existing_summary_texts=existing_summary_texts,
+            dataset_id=dataset_id,
+        )
+
+    graph_texts = {}  # the index nodes in the graph, by id
+    index_store = _InMemoryVectorStore(GLOBAL_CONTEXT_SUMMARY_COLLECTION)
+    routing_store = _InMemoryVectorStore(DATASET_ROUTE_COLLECTION)
+    killed = {"first run": True}
+
+    async def persist_graph_then_vectors(summaries, ctx):
+        """add_data_points' order: the graph row first, then the embedded text."""
+        for summary in summaries:
+            graph_texts[str(summary.id)] = summary.text
+        if killed.pop("first run", False):
+            raise RuntimeError("process killed before the embedding was written")
+        await index_store.upsert_raw_vectors(
+            GLOBAL_CONTEXT_SUMMARY_COLLECTION,
+            [
+                {"id": summary.id, "vector": [1.0, 0.0], "payload": {"text": summary.text}}
+                for summary in summaries
+            ],
+        )
+
+    async def fake_engine():
+        return SimpleNamespace(graph="graph", vector=index_store)
+
+    async def noop(*args, **kwargs):
+        return None
+
+    async def routing_engine():
+        return routing_store
+
+    async def data_ids(dataset_ids):
+        return {UUID(dataset_id): list(documents.values())}
+
+    async def width_matches(engine):
+        return True
+
+    monkeypatch.setattr(build_document_index_module, "get_unified_engine", fake_engine)
+    monkeypatch.setattr(build_document_index_module, "delete_context_index_nodes", noop)
+    monkeypatch.setattr(build_document_index_module, "persist_context_index_edges", noop)
+    monkeypatch.setattr(
+        build_document_index_module, "persist_context_summaries", persist_graph_then_vectors
+    )
+    monkeypatch.setattr(index_module, "backend_access_control_enabled", lambda: True)
+    monkeypatch.setattr(index_module, "get_dataset_route_engine", routing_engine)
+    monkeypatch.setattr(index_module, "get_data_ids_by_dataset", data_ids)
+    monkeypatch.setattr(index_module, "routing_width_matches", width_matches)
+
+    with pytest.raises(RuntimeError, match="process killed"):
+        await build_document_index_module.build_document_index(content_with({}))
+    assert len(graph_texts) == 3 and index_store.rows == {}
+
+    changed = await build_document_index_module.build_document_index(
+        content_with(dict(graph_texts))
+    )
+
+    expected_ids = set(dataset_route_ids(dataset_id, list(documents.values())))
+    assert {str(summary.id) for summary in changed} == expected_ids
+    assert set(index_store.rows) == expected_ids
+    assert set(routing_store.rows) == expected_ids
 
 
 # --- deletion ----------------------------------------------------------------

@@ -30,6 +30,19 @@ async def safe_delete_context_vectors(vector_engine: Any, ids: list[str]) -> Non
         return
 
 
+async def embedded_context_ids(vector_engine: Any, ids: list[str]) -> set[str]:
+    """The ids among ``ids`` that have a row in the index's vector collection.
+
+    The graph node is written before its text is embedded (``add_data_points``),
+    so a run stopped in between (a killed process, a failed embedding call)
+    leaves a node whose text is current but which has no vector.
+    """
+    if not ids:
+        return set()
+    rows = await vector_engine.retrieve(GLOBAL_CONTEXT_SUMMARY_COLLECTION, ids)
+    return {str(row.id) for row in rows}
+
+
 async def delete_context_index_nodes(unified_engine: Any, bucket_ids: list[str]) -> None:
     if not bucket_ids:
         return

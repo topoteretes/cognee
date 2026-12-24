@@ -27,11 +27,13 @@ from cognee.modules.graph.utils.entity_scoring import compute_idf_from_counts
 from cognee.modules.pipelines.models import PipelineContext
 from cognee.modules.pipelines.tasks.task import task_summary
 from cognee.modules.search.dataset_routing import sync_dataset_routes
+from cognee.shared.logging_utils import get_logger
 from cognee.tasks.summarization.models import GlobalContextSummary
 
 from .constants import (
     DOCUMENT_BUCKET_MAX_ENTITIES,
     DOCUMENT_BUCKET_MAX_RELATIONS,
+    GLOBAL_CONTEXT_SUMMARY_COLLECTION,
     ROOT_MAX_DOCUMENTS,
     ROOT_MAX_ENTITIES,
     ROOT_MAX_TYPES,
@@ -42,10 +44,13 @@ from .ids import create_document_bucket_id, create_root_summary_id
 from .models import DatasetContent
 from .persist import (
     delete_context_index_nodes,
+    embedded_context_ids,
     persist_context_index_edges,
     persist_context_summaries,
     safe_delete_context_vectors,
 )
+
+logger = get_logger("global_context_index")
 
 _RankedEntities = list[tuple[str, float]]
 
@@ -76,10 +81,28 @@ async def build_document_index(
         [node_id for node_id in data.existing_summary_texts if node_id not in desired],
     )
 
+    # A node whose text is current but has no vector, left by a run stopped
+    # between the node write and its embedding, is written again: compared by
+    # text alone it would stay unembedded, unreachable by vector search, and the
+    # routing mirror below, which copies its vector, would fail on every run.
+    embedded = await embedded_context_ids(unified_engine.vector, list(desired))
+    unembedded = [
+        node_id
+        for node_id, summary in desired.items()
+        if node_id not in embedded and data.existing_summary_texts.get(node_id) == summary.text
+    ]
+    if unembedded:
+        logger.warning(
+            "Global context index of dataset %s: %d node(s) have no vector in %s; "
+            "embedding them again.",
+            data.dataset_id,
+            len(unembedded),
+            GLOBAL_CONTEXT_SUMMARY_COLLECTION,
+        )
     changed = [
         summary
         for node_id, summary in desired.items()
-        if data.existing_summary_texts.get(node_id) != summary.text
+        if data.existing_summary_texts.get(node_id) != summary.text or node_id not in embedded
     ]
     # A changed summary keeps its id (derived from the dataset and document, not
     # the text), and the vector stores keep a conflicting row's stored vector
