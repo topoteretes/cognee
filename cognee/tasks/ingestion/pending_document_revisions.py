@@ -73,9 +73,12 @@ class PendingRevision:
     data_id: UUID
     item: DataItem | None
     node_set_changed: bool = False
+    # The revision the document was marked with when this was read: a sync that marks
+    # another one meanwhile is told by it (``publish_document_revision``).
+    marked: str | None = None
     # For a document of a source that blanks its staged text: the staged row the item was
-    # built from, as (table, row id), to blank once the revision is built.
-    staged_row: tuple[str, Any] | None = None
+    # built from, as (table, row id, content), to blank once the revision is built.
+    staged_row: tuple[str, Any, Any] | None = None
 
 
 async def pending_document_revisions(
@@ -108,8 +111,9 @@ async def pending_document_revisions(
     for data_id, meta in pending.items():
         staged = rows.get((meta.get("table_name"), meta.get("external_id")), [])
         items = [_build_document_data_item(row, data_id, meta["source"]) for row in staged]
-        row_ids = {
-            id(item): row.row_data.get(DOCUMENT_ID_COLUMN) for item, row in zip(items, staged)
+        rows_read = {
+            id(item): (row.row_data.get(DOCUMENT_ID_COLUMN), row.row_data.get("content"))
+            for item, row in zip(items, staged)
         }
         item = _item_of(items, meta)
         node_set_changed = False
@@ -120,9 +124,15 @@ async def pending_document_revisions(
             node_set_changed = meta.get(ROW_NODE_SET_KEY) != row_node_set(item)
         staged_row = None
         if item is not None and meta.get(BLANK_STAGED_KEY):
-            staged_row = (meta["table_name"], row_ids[id(item)])
+            staged_row = (meta["table_name"], *rows_read[id(item)])
         revisions.append(
-            PendingRevision(data_id, item, node_set_changed=node_set_changed, staged_row=staged_row)
+            PendingRevision(
+                data_id,
+                item,
+                node_set_changed=node_set_changed,
+                marked=meta[PENDING_REVISION_KEY],
+                staged_row=staged_row,
+            )
         )
     return revisions
 
@@ -134,13 +144,22 @@ async def blank_built_revision(dataset: Dataset, revision: PendingRevision) -> N
         return
     staged = await _staging_of(dataset)
     if staged is not None:
-        table_name, row_id = revision.staged_row
-        await blank_staged_documents(staged, {table_name: [row_id]})
+        table_name, row_id, content = revision.staged_row
+        await blank_staged_documents(staged, {table_name: [(row_id, content)]})
 
 
-async def publish_document_revision(data_id: UUID, dataset_id: UUID, item: DataItem) -> None:
+async def publish_document_revision(
+    data_id: UUID, dataset_id: UUID, item: DataItem, marked: str | None
+) -> bool:
     """Record that the document now holds the revision ``item`` was built from: its
-    metadata and label become the item's, and nothing waits for it any more."""
+    metadata and label become the item's. Returns whether nothing waits for it any more.
+
+    A sync marks a document outside the dataset lock, so it may have marked another
+    revision while this one was built: ``marked`` is the mark the build started from. A
+    mark that is neither that one nor the revision built is the newer sync's, and stays,
+    with what that sync asked for the row (``BLANK_STAGED_KEY``): the next cognify builds
+    it. Written over, the document would pass for current with a newer row in staging.
+    """
     async with get_relational_engine().get_async_session() as session:
         data = (
             await session.execute(
@@ -148,10 +167,19 @@ async def publish_document_revision(data_id: UUID, dataset_id: UUID, item: DataI
             )
         ).scalar_one_or_none()
         if data is None:
-            return
-        data.system_metadata = dict(item.system_metadata)
+            return True
+        stored = data.system_metadata or {}
+        waiting = stored.get(PENDING_REVISION_KEY)
+        metadata = dict(item.system_metadata)
+        newer = waiting not in (None, marked, metadata.get(REVISION_KEY))
+        if newer:
+            metadata[PENDING_REVISION_KEY] = waiting
+            if BLANK_STAGED_KEY in stored:
+                metadata[BLANK_STAGED_KEY] = stored[BLANK_STAGED_KEY]
+        data.system_metadata = metadata
         data.label = item.label
         await session.commit()
+        return not newer
 
 
 async def _staging_of(dataset: Dataset) -> StagedSource | None:

@@ -299,6 +299,119 @@ async def test_a_sync_of_one_table_leaves_the_rows_of_the_others(embedded, tmp_p
 
 
 @pytest.mark.asyncio
+async def test_a_table_dropped_from_the_database_loses_its_rows(embedded, tmp_path, rows_read):
+    """A sync of the whole database shows the tables it has now: a stored table that is
+    not among them is gone, where one a ``query`` on another table did not read is not."""
+    source = Source(tmp_path / "shop.db")
+    source.run("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+    source.run("INSERT INTO notes VALUES (1, 'call back'), (2, 'paid')")
+    await source.sync()
+    assert {"notes:1", "notes:2"} <= set(await _rows())
+    rows_read.clear()
+
+    source.run("DROP TABLE notes")
+    await source.sync()
+
+    assert rows_read == [], "the rows of the tables that stayed are not read"
+    assert set(await _rows()) == {
+        "customers:1",
+        "customers:2",
+        "orders:10",
+        "orders:11",
+        "orders:12",
+    }
+    assert {bare(name) for name in (await _manifest())["tables"]} == {"customers", "orders"}
+
+    rows_read.clear()
+    await source.sync()
+    assert rows_read == [] and len(await _rows()) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_renamed_table_leaves_no_row_under_its_old_name(embedded, tmp_path):
+    source = Source(tmp_path / "shop.db")
+    source.run("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+    source.run("INSERT INTO notes VALUES (1, 'call back'), (2, 'paid')")
+    await source.sync()
+
+    source.run("ALTER TABLE notes RENAME TO memos")
+    await source.sync()
+
+    names = set(await _rows())
+    assert {"memos:1", "memos:2"} <= names
+    assert not {name for name in names if name.startswith("notes:")}
+    assert len(names) == 7
+
+
+async def _source_names() -> set[str]:
+    """The name each table source of the dataset is stored under."""
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+
+    async with get_relational_engine().get_async_session() as session:
+        stored = (await session.execute(select(Data))).scalars().all()
+    return {record.system_metadata["source_name"] for record in stored}
+
+
+async def _add_as_an_earlier_release_did(source: Source) -> None:
+    """Store the database under the name every database shared: dlt's own name for a
+    ``sql_database`` source, which a source passed as such still has."""
+    from dlt.sources.sql_database import sql_database
+
+    await cognee.add(
+        sql_database(credentials=f"sqlite:///{source.path}", resolve_foreign_keys=True),
+        dataset_name=DATASET,
+    )
+    await cognee.cognify(datasets=[DATASET])
+
+
+@pytest.mark.asyncio
+async def test_the_record_an_earlier_release_stored_for_a_database_is_forgotten(embedded, tmp_path):
+    """Each database has a name of its own now, so its first sync does not find the record
+    stored under the shared name, whose rows are never updated again. That record is
+    forgotten once the database's own is built: the rows both hold stay."""
+    source = Source(tmp_path / "shop.db")
+    await _add_as_an_earlier_release_did(source)
+    assert await _source_names() == {"sql_database"}
+    before = await _rows()
+
+    source.run("UPDATE orders SET status = 'shipped' WHERE id = 11")
+    await source.sync()
+    names = await _source_names()
+    assert len(names) == 2 and "sql_database" in names, "kept until the new record is built"
+
+    await source.sync()
+
+    (name,) = await _source_names()
+    assert name.startswith("sql_database_")
+    after = await _rows()
+    assert len(after) == 5
+    assert {key: after[key] for key in after if key != "orders:11"} == {
+        key: before[key] for key in before if key != "orders:11"
+    }
+    values = await _values()
+    assert "orders:status:shipped" in values and "orders:status:closed" not in values
+    assert len(await _references()) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_record_under_the_shared_name_with_other_tables_is_kept(embedded, tmp_path):
+    """It may be a source of the caller's own, which dlt names the same."""
+    other = Source(tmp_path / "other.db", "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+    other.run("INSERT INTO notes VALUES (1, 'call back')")
+    await _add_as_an_earlier_release_did(other)
+
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    await source.sync()
+
+    assert "sql_database" in await _source_names()
+    assert "notes:1" in await _rows()
+
+
+@pytest.mark.asyncio
 async def test_changes_made_before_cognify_ran_are_carried_by_the_next_sync(
     embedded, tmp_path, rows_read
 ):
@@ -330,6 +443,66 @@ async def test_changes_made_before_cognify_ran_are_carried_by_the_next_sync(
 
 
 @pytest.mark.asyncio
+async def test_changes_that_wait_are_kept_by_a_sync_that_does_not_stage_their_rows(
+    embedded, tmp_path
+):
+    """One manifest is stored per source, so a sync takes over the rows of the one that
+    still waits for cognify. It found them in staging only, which holds none of them once
+    a ``replace`` load emptied it: the waiting change was dropped, and the row was written
+    a second time by a later sync."""
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    database = f"sqlite:///{source.path}"
+
+    source.run("UPDATE orders SET status = 'shipped' WHERE id = 11")
+    await cognee.add(database, dataset_name=DATASET)
+    source.run("UPDATE orders SET status = 'lost' WHERE id = 12")
+    await cognee.add(
+        database,
+        dataset_name=DATASET,
+        write_disposition="merge",
+        query="SELECT * FROM orders WHERE id = 12",
+    )
+    await cognee.cognify(datasets=[DATASET])
+
+    values = await _values()
+    assert {"orders:status:shipped", "orders:status:lost"} <= values
+    assert "orders:status:closed" not in values
+    assert len(await _rows()) == 5
+    assert await _references() == {
+        ("orders:10", "customers:1"),
+        ("orders:11", "customers:1"),
+        ("orders:12", "customers:2"),
+    }
+
+    await source.sync()
+    assert len(await _rows()) == 5, "the row whose change waited is not written again"
+    assert "orders:status:closed" not in await _values()
+
+
+@pytest.mark.asyncio
+async def test_changes_that_wait_are_kept_by_a_sync_of_another_table(embedded, tmp_path):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    database = f"sqlite:///{source.path}"
+
+    source.run("UPDATE orders SET status = 'shipped' WHERE id = 11")
+    await cognee.add(database, dataset_name=DATASET)
+    source.run("UPDATE customers SET name = 'Benno' WHERE id = 2")
+    await cognee.add(database, dataset_name=DATASET, query="SELECT * FROM customers WHERE id > 0")
+    await cognee.cognify(datasets=[DATASET])
+
+    values = await _values()
+    assert {"orders:status:shipped", "customers:name:Benno"} <= values
+    assert not {"orders:status:closed", "customers:name:Ben"} & values
+    assert len(await _rows()) == 5
+    assert len(await _references()) == 3
+
+    await source.sync()
+    assert len(await _rows()) == 5
+
+
+@pytest.mark.asyncio
 async def test_a_run_that_failed_midway_is_finished_by_the_next_sync(
     embedded, tmp_path, monkeypatch
 ):
@@ -354,6 +527,50 @@ async def test_a_run_that_failed_midway_is_finished_by_the_next_sync(
     assert not {"orders:status:shipped", "orders:status:closed"} & values
     assert len(await _rows()) == 5
     assert ("orders:11", "customers:1") in await _references()
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_failed_after_moving_edges_is_refused_until_the_source_is_read_whole(
+    embedded, tmp_path, monkeypatch, rows_read
+):
+    """The edges unchanged rows have to a changed row are held by the run alone between
+    the delete of the row and the write of the one that replaces it. A run that stops in
+    between cannot be finished from a manifest of changes: the rows that had the edges
+    are not in it."""
+    edges_module = importlib.import_module("cognee.tasks.ingestion.extract_dlt_source_edges")
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+
+    async def unreachable(*_args, **_kwargs):
+        raise ConnectionError("the graph store is unreachable")
+
+    source.run("UPDATE customers SET name = 'Ada L.' WHERE id = 1")
+    with monkeypatch.context() as outage:
+        outage.setattr(edges_module, "emit_dlt_schema_graph", unreachable)
+        with pytest.raises(Exception, match="the graph store is unreachable"):
+            await source.sync()
+
+    with pytest.raises(Exception, match="Add the source again to build it whole"):
+        await cognee.cognify(datasets=[DATASET])
+
+    rows_read.clear()
+    await source.sync()
+
+    assert len(rows_read) == 5, "the source is read whole"
+    assert "base" not in await _manifest()
+    assert await _references() == {
+        ("orders:10", "customers:1"),
+        ("orders:11", "customers:1"),
+        ("orders:12", "customers:2"),
+    }
+    assert len(await _rows()) == 5
+
+    # The mark went with the manifest it was set on: the source is read by its changes.
+    rows_read.clear()
+    source.run("UPDATE customers SET name = 'Ada Lovelace' WHERE id = 1")
+    await source.sync()
+    assert rows_read == ["customers:1"]
+    assert len(await _references()) == 3
 
 
 @pytest.mark.asyncio
@@ -542,7 +759,8 @@ async def test_a_table_read_by_a_cursor_stages_only_its_new_rows(
     stored = await _manifest()
     await source.sync(**BY_CURSOR)
 
-    assert staged_orders == [0] and rows_read == []
+    assert staged_orders == [1], "the row at the last value seen is staged again"
+    assert rows_read == [], "and not read: it is as it was applied"
     assert await _manifest() == stored
     assert await _rows() == after, "a table with nothing new is not a table that is gone"
 
@@ -596,6 +814,110 @@ async def test_an_add_that_fails_after_a_cursor_load_is_made_up_by_the_next(
 
     assert "orders:status:shipped" in await _values()
     assert len(await _rows()) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_row_changed_again_after_a_failed_add_is_stored_once(
+    embedded, tmp_path, monkeypatch
+):
+    """The rows a failed add read stay staged for the next sync. A row that changed again
+    by then is staged a second time: the later version is the row, not both."""
+    source = Source(tmp_path / "ledger.db", LEDGER)
+    await source.sync(**BY_CURSOR)
+    source.run("UPDATE orders SET status = 'shipped', updated_at = 4 WHERE id = 11")
+    resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
+
+    async def failing(*_args, **_kwargs):
+        raise RuntimeError("the add failed after the rows were read")
+
+    with monkeypatch.context() as failed:
+        failed.setattr(resolve, "_build_source_manifest_item", failing)
+        with pytest.raises(Exception, match="after the rows were read"):
+            await source.sync(**BY_CURSOR)
+
+    source.run("UPDATE orders SET status = 'returned', updated_at = 5 WHERE id = 11")
+    await source.sync(**BY_CURSOR)
+
+    values = await _values()
+    assert "orders:status:returned" in values
+    assert "orders:status:shipped" not in values
+    assert sorted(await _rows()) == [
+        "customers:1",
+        "customers:2",
+        "orders:10",
+        "orders:11",
+        "orders:12",
+    ]
+    assert len((await _manifest())["rows"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_two_cursor_syncs_before_cognify_keep_the_changes_of_both(embedded, tmp_path):
+    """The rows a cursor sync read leave staging once its add stored them, and dlt does
+    not send them again: the next sync has to take them from the manifest that waits."""
+    source = Source(tmp_path / "ledger.db", LEDGER)
+    await source.sync(**BY_CURSOR)
+    database = f"sqlite:///{source.path}"
+
+    source.run("UPDATE orders SET status = 'shipped', updated_at = 4 WHERE id = 11")
+    await cognee.add(database, dataset_name=DATASET, **BY_CURSOR)
+    source.run("UPDATE orders SET status = 'lost', updated_at = 5 WHERE id = 12")
+    await cognee.add(database, dataset_name=DATASET, **BY_CURSOR)
+    await cognee.cognify(datasets=[DATASET])
+
+    values = await _values()
+    assert {"orders:status:shipped", "orders:status:lost"} <= values
+    assert "orders:status:closed" not in values
+    assert len(await _rows()) == 5
+
+    source.run("UPDATE orders SET status = 'paid', updated_at = 6 WHERE id = 11")
+    await source.sync(**BY_CURSOR)
+    assert len(await _rows()) == 5, "the row whose change waited is not written again"
+    assert "orders:status:shipped" not in await _values()
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_row_that_left_a_cursor_table_is_not_kept(embedded, tmp_path):
+    source = Source(tmp_path / "ledger.db", LEDGER)
+    await source.sync(**BY_CURSOR)
+    database = f"sqlite:///{source.path}"
+
+    source.run("INSERT INTO orders VALUES (13, 2, 'new', 4)")
+    await cognee.add(database, dataset_name=DATASET, **BY_CURSOR)
+    source.run("DELETE FROM orders WHERE id = 13")
+    await cognee.add(database, dataset_name=DATASET, **BY_CURSOR)
+    await cognee.cognify(datasets=[DATASET])
+
+    assert "orders:13" not in await _rows()
+    assert len(await _rows()) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_row_changed_again_at_the_last_cursor_value_is_read(embedded, tmp_path):
+    """A cursor that counts in whole seconds or days gives several changes the same value.
+    dlt reads the rows at the last value seen again and drops the ones whose key it has
+    seen, so a row changed a second time within that value was never read."""
+    source = Source(tmp_path / "ledger.db", LEDGER)
+    await source.sync(**BY_CURSOR)
+
+    source.run("UPDATE orders SET status = 'held' WHERE id = 12")
+    await source.sync(**BY_CURSOR)
+
+    values = await _values()
+    assert "orders:status:held" in values
+    assert len(await _rows()) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_column_with_an_empty_value_is_refused_by_name(embedded, tmp_path):
+    source = Source(
+        tmp_path / "ledger.db", LEDGER.replace("updated_at INTEGER NOT NULL", "updated_at INTEGER")
+    )
+    await source.sync(**BY_CURSOR)
+
+    source.run("INSERT INTO orders VALUES (13, 2, 'new', NULL)")
+    with pytest.raises(Exception, match="orders.*updated_at|updated_at.*orders"):
+        await source.sync(**BY_CURSOR)
 
 
 @pytest.mark.asyncio

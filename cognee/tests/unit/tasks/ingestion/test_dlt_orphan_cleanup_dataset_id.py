@@ -175,7 +175,7 @@ async def test_a_manifest_stored_since_the_empty_read_is_not_forgotten(monkeypat
     orphans = AsyncMock(return_value=DLT_CLEANUP_COMPLETED)
     monkeypatch.setattr(resolve, "_delete_dlt_orphans", orphans)
 
-    outcome = await resolve._forget_emptied_sources(
+    outcome = await resolve._forget_sources(
         {refilled: "as read", unchanged: "as read"},
         "notes",
         SimpleNamespace(id=uuid4()),
@@ -192,6 +192,19 @@ def test_an_emptied_source_is_forgotten_only_when_asked_and_read_whole():
 
     assert resolve._kept_empty_source(stored, whole, True) is None
     assert resolve._kept_empty_source(stored, whole, False) == DLT_CLEANUP_SKIPPED_EMPTY_SOURCE
+    assert (
+        resolve._kept_empty_source(stored, frozenset({"orders"}), True)
+        == DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ
+    )
+
+
+def test_an_emptied_source_with_nested_tables_is_read_whole_by_its_own_tables():
+    """An empty load stages a table and none of the tables dlt made of its rows' lists."""
+    stored = SimpleNamespace(
+        system_metadata={"tables": ["staging.orders", "staging.orders__items", "invoices"]}
+    )
+
+    assert resolve._kept_empty_source(stored, frozenset({"orders", "invoices"}), True) is None
     assert (
         resolve._kept_empty_source(stored, frozenset({"orders"}), True)
         == DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ

@@ -91,6 +91,15 @@ def column_node_id_of_table(table_node_id, column: str) -> UUID:
     return uuid5(NAMESPACE_OID, name=f"dlt:column:{table_node_id}:{column}")
 
 
+def relationship_node_id(
+    table_name: str, column: str, ref_table: str, ref_column: str, scope: str = ""
+) -> UUID:
+    """The node of one foreign key of a table, scoped to its source document like the
+    table (``_table_node_id``)."""
+    name = f"{table_name}:{column}->{ref_table}:{ref_column}"
+    return uuid5(NAMESPACE_OID, name=f"dlt:{scope}:{name}" if scope else f"dlt:{name}")
+
+
 # The edge from a row to its table. It is the last thing written for a row, after its
 # node, its vector and every other edge of the batch it is written in, so a row that has
 # it was written whole (``purge_stale_dlt_source_artifacts`` skips only such rows).
@@ -295,9 +304,7 @@ async def emit_dlt_schema_graph(
 
             rel_name = f"{table_name}:{fk_col}->{ref_table}:{ref_col}"
             relationship = SchemaRelationship(
-                id=uuid5(
-                    NAMESPACE_OID, name=f"dlt:{scope}:{rel_name}" if scope else f"dlt:{rel_name}"
-                ),
+                id=relationship_node_id(table_name, fk_col, ref_table, ref_col, scope),
                 name=rel_name,
                 source_table=table_name,
                 target_table=ref_table,

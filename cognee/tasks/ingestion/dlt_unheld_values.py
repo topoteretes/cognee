@@ -9,6 +9,10 @@ at any more are removed.
 
 After the run's writes, not before: a changed row is deleted and then written again, so
 between the two nothing points at a value the row still holds.
+
+A column node is the source's as well. It is written for a column whose cells become value
+or time nodes, and one that is left with none of them (the column was dropped, is no
+longer selected, or its table is gone) is removed by the same check.
 """
 
 from dataclasses import dataclass, field
@@ -21,6 +25,8 @@ logger = get_logger("dlt_unheld_values")
 
 # The node type of a value one column of a table holds (``emit_dlt_schema_graph``).
 _VALUE_NODE_TYPE = "DltColumn"
+# The node type of a column whose cells are value or time nodes.
+_COLUMN_NODE_TYPE = "SchemaColumn"
 # The node type of the instant a date cell states. Unlike a value node it is not a DLT
 # source's alone: a document that states the same instant owns the same node.
 _TIME_NODE_TYPE = "Timestamp"
@@ -99,6 +105,7 @@ async def remove_unheld_dlt_values() -> int:
     removed_nodes = 0
     for data_id in list(sources):
         removed_nodes += await _remove_unheld(graph, dataset_id, data_id, sources[data_id])
+        await _remove_columns_without_values(graph, dataset_id, data_id, sources[data_id])
         del sources[data_id]
     _noted.pop(dataset_id, None)
     if removed_nodes:
@@ -118,10 +125,6 @@ async def _remove_unheld(graph, dataset_id: UUID, data_id: UUID, noted: _Noted) 
     from cognee.infrastructure.databases.unified import get_unified_engine
     from cognee.infrastructure.databases.unified.provenance_delete_planner import (
         execute_source_ref_removal,
-    )
-    from cognee.modules.graph.methods.deleted_graph_elements import DeletedGraphElements
-    from cognee.modules.session_lifecycle.invalidate_sessions import (
-        invalidate_sessions_for_deleted_data,
     )
     from cognee.tasks.ingestion.dlt_schema_graph import _column_node_id, column_node_id_of_table
 
@@ -184,11 +187,21 @@ async def _remove_unheld(graph, dataset_id: UUID, data_id: UUID, noted: _Noted) 
             for edge, data in edge_data.items()
         },
     )
+    return await _invalidate_sessions_of(removal, dataset_id, noted.user_id)
+
+
+async def _invalidate_sessions_of(removal, dataset_id: UUID, user_id: UUID) -> int:
+    """Session answers that used a removed node would repeat it (best-effort). Returns how
+    many nodes the removal deleted."""
+    from cognee.modules.graph.methods.deleted_graph_elements import DeletedGraphElements
+    from cognee.modules.session_lifecycle.invalidate_sessions import (
+        invalidate_sessions_for_deleted_data,
+    )
+
     deleted = DeletedGraphElements.from_source_ref_removal(removal)
-    # Session answers that used a removed value would repeat it (best-effort).
     try:
         await invalidate_sessions_for_deleted_data(
-            dataset_id, deleted.node_ids, deleted.edge_ids, user_id=noted.user_id
+            dataset_id, deleted.node_ids, deleted.edge_ids, user_id=user_id
         )
     except Exception as error:
         logger.warning(
@@ -197,3 +210,56 @@ async def _remove_unheld(graph, dataset_id: UUID, data_id: UUID, noted: _Noted) 
             exc_info=True,
         )
     return len(deleted.node_ids)
+
+
+async def _remove_columns_without_values(
+    graph, dataset_id: UUID, data_id: UUID, noted: _Noted
+) -> None:
+    """Remove the column nodes of the deleted rows' cells that hold no value any more.
+
+    A column node has an ``is_column_of`` edge to its table and a ``has_value`` edge to
+    each of its values, so one with a single edge at most is probed for what that edge is.
+    Run after the unheld values went, which takes their ``has_value`` edges with them.
+    """
+    from cognee.infrastructure.databases.provenance import make_source_ref_key
+    from cognee.infrastructure.databases.provenance.delete_data import EdgeIdentity
+    from cognee.infrastructure.databases.unified import get_unified_engine
+    from cognee.infrastructure.databases.unified.provenance_delete_planner import (
+        execute_source_ref_removal,
+    )
+    from cognee.tasks.ingestion.dlt_schema_graph import column_node_id_of_table
+
+    column_ids = sorted(
+        {str(column_node_id_of_table(table_id, column)) for _, column, table_id in noted.cells}
+    )
+    if not column_ids:
+        return
+    relations = await graph.count_relations(column_ids, at_most=2)
+    candidates = [node_id for node_id in column_ids if relations.get(node_id, 0) <= 1]
+    edges = [
+        EdgeIdentity(str(source_id), str(target_id), relationship_name)
+        for source_id, target_id, relationship_name in await graph.get_outgoing_edge_keys(
+            candidates
+        )
+    ]
+    holding = {edge.source_id for edge in edges if edge.relationship_name == "has_value"}
+    columns = {
+        node_id: data
+        for node_id, data in (await graph.get_node_delete_data(candidates)).items()
+        if data.node_type == _COLUMN_NODE_TYPE and node_id not in holding
+    }
+    if not columns:
+        return
+    edge_data = await graph.get_edge_delete_data(
+        [edge for edge in edges if edge.source_id in columns]
+    )
+    source_key = make_source_ref_key(dataset_id, data_id)
+    removal = await execute_source_ref_removal(
+        graph,
+        (await get_unified_engine()).vector,
+        node_data=columns,
+        edge_data=edge_data,
+        refs_by_node={node_id: [source_key] for node_id in columns},
+        refs_by_edge={edge: [source_key] for edge in edge_data},
+    )
+    await _invalidate_sessions_of(removal, dataset_id, noted.user_id)

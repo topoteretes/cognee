@@ -56,6 +56,55 @@ KEYS_TABLE_PREFIX = "cognee_keys_of_"
 # dlt names every connection-string source ``sql_database``, so each database carries a
 # name of its own here (``create_dlt_source._database_source_name``).
 SOURCE_NAME_ATTR = "cognee_source_name"
+# The name every connection-string source was stored under before each database got one
+# of its own: dlt's name for a ``sql_database`` source, which a caller's own such source
+# still has.
+LEGACY_DATABASE_SOURCE_NAME = "sql_database"
+# Set on a source cognee built from every table of a database (a connection string
+# without a ``query``): its resources are the tables the database has now. Of any other
+# source the tables a load did not read are not known to be gone: it may be part of one
+# (a ``query`` on one table, some of a dlt source's resources).
+WHOLE_SOURCE_ATTR = "cognee_whole_source"
+
+
+def whole_source_tables(dlt_source) -> frozenset[str] | None:
+    """The tables a source built from a whole database has now, named as dlt stages them;
+    None for a source that may be part of one (``WHOLE_SOURCE_ATTR``)."""
+    if not getattr(dlt_source, WHOLE_SOURCE_ATTR, False):
+        return None
+    naming = dlt_source.schema.naming
+    return frozenset(naming.normalize_table_identifier(name) for name in dlt_source.resources)
+
+
+# Key in a table source's stored system_metadata: the tables an earlier manifest of the
+# source had that the stored one no longer has, whose table nodes the graph may still
+# hold. Cognify removes them (``purge_stale_dlt_source_artifacts``).
+REMOVED_TABLES_KEY = "removed_tables"
+
+
+def tables_not_among(table_names, tables) -> set[str]:
+    """The ``table_names`` that are neither one of ``tables`` nor made of one. A name may
+    carry the staging schema in front (PostgreSQL). A table dlt made of a nested value
+    (``<table>__<field>``) goes with its table."""
+    bare_tables = {name.split(".")[-1] for name in tables}
+
+    def among(table_name: str) -> bool:
+        bare = table_name.split(".")[-1]
+        return bare in bare_tables or any(bare.startswith(f"{name}__") for name in bare_tables)
+
+    return {table_name for table_name in table_names if not among(table_name)}
+
+
+def tables_gone_from_source(stored_tables, source_tables: frozenset[str] | None) -> set[str]:
+    """The tables stored for a source that it no longer has: dropped, or renamed.
+
+    ``source_tables`` are the tables the source has now (``whole_source_tables``); with
+    None nothing is known to be gone. A table dlt made of a nested value stays while its
+    table does (``tables_not_among``).
+    """
+    if source_tables is None:
+        return set()
+    return tables_not_among(stored_tables, source_tables)
 
 
 def table_source_name(source, dataset_name: str) -> str:

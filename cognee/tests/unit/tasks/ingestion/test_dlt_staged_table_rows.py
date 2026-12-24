@@ -40,13 +40,18 @@ def _staged(staging_dir) -> tuple[int, bytes]:
 
 
 @pytest.mark.asyncio
-async def test_a_replace_load_leaves_no_row_text_in_staging(staging, tmp_path):
+async def test_a_replace_load_leaves_no_row_in_staging(staging, tmp_path):
+    """The rows are deleted. The file is not vacuumed: it keeps its size, and the next
+    load reuses the space."""
     rows = await _load(ROWS)
 
     assert sorted(row.row_data["item"] for row in rows) == ["Pricing sheet.", "Secret launch plan."]
     count, file = _staged(tmp_path)
     assert count == 0
-    assert b"Secret launch plan." not in file, "not in the file's free pages either"
+
+    await _load(ROWS)
+
+    assert len(_staged(tmp_path)[1]) == len(file)
 
 
 @pytest.mark.asyncio

@@ -181,18 +181,22 @@ async def _apply_pending_revisions(
     The run's ``llm_config`` and ``embedding_config`` apply here as they do to the run's
     tasks: the chunk-level update extracts and embeds the new chunks itself.
 
-    Runs as the cognify run's ``before_selection``: under the dataset lock, so no
-    sync marks a document and no other run processes it meanwhile. A document whose
-    revision cannot be built keeps its mark, and the next cognify tries again. One such
-    document must not stop the run for the others, so its error is logged and collected in
-    ``failures``, by dataset, for the caller to raise or report once the run is over; a
-    row that left staging is logged only, since only another sync of its source can bring
-    it back.
+    Runs as the cognify run's ``before_selection``: under the dataset lock, so no other
+    run processes a document meanwhile. A sync marks documents before it takes that lock,
+    so one may mark a document while its revision is built here: the mark it leaves is
+    kept (``publish_document_revision``). A document whose revision cannot be built keeps
+    its mark, and the next cognify tries again. One such document must not stop the run
+    for the others, so its error is logged and collected in ``failures``, by dataset, and
+    reported on the dataset's run once it is over (``_report_revision_failures``). So are
+    a row that left staging, which only another sync of its source can bring back, and
+    the documents of a user who may not delete from the dataset: building a revision
+    replaces a document's graph, and the rest of the run needs no such permission.
     """
     from cognee.context_global_variables import set_database_global_context_variables
     from cognee.modules.data.methods import get_authorized_dataset
     from cognee.modules.data.methods.get_selected_dataset_data import get_selected_dataset_data
     from cognee.modules.users.exceptions import PermissionDeniedError
+    from cognee.tasks.ingestion.exceptions.exceptions import DLTIngestionError
     from cognee.tasks.ingestion.pending_document_revisions import (
         blank_built_revision,
         pending_document_revisions,
@@ -207,13 +211,16 @@ async def _apply_pending_revisions(
     if not pending:
         return
     if await get_authorized_dataset(user, dataset.id, "delete") is None:
-        raise PermissionDeniedError(
+        denied = PermissionDeniedError(
             message=(
                 f"{len(pending)} document(s) of dataset {dataset.id} were edited in their "
                 "source. Building the new revision replaces their graph, which needs delete "
                 "permission on the dataset."
             )
         )
+        logger.warning("Dataset %r: %s", dataset.name, denied)
+        failures.setdefault(dataset.id, []).extend([denied] * len(pending))
+        return
     async with set_database_global_context_variables(
         dataset.id, dataset.owner_id, llm_config=llm_config, embedding_config=embedding_config
     ):
@@ -224,6 +231,14 @@ async def _apply_pending_revisions(
                     "the document keeps its revision until its source is synced again.",
                     dataset.name,
                     revision.data_id,
+                )
+                failures.setdefault(dataset.id, []).append(
+                    DLTIngestionError(
+                        message=(
+                            f"The staged row that waits for document {revision.data_id} "
+                            "cannot be read. Sync its source again."
+                        )
+                    )
                 )
                 continue
             try:
@@ -238,13 +253,28 @@ async def _apply_pending_revisions(
                     vector_db_config=vector_db_config,
                     graph_db_config=graph_db_config,
                 )
-                await publish_document_revision(revision.data_id, dataset.id, revision.item)
-                await blank_built_revision(dataset, revision)
+                nothing_waits = await publish_document_revision(
+                    revision.data_id, dataset.id, revision.item, revision.marked
+                )
             except Exception as error:
                 failures.setdefault(dataset.id, []).append(error)
                 logger.exception(
                     "Dataset %r: the new revision of document %s could not be built; it "
                     "stays pending and the next cognify tries again.",
+                    dataset.name,
+                    revision.data_id,
+                )
+                continue
+            if not nothing_waits:
+                # A newer revision waits, and is built from the same staged row.
+                continue
+            try:
+                await blank_built_revision(dataset, revision)
+            except Exception:
+                # The revision is built and published: only its staged text is still there.
+                logger.exception(
+                    "Dataset %r: document %s holds its new revision, but the staged text it "
+                    "was built from could not be removed.",
                     dataset.name,
                     revision.data_id,
                 )
@@ -307,7 +337,7 @@ async def _build_revision(
 
 def _report_revision_failures(result, failures: dict[UUID, list[Exception]]) -> None:
     """Write the revisions that could not be built onto each dataset's run
-    (``pending_revision_error``), for a cognify that does not raise them."""
+    (``pending_revision_error``)."""
     from cognee.modules.operations import scrub_error_message
     from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunInfo
 
@@ -321,6 +351,60 @@ def _report_revision_failures(result, failures: dict[UUID, list[Exception]]) -> 
                 f"{len(errors)} edited document(s) keep their earlier revision; first error: "
                 f"{type(first).__name__}: {scrub_error_message(first)}"
             )
+
+
+async def _runs_reporting_revisions(failures: dict[UUID, list[Exception]], **cognify_params):
+    """``run_memory_pipelines``, with the revisions that could not be built
+    (``_apply_pending_revisions``) reported on each dataset's run as it ends.
+
+    On the event itself, which a foreground cognify returns and the subscribers of a
+    background one receive, and on the run's stored record (``run_info``), which is what
+    is left of a background run once it is over. A failed revision does not fail the
+    run: everything else of it is built and stored.
+    """
+    from contextlib import aclosing
+
+    from cognee.modules.pipelines.models.PipelineRunInfo import (
+        PipelineRunAlreadyCompleted,
+        PipelineRunCompleted,
+        PipelineRunErrored,
+    )
+
+    ended = (PipelineRunCompleted, PipelineRunAlreadyCompleted, PipelineRunErrored)
+    runs = run_memory_pipelines(**cognify_params)
+    async with aclosing(runs):
+        async for run_info in runs:
+            if isinstance(run_info, ended) and failures.get(run_info.dataset_id):
+                _report_revision_failures({run_info.dataset_id: run_info}, failures)
+                try:
+                    await _store_revision_report(
+                        run_info.pipeline_run_id, run_info.pending_revision_error
+                    )
+                except Exception:
+                    # Reporting never changes what became of the run.
+                    logger.exception("The failed revisions could not be stored on the run")
+            yield run_info
+
+
+async def _store_revision_report(pipeline_run_id: UUID, report: str) -> None:
+    """Keep ``report`` on the newest record of a run, as ``pending_revision_error``."""
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.pipelines.models import PipelineRun
+
+    async with get_relational_engine().get_async_session() as session:
+        record = (
+            await session.execute(
+                select(PipelineRun)
+                .where(PipelineRun.pipeline_run_id == pipeline_run_id)
+                .order_by(PipelineRun.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if record is not None:
+            record.run_info = {**(record.run_info or {}), "pending_revision_error": report}
+            await session.commit()
 
 
 async def _after_items_ran() -> None:
@@ -849,8 +933,9 @@ async def cognify(
                   ``raise_on_error=True`` (default) that raises ``AfterRunHookError``
                 * ``pending_revision_error`` when documents edited in their dlt source
                   could not be given their new revision (they keep the one before and
-                  the next cognify tries again); with ``raise_on_error=True`` (default)
-                  the first such error is raised instead
+                  the next cognify tries again). It is never raised: the rest of the
+                  run is built and stored. A background run keeps it on the run's
+                  stored record
             - **Background mode**: Dictionary mapping dataset_id -> the cognify run's
               started info
                 * Use pipeline_run_id to monitor status; while the indexing run works,
@@ -1319,8 +1404,8 @@ async def cognify(
 
         run_extras = {"graph_extractor": resolved_extractor}
 
-        # Errors of documents whose new revision could not be built, by dataset: raised
-        # once the run is over, as a failed item's is, or reported on the dataset's run.
+        # Errors of documents whose new revision could not be built, by dataset: reported
+        # on the dataset's run when it ends (``_runs_reporting_revisions``).
         revision_failures: dict[UUID, list[Exception]] = {}
         apply_pending_revisions = partial(
             _apply_pending_revisions,
@@ -1342,7 +1427,7 @@ async def cognify(
             # returns the cognify run's final info per dataset, background mode
             # the cognify run's started info.
             result = await pipeline_executor_func(
-                pipeline=run_memory_pipelines,
+                pipeline=partial(_runs_reporting_revisions, revision_failures),
                 indexing_tasks=resolve_indexing_tasks,
                 before_selection=apply_pending_revisions,
                 datasets=datasets,
@@ -1370,10 +1455,6 @@ async def cognify(
                 # bloated store drains over several cognify runs.
                 after_run_completed=compact_vector_store,
             )
-            if revision_failures and raise_on_error and not run_in_background:
-                # The run is over and what it could store is stored; the documents whose
-                # revision failed keep the one before and stay pending.
-                raise next(iter(revision_failures.values()))[0]
         except AfterRunHookError as error:
             # Every run completed and its data is stored; only the step after it
             # failed. raise_on_error=False reports that on the runs, like an
@@ -1408,7 +1489,6 @@ async def cognify(
         # land on the run record and the warm-up marker.
         if raise_on_error and not run_in_background:
             raise_if_cognify_errored(result)
-        _report_revision_failures(result, revision_failures)
 
         dataset_desc = str(datasets) if datasets else "all datasets"
         span.set_attribute(

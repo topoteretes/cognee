@@ -37,7 +37,7 @@ from .create_dlt_source import (
 )
 from .data_item import DataItem
 from .dlt_row_data import DltRowData, DltRows
-from .dlt_row_state import REBUILD_KEY, StoredManifest
+from .dlt_row_state import MOVED_LINKS_KEY, REBUILD_KEY, StoredManifest
 from .dlt_temporal import temporal_cells
 from .dlt_utils import (
     BLANK_STAGED_KEY,
@@ -47,8 +47,11 @@ from .dlt_utils import (
     DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ,
     DLT_CLEANUP_SKIPPED_EMPTY_SOURCE,
     DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION,
+    LEGACY_DATABASE_SOURCE_NAME,
     NODE_SET_COLUMN,
+    REMOVED_TABLES_KEY,
     SOURCE_LABEL_ATTR,
+    SOURCE_NAME_ATTR,
     STRUCTURE_COLUMN,
     blanks_staged_content,
     column_selected,
@@ -56,6 +59,8 @@ from .dlt_utils import (
     document_write_disposition,
     load_dlt_manifest,
     table_source_name,
+    tables_gone_from_source,
+    tables_not_among,
     worst_dlt_cleanup,
 )
 from .exceptions.exceptions import InvalidDLTArgumentError
@@ -300,6 +305,8 @@ async def resolve_dlt_sources(
     # and changes nothing. The manifests to forget, by id, with the content hash each
     # had when its source was read empty; and why the others are kept.
     emptied_manifests: dict[UUID, str] = {}
+    # Records a database left under the name all databases shared, to forget likewise.
+    superseded_manifests: dict[UUID, str] = {}
     kept_empty_outcomes: list[str] = []
     # What is left to do in staging once the add stored the manifests (``DltRows.after_commit``).
     staged_cleanups: list[Callable[[], Any]] = []
@@ -329,6 +336,11 @@ async def resolve_dlt_sources(
         )
         if rows.after_commit is not None:
             staged_cleanups.append(rows.after_commit)
+        superseded = await _superseded_database_record(
+            dlt_item, source_name, dataset_name, user, dataset_id, rows
+        )
+        if superseded is not None:
+            superseded_manifests[superseded.id] = superseded.content_hash
         # A source read through its row state that continues from what is applied names
         # only what changed; any other load is the source, or the part of it that was read.
         continuing = rows.changes is not None and rows.changes.base is not None
@@ -340,7 +352,9 @@ async def resolve_dlt_sources(
                 # A source the dataset holds no manifest for owes nothing.
                 stored = await _stored_manifest(source_name, dataset_name, user, dataset_id)
                 if stored is not None:
-                    kept = _kept_empty_source(stored, rows.loaded_tables, forget_empty_source)
+                    kept = _kept_empty_source(
+                        stored, rows.loaded_tables, forget_empty_source, rows.source_tables
+                    )
                     if kept is None:
                         emptied_manifests[stored.id] = stored.content_hash
                     else:
@@ -363,6 +377,9 @@ async def resolve_dlt_sources(
             else None,
         )
         if item is not None:
+            item.system_metadata[REMOVED_TABLES_KEY] = await _tables_left_in_graph(
+                source_name, dataset_name, user, dataset_id, item
+            )
             if item.data_id in manifest_data_ids:
                 # Stable ids are seeded from (dataset, source name): two
                 # resources sharing a name would silently overwrite each
@@ -411,6 +428,7 @@ async def resolve_dlt_sources(
         do_manifest_cleanup
         or do_document_cleanup
         or emptied_manifests
+        or superseded_manifests
         or kept_empty_outcomes
         or staged_cleanups
     ):
@@ -419,9 +437,14 @@ async def resolve_dlt_sources(
             for staged_cleanup in staged_cleanups:
                 await staged_cleanup()
             outcomes = [DLT_CLEANUP_COMPLETED, *kept_empty_outcomes]
-            if emptied_manifests:
+            if emptied_manifests or superseded_manifests:
                 outcomes.append(
-                    await _forget_emptied_sources(emptied_manifests, dataset_name, user, dataset_id)
+                    await _forget_sources(
+                        {**emptied_manifests, **superseded_manifests},
+                        dataset_name,
+                        user,
+                        dataset_id,
+                    )
                 )
             if do_manifest_cleanup:
                 outcomes.append(
@@ -545,7 +568,9 @@ async def _kept_stored_rows(
     stored = await _stored_manifest(source_name, dataset_name, user, dataset_id)
     if stored is None:
         return None
+    # A table the source no longer has (dropped, or renamed) is not one to keep.
     stored_tables = set(stored.system_metadata["tables"])
+    stored_tables -= tables_gone_from_source(stored_tables, rows.source_tables)
     partial = stored_tables & rows.emptied_tables
     if stored_tables <= rows.loaded_tables and not partial:
         return None
@@ -561,7 +586,9 @@ async def _kept_stored_rows(
             )
         )
     unread_tables = {
-        name: table for name, table in manifest["tables"].items() if name not in rows.loaded_tables
+        name: table
+        for name, table in manifest["tables"].items()
+        if name not in rows.loaded_tables and name in stored_tables
     }
     kept = [row for row in manifest["rows"] if row["table_name"] in unread_tables]
     for table_name in sorted(partial):
@@ -669,29 +696,137 @@ def _carry_unread_rows(
     return rows
 
 
-def _kept_empty_source(stored, loaded_tables: frozenset[str], forget: bool) -> str | None:
+def _carry_waiting_rows(changes, fk_lookup: dict, key_columns: dict[str, list[str]]) -> list:
+    """The rows of the manifest that waits for cognify which this sync did not read
+    (``SourceChanges.carried_rows``), as they go into the new manifest.
+
+    A row is kept as that manifest holds it. Its foreign key to a row this sync read is
+    pointed at the node that row has now, by the value recorded with it, and one to a row
+    this sync found gone is dropped, as it would be had the row been read.
+    """
+    gone = {row.node_id for row in changes.removed} | changes.dropped_node_ids
+    rows = []
+    for stored_row in changes.carried_rows:
+        references = []
+        for reference in stored_row["fk_references"]:
+            target_table = reference["target_table"]
+            node_id = None
+            if reference["target_column"] == ", ".join(key_columns.get(target_table, [])):
+                node_id = fk_lookup.get((target_table, reference["target_pk_value"]))
+            if node_id is not None:
+                reference = {**reference, "target_node_id": str(node_id)}
+            elif reference["target_node_id"] in gone:
+                continue
+            references.append(reference)
+        rows.append({**stored_row, "fk_references": references})
+    return rows
+
+
+def _kept_empty_source(
+    stored,
+    loaded_tables: frozenset[str],
+    forget: bool,
+    source_tables: frozenset[str] | None = None,
+) -> str | None:
     """Why the manifest ``stored`` of a source that loaded empty is kept, as a
     ``DLT_CLEANUP_*`` outcome; None when it is to be forgotten.
 
     Zero rows prove nothing about a table the load did not read, so a manifest holding
-    one is kept whole (a source loaded with some of its resources selected). An empty
+    one is kept whole (a source loaded with some of its resources selected), unless the
+    source no longer has the table (``source_tables``, ``tables_gone_from_source``). An empty
     read of every table is still what a table truncated for a reload, a wrong database
     or a permission that hides the rows looks like, so the caller says it is real
     (``forget_empty_source``).
+
+    A table dlt made of a nested value is read with its table: an empty load stages the
+    table and none of the tables its rows' lists went to (``tables_not_among``).
     """
-    if not set(stored.system_metadata["tables"]) <= loaded_tables:
+    stored_tables = set(stored.system_metadata["tables"])
+    still_in_source = stored_tables - tables_gone_from_source(stored_tables, source_tables)
+    if tables_not_among(still_in_source, loaded_tables):
         return DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ
     if not forget:
         return DLT_CLEANUP_SKIPPED_EMPTY_SOURCE
     return None
 
 
-async def _forget_emptied_sources(
+async def _tables_left_in_graph(
+    source_name: str, dataset_name: str, user: User, dataset_id: UUID, item: DataItem
+) -> list[str]:
+    """The tables the graph may hold a node for that the new manifest ``item`` no longer
+    has (``REMOVED_TABLES_KEY``): the ones the stored manifest has, and the ones it was
+    to remove itself while cognify has not built it."""
+    from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
+    from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME
+
+    stored = await _stored_manifest(source_name, dataset_name, user, dataset_id)
+    if stored is None:
+        return []
+    metadata = stored.system_metadata or {}
+    earlier = set(metadata.get("tables", []))
+    if not is_item_stamped(stored, COGNIFY_PIPELINE_NAME, dataset_id):
+        earlier |= set(metadata.get(REMOVED_TABLES_KEY, []))
+    return sorted(earlier - set(item.system_metadata["tables"]))
+
+
+async def _superseded_database_record(
+    dlt_item, source_name: str, dataset_name: str, user: User, dataset_id: UUID, rows: DltRows
+):
+    """The record a database left under the name all databases shared
+    (``LEGACY_DATABASE_SOURCE_NAME``), when this sync is to forget it; else None.
+
+    Every connection-string source was stored under one name, so a database added before
+    each got a name of its own has a record this sync does not find, with the rows as
+    they were then. That record names no database. It is taken for this one's when every
+    table it lists is a table of this database, and forgotten once the record under the
+    database's own name is built, so the database is never absent from the graph. A
+    record with another table may be a source of the caller's own that dlt names the
+    same: it is kept, and said.
+    """
+    from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
+    from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME
+
+    if (
+        getattr(dlt_item, SOURCE_NAME_ATTR, None) is None
+        or source_name == LEGACY_DATABASE_SOURCE_NAME
+    ):
+        return None
+    legacy = await _stored_manifest(LEGACY_DATABASE_SOURCE_NAME, dataset_name, user, dataset_id)
+    if legacy is None:
+        return None
+    tables = rows.source_tables
+    if tables is None:
+        tables = frozenset(name.split(".")[-1] for name in rows.loaded_tables)
+    other_tables = tables_gone_from_source(legacy.system_metadata["tables"], tables)
+    if other_tables:
+        logger.warning(
+            "Dataset '%s' holds a database source stored under the name every database "
+            "shared before ('%s'), with table(s) %s that the database synced now does not "
+            "have. It is kept: if it is what an earlier release stored for a database, its "
+            "rows are no longer updated, and forgetting it removes them.",
+            dataset_name,
+            LEGACY_DATABASE_SOURCE_NAME,
+            sorted(other_tables),
+        )
+        return None
+    own = await _stored_manifest(source_name, dataset_name, user, dataset_id)
+    if own is None or not is_item_stamped(own, COGNIFY_PIPELINE_NAME, dataset_id):
+        logger.info(
+            "Dataset '%s': the record an earlier release stored for this database under "
+            "'%s' is forgotten by the first sync after cognify built the database's own.",
+            dataset_name,
+            LEGACY_DATABASE_SOURCE_NAME,
+        )
+        return None
+    return legacy
+
+
+async def _forget_sources(
     emptied: dict[UUID, str], dataset_name: str, user: User, dataset_id: UUID
 ) -> str:
-    """Forget the manifests of sources that loaded empty, each only while it still has the
-    content hash it had when its source was read. Returns the outcome
-    (``_delete_dlt_orphans``).
+    """Forget the manifests of sources that loaded empty or that another record took the
+    place of, each only while it still has the content hash it had when its source was
+    read. Returns the outcome (``_delete_dlt_orphans``).
 
     Checked under the dataset lock: a sync that refilled the source since stored another
     manifest under the same id, which is not this load's to delete.
@@ -830,6 +965,13 @@ async def _build_source_manifest_item(
         # Every staged table has a key, also one none of these rows belongs to.
         for table_name, table in changes.tables.items():
             key_columns.setdefault(table_name, table["primary_key"].split(", "))
+    carried_rows = changes.carried_rows if changes is not None else []
+    # The rows of the waiting manifest this sync did not read are targets too.
+    for stored_row in carried_rows:
+        fk_lookup.setdefault(
+            (stored_row["table_name"], stored_row["primary_key_value"]),
+            UUID(stored_row["node_id"]),
+        )
     if unread is not None:
         # The stored rows this load does not replace are targets too. A row just read
         # comes first where an append load left both under one key.
@@ -900,6 +1042,8 @@ async def _build_source_manifest_item(
             ref,
         )
 
+    if carried_rows:
+        manifest_rows.extend(_carry_waiting_rows(changes, fk_lookup, key_columns))
     if unread is not None:
         tables.update(unread["tables"])
         # A table emptied in staging keeps what was stored for it only when this load
@@ -944,7 +1088,9 @@ async def _build_source_manifest_item(
     # its load staged, which may be some of them, so the ones recorded before stay.
     record_tables = set(manifest["tables"])
     if changes is not None and changes.base is not None:
-        record_tables |= set((changes.stored.system_metadata or {}).get("tables", []))
+        record_tables |= set((changes.stored.system_metadata or {}).get("tables", [])) - set(
+            changes.gone_tables
+        )
     record_tables = sorted(record_tables)
     # A manifest that keeps stored rows (``unread``) leaves rows applied that the row
     # records, which were started over for it, do not name. Recorded, they would pass for
@@ -1062,14 +1208,17 @@ async def stored_table_manifest(
     other_node_set = node_set is not None and sorted(node_set) != sorted(
         parse_node_set_names(stored.node_set)
     )
-    if other_node_set or (stored.system_metadata or {}).get(REBUILD_KEY):
+    marks = stored.system_metadata or {}
+    completed = is_item_stamped(stored, COGNIFY_PIPELINE_NAME, dataset_id)
+    # A run that moved edges and did not complete may have lost them.
+    if other_node_set or marks.get(REBUILD_KEY) or (marks.get(MOVED_LINKS_KEY) and not completed):
         return StoredManifest(source_name, None, False, settings, exists=True)
     # The hash of the manifest text, which is the record's content for a source that is
     # added as a manifest and the text derived from the file for a CSV file.
     return StoredManifest(
         source_name,
         stored.raw_content_hash,
-        is_item_stamped(stored, COGNIFY_PIPELINE_NAME, dataset_id),
+        completed,
         settings,
         raw_data_location=stored.raw_data_location,
         system_metadata=stored.system_metadata,
@@ -1324,8 +1473,9 @@ class _DocumentSync:
     seen: frozenset[UUID] = frozenset()
     revisions: dict[UUID, str] = field(default_factory=dict)
     # For a source that blanks its staged text (``BLANK_STAGED_CONTENT_ATTR``): the staged
-    # row, as (table, row id), of each document the sync added or found stored as read.
-    to_blank: dict[UUID, tuple[str, Any]] = field(default_factory=dict)
+    # row, as (table, row id, content), of each document the sync added or found stored
+    # as read.
+    to_blank: dict[UUID, tuple[str, Any, Any]] = field(default_factory=dict)
 
 
 async def _sync_document_source(
@@ -1367,12 +1517,14 @@ async def _sync_document_source(
         for table, table_keys in keys.items()
     }
     # A row whose text was blanked is no document to build: what it said is in the
-    # document stored for it, or was forgotten with it.
-    rows = [
-        row
-        for row in await read_staged_documents(staged, to_read, primary_key)
-        if row.row_data.get("content") != BLANKED_CONTENT
-    ]
+    # document stored for it, or was forgotten with it. The record is still there, so
+    # the document stored for it is not one whose row is gone.
+    rows, blanked_keys = [], set()
+    for row in await read_staged_documents(staged, to_read, primary_key):
+        if row.row_data.get("content") != BLANKED_CONTENT:
+            rows.append(row)
+        elif _external_id(row) is not None:
+            blanked_keys.add((row.table_name, _external_id(row)))
     blanks = blanks_staged_content(dlt_item)
     rendered = [_build_document_data_item(row, None, source_tag) for row in rows]
     revisions = [document_revision(item) for item in rendered]
@@ -1406,7 +1558,8 @@ async def _sync_document_source(
     stale_ids = {
         document.id
         for (table, key), documents in stored.items()
-        if _replaced_or_gone(keys[table], table, key, read_keys)
+        if (table, key) not in blanked_keys
+        and _replaced_or_gone(keys[table], table, key, read_keys)
         for document in documents
         if document.id not in fresh_ids
     }
@@ -1425,7 +1578,11 @@ async def _sync_document_source(
         seen=frozenset(document.id for documents in stored.values() for document in documents),
         revisions={identity.data_id: revision for revision, identity in zip(revisions, identities)},
         to_blank={
-            identity.data_id: (row.table_name, row.row_data.get(DOCUMENT_ID_COLUMN))
+            identity.data_id: (
+                row.table_name,
+                row.row_data.get(DOCUMENT_ID_COLUMN),
+                row.row_data.get("content"),
+            )
             for row, identity in zip(rows, identities)
             if blanks and not identity.pending
         },
@@ -1499,11 +1656,11 @@ async def _settle_document_syncs(
                     # again by the next sync.
                     async with get_relational_engine().get_async_session() as session:
                         kept = await get_existing_data_ids(session, list(sync.to_blank), dataset_id)
-                    ids_by_table: dict[str, list] = defaultdict(list)
+                    rows_by_table: dict[str, list] = defaultdict(list)
                     for data_id in kept:
-                        table_name, row_id = sync.to_blank[data_id]
-                        ids_by_table[table_name].append(row_id)
-                    await blank_staged_documents(sync.staged, ids_by_table)
+                        table_name, row_id, content = sync.to_blank[data_id]
+                        rows_by_table[table_name].append((row_id, content))
+                    await blank_staged_documents(sync.staged, rows_by_table)
                 continue
             (source_tag,) = {source for source, _ in sync.scopes}
             logger.warning(

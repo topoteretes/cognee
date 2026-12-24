@@ -179,6 +179,24 @@ async def test_a_table_source_that_loads_empty_is_forgotten_when_asked(clean_env
 
 
 @pytest.mark.asyncio
+async def test_a_source_with_nested_lists_that_loads_empty_is_forgotten_when_asked(clean_env):
+    """dlt puts a row's list in a table of its own, which an empty load does not stage."""
+    dataset = "nested_emptied_ds"
+    nested = [{"id": "1", "status": "pending", "items": [{"sku": "a"}, {"sku": "b"}]}]
+    await cognee.add(_table(nested, "orders_nested"), dataset_name=dataset, **KWARGS)
+    await cognee.cognify(datasets=[dataset])
+    (record,) = await _records(dataset)
+    assert any(name.endswith("orders_nested__items") for name in record.system_metadata["tables"])
+
+    emptied = await cognee.add(
+        _table([], "orders_nested"), dataset_name=dataset, forget_empty_source=True, **KWARGS
+    )
+
+    assert emptied.dlt_cleanup == DLT_CLEANUP_COMPLETED
+    assert await _records(dataset) == []
+
+
+@pytest.mark.asyncio
 async def test_an_empty_read_of_some_tables_keeps_the_source(clean_env):
     """Zero rows in the tables read say nothing about the ones that were not."""
     dataset = "partial_ds"
