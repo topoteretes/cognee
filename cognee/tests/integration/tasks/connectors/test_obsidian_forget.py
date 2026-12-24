@@ -149,8 +149,7 @@ async def test_an_edited_note_replaces_its_old_document(clean_environment, vault
     await _sync(vault)
 
     after = await _documents()
-    assert after["obsidian:Ada.md"] != before["obsidian:Ada.md"], "the edit is a new document"
-    assert after["obsidian:Projects/Ben.md"] == before["obsidian:Projects/Ben.md"]
+    assert after == before, "an edited note keeps its document"
     assert not await _graph_has(ALPHA), "the old version must leave the graph"
     assert await _graph_has(GAMMA)
     assert await _graph_has(BRAVO), "the other note is untouched"
