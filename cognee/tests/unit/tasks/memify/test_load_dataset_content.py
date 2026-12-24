@@ -89,6 +89,7 @@ class RowTrackingGraph(Graph):
         self.held_at_read.append((read, sum(row() is not None for row in self.rows)))
 
     async def get_neighborhood(self, ids, depth=1, edge_types=None):
+        assert edge_types
         self._note_rows_still_held(edge_types[0])
         nodes, edges = await super().get_neighborhood(ids, depth=depth, edge_types=edge_types)
         nodes = [(key, Row(value)) for key, value in nodes]
@@ -105,7 +106,15 @@ class RowTrackingGraph(Graph):
 
 
 async def load(
-    monkeypatch, nodes, edges, *, dataset_id, document_ids, graph=None, documents_per_page=50
+    monkeypatch,
+    nodes,
+    edges,
+    *,
+    dataset_id,
+    document_ids,
+    graph=None,
+    documents_per_page=50,
+    published_names=None,
 ):
     """Run the task for a dataset whose data records are ``document_ids``."""
     graph = graph or Graph(nodes, edges)
@@ -115,7 +124,16 @@ async def load(
     monkeypatch.setattr(
         load_dataset_content_module,
         "get_dataset_data",
-        AsyncMock(return_value=[SimpleNamespace(id=document_id) for document_id in document_ids]),
+        AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    id=document_id,
+                    name=(published_names or {}).get(document_id),
+                    raw_data_location=None,
+                )
+                for document_id in document_ids
+            ]
+        ),
     )
     ctx = PipelineContext(dataset=SimpleNamespace(id=dataset_id))
     return await load_dataset_content_module.load_dataset_content(
@@ -150,7 +168,14 @@ async def test_graph_rows_are_reshaped_into_content_and_skip_unusable_nodes(monk
         edge("e_acme", "e_blank", "related_to", edge_text="Acme relates to nothing"),
     ]
 
-    content = await load(monkeypatch, nodes, edges, dataset_id=dataset_id, document_ids={"d1"})
+    content = await load(
+        monkeypatch,
+        nodes,
+        edges,
+        dataset_id=dataset_id,
+        document_ids={"d1"},
+        published_names={"d1": "alpha.md"},
+    )
 
     assert content.dataset_id == dataset_id
     assert content.document_by_chunk == {"c1": "d1"}
@@ -163,6 +188,40 @@ async def test_graph_rows_are_reshaped_into_content_and_skip_unusable_nodes(monk
     }
     assert content.relations == {("e_bob", "e_acme"): ("Bob works at Acme",)}
     assert content.existing_summary_texts == {"mine": "kept"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("documents_per_page", [1, 5, 50])
+async def test_renamed_document_uses_published_name_in_bucket_and_root(
+    monkeypatch, reverse, documents_per_page
+):
+    # An update keeps old chunks. A later update can write the graph before its
+    # publish fails, so even the document node may be ahead of the published row.
+    nodes = [
+        node("d1", type="TextDocument", name="unpublished.md"),
+        node("kept", type="DocumentChunk", document_id="d1", document_name="old.md"),
+        node("edited", type="DocumentChunk", document_id="d1", document_name="new name.md"),
+        node("e", type="Entity", name="Acme"),
+    ]
+    if reverse:
+        nodes.reverse()
+    content = await load(
+        monkeypatch,
+        nodes,
+        [edge("kept", "e", "contains"), edge("edited", "e", "contains")],
+        dataset_id=str(uuid4()),
+        document_ids={"d1", "empty"},
+        published_names={"d1": "  new   name.md ", "empty": "empty.md"},
+        documents_per_page=documents_per_page,
+    )
+
+    assert content.document_names == {"d1": "new name.md"}
+    assert content.document_by_chunk == {"kept": "d1", "edited": "d1"}
+    bucket, root = build_context_summaries(content)
+    assert bucket.document_id == "d1"
+    assert bucket.text.splitlines()[0] == "new name.md"
+    assert root.text.splitlines()[-1] == "Documents: new name.md"
 
 
 @pytest.mark.asyncio
@@ -210,6 +269,7 @@ async def test_a_chunk_that_names_another_datasets_document_counts_nowhere(monke
     content = await load(monkeypatch, nodes, edges, dataset_id=str(uuid4()), document_ids={"d1"})
 
     assert content.document_by_chunk == {"c1": "d1"}
+    assert content.document_name("d1") == "d1"
     assert list(content.entities) == ["e_ours"]
     assert content.relations == {}
 
@@ -318,7 +378,11 @@ def content_of_one_read(nodes, edges, dataset_id, document_ids) -> DatasetConten
     mentioned = graph_edges.chunks_by_entity
     return DatasetContent(
         dataset_id=dataset_id,
-        document_names=graph_nodes.document_names,
+        document_names={
+            attrs["document_id"]: attrs["document_name"]
+            for _, attrs in nodes
+            if attrs.get("type") == "DocumentChunk"
+        },
         document_by_chunk=graph_nodes.document_by_chunk,
         entities={
             entity_id: DatasetEntity(
@@ -352,6 +416,7 @@ async def test_pages_give_the_index_one_read_of_the_whole_graph_does(
         dataset_id=dataset_id,
         document_ids=document_ids,
         documents_per_page=documents_per_page,
+        published_names={f"d{i}": f"doc {i}.md" for i in range(len(document_ids))},
     )
     whole = content_of_one_read(nodes, edges, dataset_id, document_ids)
 
