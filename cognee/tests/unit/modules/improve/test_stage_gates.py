@@ -27,6 +27,7 @@ from cognee.modules.improve.stages import (
     FeedbackWeightsStage,
     GlobalContextIndexStage,
     PersistSessionQAStage,
+    ReviewConflictsStage,
     UpdateUserPreferencesStage,
 )
 
@@ -310,6 +311,29 @@ async def test_user_preferences_completed_carries_counts(monkeypatch):
         "edges_pruned": 1,
         "text_lines_added": 4,
     }
+
+
+# --- stage 9 ---------------------------------------------------------------
+
+
+def test_review_conflicts_skipped_on_backend_without_edge_delete():
+    caps = GraphCapabilities(
+        supports_feedback_weights=True,
+        supports_truth_state=True,
+        supports_edge_delete=False,
+    )
+    stage = ReviewConflictsStage()
+    assert stage.gate(_inputs(capabilities=caps)) == REASON_BACKEND_UNSUPPORTED
+
+
+def test_review_conflicts_gate_passes_edge_delete_backend_to_later_checks(monkeypatch):
+    # With edge deletion supported, the gate must not stop at the backend
+    # check: it proceeds to the LLM check, which is stubbed unavailable here.
+    stages_mod = importlib.import_module("cognee.modules.improve.stages")
+    monkeypatch.setattr(stages_mod, "llm_available", lambda: False)
+    from cognee.modules.improve.stages import REASON_NO_LLM_CONFIGURED
+
+    assert ReviewConflictsStage().gate(_inputs()) == REASON_NO_LLM_CONFIGURED
 
 
 # --- stage 7 ---------------------------------------------------------------

@@ -52,6 +52,15 @@ class FullAdapter(GraphDBInterface):
     async def set_node_truth_state(self, node_truth_state: dict[str, dict[str, Any]]):
         return {}
 
+    async def delete_edge_triples(self, edges):
+        return None
+
+
+@_concrete
+class EdgeDeleteOnlyAdapter(GraphDBInterface):
+    async def delete_edge_triples(self, edges):
+        return None
+
 
 @_concrete
 class ExplicitFlagAdapter(GraphDBInterface):
@@ -70,7 +79,15 @@ def test_interface_stubs_do_not_count_as_support():
     caps = probe_graph_capabilities(StubAdapter())
     assert caps.supports_feedback_weights is False
     assert caps.supports_truth_state is False
+    assert caps.supports_edge_delete is False
     assert caps.adapter == "StubAdapter"
+
+
+def test_overriding_delete_edge_triples_gives_edge_delete():
+    caps = probe_graph_capabilities(EdgeDeleteOnlyAdapter())
+    assert caps.supports_edge_delete is True
+    assert caps.supports_feedback_weights is False
+    assert caps.supports_truth_state is False
 
 
 def test_overriding_both_feedback_setters_gives_feedback_weights():
@@ -88,6 +105,7 @@ def test_full_adapter_supports_everything():
     assert caps == GraphCapabilities(
         supports_feedback_weights=True,
         supports_truth_state=True,
+        supports_edge_delete=True,
         adapter="FullAdapter",
     )
 
@@ -118,6 +136,7 @@ def test_ladybug_adapter_reports_feedback_weights_and_truth_state():
     caps = probe_graph_capabilities(engine)
     assert caps.supports_feedback_weights is True
     assert caps.supports_truth_state is True
+    assert caps.supports_edge_delete is True
 
 
 def test_neo4j_adapter_reports_feedback_weights_but_no_truth_state():

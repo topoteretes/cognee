@@ -663,6 +663,12 @@ class ReviewConflictsStage(BaseStage):
     def gate(self, inputs: ImproveRunInputs) -> str | None:
         if not inputs.review_conflicts:
             return REASON_TURNED_OFF
+        # Writing a review deletes the superseded value/citation edges;
+        # on adapters without delete_edge_triples every review that finds
+        # a conflict fails after the LLM review has already run. Skip
+        # the stage up front instead of burning the review each run.
+        if not inputs.capabilities.supports_edge_delete:
+            return REASON_BACKEND_UNSUPPORTED
         if not llm_available():
             return REASON_NO_LLM_CONFIGURED
         from cognee.modules.provenance.edge_evidence.config import get_provenance_config
