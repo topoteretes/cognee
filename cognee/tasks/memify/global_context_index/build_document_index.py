@@ -27,11 +27,13 @@ from cognee.modules.graph.utils.entity_scoring import compute_idf_from_counts
 from cognee.modules.pipelines.models import PipelineContext
 from cognee.modules.pipelines.tasks.task import task_summary
 from cognee.modules.search.dataset_routing import sync_dataset_routes
+from cognee.shared.logging_utils import get_logger
 from cognee.tasks.summarization.models import GlobalContextSummary
 
 from .constants import (
     DOCUMENT_BUCKET_MAX_ENTITIES,
     DOCUMENT_BUCKET_MAX_RELATIONS,
+    GLOBAL_CONTEXT_SUMMARY_COLLECTION,
     ROOT_MAX_DOCUMENTS,
     ROOT_MAX_ENTITIES,
     ROOT_MAX_TYPES,
@@ -42,10 +44,13 @@ from .ids import create_document_bucket_id, create_root_summary_id
 from .models import DatasetContent
 from .persist import (
     delete_context_index_nodes,
+    embedded_context_ids,
     persist_context_index_edges,
     persist_context_summaries,
     safe_delete_context_vectors,
 )
+
+logger = get_logger("global_context_index")
 
 _RankedEntities = list[tuple[str, float]]
 
@@ -55,6 +60,7 @@ async def build_document_index(
     data: Any,
     ctx: PipelineContext | None = None,
     link_documents: bool = True,
+    rows_per_write: int | None = None,
 ) -> list[GlobalContextSummary]:
     """Memify enrichment task: write the computed index, drop everything else.
 
@@ -62,6 +68,8 @@ async def build_document_index(
     document. Nothing reads it -- ``document_id`` on the bucket already carries
     the link -- so it is there to keep the graph connected when it is looked at.
     Turning it off only stops new writes; edges already in the graph stay.
+    ``rows_per_write`` is how many index nodes one write holds, and how many routing
+    rows one step of the mirror; left out, it is ``IMPROVE_INDEX_ROWS_PER_WRITE``.
     """
     if not isinstance(data, DatasetContent):
         raise TypeError("build_document_index expected a DatasetContent.")
@@ -76,10 +84,28 @@ async def build_document_index(
         [node_id for node_id in data.existing_summary_texts if node_id not in desired],
     )
 
+    # A node whose text is current but has no vector, left by a run stopped
+    # between the node write and its embedding, is written again: compared by
+    # text alone it would stay unembedded, unreachable by vector search, and the
+    # routing mirror below, which copies its vector, would fail on every run.
+    # Only a stored node can be in that state, so the store is asked about
+    # those alone: a first build, which has none, asks nothing. One whose text
+    # has changed since is written anyway and is asked about for its edges.
+    stored = [node_id for node_id in desired if node_id in data.existing_summary_texts]
+    embedded = await embedded_context_ids(unified_engine.vector, stored)
+    unembedded = {node_id for node_id in stored if node_id not in embedded}
+    if unembedded:
+        logger.warning(
+            "Global context index of dataset %s: %d node(s) have no vector in %s; "
+            "embedding them again.",
+            data.dataset_id,
+            len(unembedded),
+            GLOBAL_CONTEXT_SUMMARY_COLLECTION,
+        )
     changed = [
         summary
         for node_id, summary in desired.items()
-        if data.existing_summary_texts.get(node_id) != summary.text
+        if data.existing_summary_texts.get(node_id) != summary.text or node_id in unembedded
     ]
     # A changed summary keeps its id (derived from the dataset and document, not
     # the text), and the vector stores keep a conflicting row's stored vector
@@ -89,12 +115,13 @@ async def build_document_index(
         unified_engine.vector,
         [str(summary.id) for summary in changed if str(summary.id) in data.existing_summary_texts],
     )
-    await persist_context_summaries(changed, ctx)
-    # The routing collection mirrors this index and reconciles against the full
-    # desired set, not the diff, so a row it is missing is written too. Its rows
-    # copy the vectors just written to this dataset's store.
-    await sync_dataset_routes(data.dataset_id, list(desired.values()), unified_engine.vector)
-    changed_buckets = [summary for summary in changed if not summary.is_root]
+    await persist_context_summaries(changed, ctx, rows_per_write)
+    buckets = [summary for summary in desired.values() if not summary.is_root]
+    # The edges are written after the nodes and their vectors, so the run that
+    # left a node without a vector wrote no edge at all: every bucket is linked
+    # again then, not only the ones written now.
+    linked = buckets if unembedded else [summary for summary in changed if not summary.is_root]
+    linked_ids = {summary.id for summary in linked}
     # A root the graph lacked took every surviving bucket's summarized_in edge
     # with it (a document deletion drops the root), so its rebuild links every
     # bucket to it again, not only the ones whose text changed.
@@ -102,18 +129,19 @@ async def build_document_index(
         data.existing_summary_texts
     )
     await _persist_bucket_edges(
-        changed_buckets,
+        linked,
         data.dataset_id,
         unified_engine,
         link_documents=link_documents,
-        relink=[
-            summary
-            for summary in desired.values()
-            if not summary.is_root and summary not in changed_buckets
-        ]
+        relink=[summary for summary in buckets if summary.id not in linked_ids]
         if root_was_missing
         else [],
         ctx=ctx,
+    )
+    # Sync last. A retry reconciles every routing row, but it skips the edges
+    # of unchanged buckets that already have vectors.
+    await sync_dataset_routes(
+        data.dataset_id, list(desired.values()), unified_engine.vector, rows_per_write
     )
     return changed
 
@@ -137,8 +165,10 @@ async def _persist_bucket_edges(
 
     The root id derives from the dataset id alone, so it never changes and an
     unchanged bucket's edges stay correct. The cost is that a run that crashes
-    between the node write and here leaves those buckets unlinked until their
-    text changes again; they are reached by vector search, not by traversal.
+    after every vector is written and before it gets here leaves those buckets
+    unlinked until their text changes again; they are reached by vector search,
+    not by traversal. A run that left a node without a vector is noticed by the
+    next build, which links every bucket again.
     """
     if not buckets and not relink:
         return

@@ -15,7 +15,7 @@ from typing import Any
 from uuid import UUID
 
 from .capabilities import GraphCapabilities
-from .config import ImproveConfig
+from .config import GlobalContextIndexConfig, ImproveConfig
 from .constants import DEFAULT_FEEDBACK_ALPHA
 
 
@@ -31,6 +31,9 @@ class ImproveRunInputs:
     improve_operation_id: UUID | None = None
     feedback_alpha: float = DEFAULT_FEEDBACK_ALPHA
     build_global_context_index: bool = False
+    # The call's improve(global_context_index_config=...), validated. A key it
+    # leaves out takes its IMPROVE_INDEX_* setting when the build reaches that step.
+    global_context_index_config: GlobalContextIndexConfig = field(default_factory=dict)
     build_truth_subspace: bool = False
     review_conflicts: bool = True
     # How many conflict review batches are in flight at once.
