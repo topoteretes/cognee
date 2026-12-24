@@ -18,6 +18,8 @@ from .supported_databases import supported_databases
 
 logger = get_logger("VectorEngine")
 
+_BUILTIN_PROVIDERS = ("LanceDB", "PGVector", "Turso")
+
 
 def _get_create_vector_engine_optional_defaults() -> dict:
     """Return default values for optional create_vector_engine parameters."""
@@ -147,22 +149,26 @@ def _create_vector_engine(
 
         An instance of the corresponding database adapter class for the specified provider.
     """
-    location_check_provider = (
-        vector_db_provider
-        if vector_db_provider in supported_databases
-        else vector_db_provider.lower()
-    )
-    ensure_database_location_allowed(location_check_provider, vector_db_url)
+    is_registered = vector_db_provider in supported_databases
+    provider = vector_db_provider if is_registered else vector_db_provider.lower()
+    if not is_registered and provider not in map(str.lower, _BUILTIN_PROVIDERS):
+        supported = ", ".join((*supported_databases, *_BUILTIN_PROVIDERS))
+        raise OSError(
+            f"Unsupported vector database provider: {vector_db_provider}. "
+            f"Supported providers are: {supported}. "
+            "Other providers are community adapters that must be installed and registered first: https://github.com/topoteretes/cognee-community"
+        )
 
+    ensure_database_location_allowed(provider, vector_db_url)
     embedding_engine = EmbeddingGateway(get_embedding_engine())
     require_collection_lengths_apply(
         vector_db_provider,
-        in_tree=vector_db_provider not in supported_databases,
+        in_tree=not is_registered,
         # Asked only when the setting names a collection.
         model_length=lambda: embedding_engine.get_vector_size(),
     )
 
-    if vector_db_provider in supported_databases:
+    if is_registered:
         adapter = supported_databases[vector_db_provider]
 
         # Forward the connection details the wrapper already accepts so registered
@@ -180,7 +186,7 @@ def _create_vector_engine(
             vector_db_password=vector_db_password,
         )
 
-    if vector_db_provider.lower() == "pgvector":
+    if provider == "pgvector":
         from cognee.context_global_variables import backend_access_control_enabled
 
         if backend_access_control_enabled():
@@ -256,7 +262,7 @@ def _create_vector_engine(
             schema=vector_db_schema,
         )
 
-    elif vector_db_provider.lower() == "lancedb":
+    elif provider == "lancedb":
         from .lancedb.LanceDBAdapter import LanceDBAdapter
 
         if vector_db_subprocess_enabled:
@@ -272,7 +278,7 @@ def _create_vector_engine(
             embedding_engine=embedding_engine,
         )
 
-    elif vector_db_provider.lower() == "turso":
+    elif provider == "turso":
         from cognee.infrastructure.databases.turso import require_turso
 
         # Probe the driver itself: the adapter module imports it lazily, so
@@ -286,13 +292,6 @@ def _create_vector_engine(
             api_key=vector_db_key,
             embedding_engine=embedding_engine,
             database_name=vector_db_name,
-        )
-
-    else:
-        raise OSError(
-            f"Unsupported vector database provider: {vector_db_provider}. "
-            f"Supported providers are: {', '.join(list(supported_databases.keys()) + ['LanceDB', 'PGVector', 'Turso'])}. "
-            "Other providers are community adapters that must be installed and registered first: https://github.com/topoteretes/cognee-community"
         )
 
 
