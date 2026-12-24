@@ -2000,6 +2000,9 @@ class Neo4jAdapter(GraphDBInterface):
 
         Returns all nodes and edges within `depth` hops of any seed node,
         in the same format as get_graph_data().
+
+        Every node looked up by id carries the base label: the id index is on
+        that label, and a match without it scans every node of the graph.
         """
         import time
 
@@ -2013,14 +2016,14 @@ class Neo4jAdapter(GraphDBInterface):
             # Collect all node IDs within depth hops, then fetch nodes and edges
             if edge_types:
                 path_query = f"""
-                MATCH path = (seed)-[*1..{depth}]-(neighbor)
+                MATCH path = (seed:`{BASE_LABEL}`)-[*1..{depth}]-(neighbor)
                 WHERE seed.id IN $node_ids
                   AND ALL(r IN relationships(path) WHERE TYPE(r) IN $edge_types)
                 RETURN DISTINCT neighbor.id AS nid
                 """
             else:
                 path_query = f"""
-                MATCH (seed)-[*1..{depth}]-(neighbor)
+                MATCH (seed:`{BASE_LABEL}`)-[*1..{depth}]-(neighbor)
                 WHERE seed.id IN $node_ids
                 RETURN DISTINCT neighbor.id AS nid
                 """
@@ -2035,8 +2038,8 @@ class Neo4jAdapter(GraphDBInterface):
             all_ids = list(set(node_ids) | set(neighbor_ids))
 
             # Step 2: Fetch all nodes
-            nodes_query = """
-            MATCH (n)
+            nodes_query = f"""
+            MATCH (n:`{BASE_LABEL}`)
             WHERE n.id IN $ids
             RETURN n.id AS id, properties(n) AS properties
             """
@@ -2047,8 +2050,8 @@ class Neo4jAdapter(GraphDBInterface):
                 nodes.append((properties["id"], properties))
 
             # Step 3: Fetch all edges between collected nodes
-            edges_query = """
-            MATCH (n)-[r]->(m)
+            edges_query = f"""
+            MATCH (n:`{BASE_LABEL}`)-[r]->(m:`{BASE_LABEL}`)
             WHERE n.id IN $ids AND m.id IN $ids
             RETURN properties(r) AS properties, TYPE(r) AS type
             """

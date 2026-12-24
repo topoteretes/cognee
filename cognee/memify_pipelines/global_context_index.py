@@ -2,6 +2,10 @@ from typing import Literal
 from uuid import UUID
 
 from cognee.modules.data.constants import DEFAULT_DATASET_NAME
+from cognee.modules.improve.config import (
+    GlobalContextIndexConfig,
+    validate_global_context_index_config,
+)
 from cognee.modules.memify import run_memify_tasks
 from cognee.modules.pipelines.tasks.task import Task
 from cognee.modules.users.models import User
@@ -24,14 +28,17 @@ def get_global_context_index_memify_tasks(
     rebuild: bool = False,
     bucketing_strategy: BucketingStrategyName = "vector",
     min_overlap: float = 0.05,
+    config: GlobalContextIndexConfig | None = None,
 ):
     """
     Build the task pair for the explicit global context index pipeline.
 
     ``method="from_entities"`` is the default: one deterministic bucket per
     document plus one root, built by counting entities, with no LLM call.
-    ``link_documents`` also applies only to it; every clustering argument below
-    applies only to ``method="llm"``.
+    ``link_documents`` and ``config`` also apply only to it; every clustering
+    argument below applies only to ``method="llm"``. ``config`` sets how many
+    documents one read covers and how many rows one write holds; a key it leaves
+    out takes its ``IMPROVE_INDEX_*`` setting.
 
     ``bucketing_strategy="vector"`` is the default and uses
     ``placement_distance_threshold`` for level-0 and upper-level placement.
@@ -40,10 +47,24 @@ def get_global_context_index_memify_tasks(
     above 0. Switching between vector-built and graph-built indexes requires
     ``rebuild=True``.
     """
+    options = validate_global_context_index_config(config)
     if method == "from_entities":
         return (
-            [Task(load_dataset_content, needs_llm=False)],
-            [Task(build_document_index, needs_llm=False, link_documents=link_documents)],
+            [
+                Task(
+                    load_dataset_content,
+                    needs_llm=False,
+                    documents_per_page=options.get("documents_per_page"),
+                )
+            ],
+            [
+                Task(
+                    build_document_index,
+                    needs_llm=False,
+                    link_documents=link_documents,
+                    rows_per_write=options.get("rows_per_write"),
+                )
+            ],
         )
     if method != "llm":
         raise ValueError('method must be "from_entities" or "llm".')
@@ -74,6 +95,7 @@ async def global_context_index_pipeline(
     rebuild: bool = False,
     bucketing_strategy: BucketingStrategyName = "vector",
     min_overlap: float = 0.05,
+    config: GlobalContextIndexConfig | None = None,
 ):
     """
     Build or update the global context index for a dataset.
@@ -84,7 +106,8 @@ async def global_context_index_pipeline(
     the ``summarizes`` edge from each bucket to its document, which nothing
     reads; the bucket's ``document_id`` carries the same link. Switching back needs ``rebuild=True``: the
     ``llm`` path extends the buckets it finds, and document buckets are not its
-    shape.
+    shape. ``config`` (``GlobalContextIndexConfig``) sets how much one step of the
+    ``from_entities`` build reads and writes; the index stored is the same.
 
     Under ``method="llm"``, vector bucketing is the default. Graph bucketing is
     experimental and only applies to level-0 buckets; upper levels remain
@@ -99,6 +122,7 @@ async def global_context_index_pipeline(
         rebuild=rebuild,
         bucketing_strategy=bucketing_strategy,
         min_overlap=min_overlap,
+        config=config,
     )
 
     return await run_memify_tasks(
