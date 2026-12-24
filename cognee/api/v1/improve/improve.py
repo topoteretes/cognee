@@ -373,6 +373,9 @@ async def improve(
     kwargs["global_context_index_config"] = validate_global_context_index_config(
         kwargs.get("global_context_index_config")
     )
+    kwargs["review_conflicts_config"] = validate_review_conflicts_config(
+        kwargs.get("review_conflicts_config")
+    )
     session_ids = [s for s in map(normalize_session_id, session_ids or []) if s]
 
     # The remote path forwards the raw values: a server applies its own env.
@@ -614,10 +617,8 @@ async def _resolve_inputs(
         global_context_index_config=overrides.get("global_context_index_config", {}),
         build_truth_subspace=build_truth_subspace,
         review_conflicts=review_conflicts,
-        # An unknown key or a value below 1 fails here, before the lock or any stage.
-        review_conflicts_config=validate_review_conflicts_config(
-            overrides.get("review_conflicts_config")
-        ),
+        # Validated by improve() before it did anything else.
+        review_conflicts_config=overrides.get("review_conflicts_config", {}),
         checkout=checkout,
         legacy_memify=legacy_memify,
     )

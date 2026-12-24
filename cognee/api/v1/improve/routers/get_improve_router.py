@@ -57,7 +57,13 @@ class ImprovePayloadDTO(InDTO):
     # How much conflict review reads and runs at once. A key left out, or the
     # whole object, means the server's IMPROVE_REVIEW_* setting applies.
     review_conflicts_config: ReviewConflictsConfig | None = Field(
-        default=None, examples=[{"evidence_rows_per_batch": 1000, "concurrent_batches": 1}]
+        default=None,
+        examples=[{"evidence_rows_per_batch": 1000, "concurrent_batches": 1}],
+        description=(
+            "How much conflict review reads and runs at once. The keys inside are snake_case, "
+            "'evidence_rows_per_batch' and 'concurrent_batches', as in the SDK; each an "
+            "integer of at least 1."
+        ),
     )
     # Session IDs to bridge into the permanent graph. Without them the
     # session-kind stages (feedback weights, Q&A / trace persistence,
@@ -126,7 +132,8 @@ def get_improve_router() -> APIRouter:
           (`IMPROVE_REVIEW_EVIDENCE_ROWS_PER_BATCH`, default 1000).
           `concurrent_batches`: batches in flight at once; their LLM calls wait together
           and the stored result is the same (`IMPROVE_REVIEW_CONCURRENT_BATCHES`,
-          default 1). A key left out takes the server's setting.
+          default 1). A key left out takes the server's setting. The keys inside the
+          object are snake_case, also when the body is camelCase.
         - **sessionIds** (Optional[List[str]]): Session identifiers whose cached memory
           is bridged into the permanent graph.
         - **distillation_mode** (Optional[str]): Choose `coding` or `default` for this run.

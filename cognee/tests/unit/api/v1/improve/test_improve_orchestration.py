@@ -690,6 +690,29 @@ async def test_review_conflicts_config_reaches_the_stages_validated(harness):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("remote", [False, True])
+async def test_a_bad_review_config_is_refused_before_anything_is_sent_or_written(
+    harness, monkeypatch, remote
+):
+    from unittest.mock import AsyncMock
+
+    client = type("Client", (), {})()
+    client.improve = AsyncMock()
+    if remote:
+        monkeypatch.setattr(harness.improve_mod, "get_remote_client", lambda: client)
+
+    with pytest.raises(ValueError):
+        await harness.improve(dataset="new_name", review_conflicts_config={"concurrent_batches": 0})
+
+    # The name was never resolved, so no dataset was created for it, the database was not
+    # migrated, no improve was recorded as failed and nothing went to a remote server.
+    assert harness.resolve_calls == []
+    harness.improve_mod.run_migrations_and_block.assert_not_awaited()
+    client.improve.assert_not_awaited()
+    assert (harness.operations, harness.telemetry) == ([], [])
+
+
+@pytest.mark.asyncio
 async def test_deprecated_custom_tasks_run_last_and_fill_memify_run(harness, monkeypatch):
     """Deprecated for one release (SDK-1115): custom tasks still run, after the
     stages, scoped by node_name / data, and their raw return is memify_run."""
