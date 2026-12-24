@@ -162,14 +162,19 @@ class StoredConflicts:
     ) -> dict[str, dict]:
         """Every conflict about or valued at one of these entities, and those of ``repair_ids``.
 
-        A conflict to drop touches no entity of the run, but the writer needs its stored node.
+        Only the batch removing a deleted subject's conflict needs its stored node.
+        Earlier batches touching its values must not show it in a prompt.
         """
+        excluded = set(self.ids_to_drop).difference(repair_ids)
         return {
             conflict_id: conflict
             for conflict_id, conflict in self.by_id.items()
-            if conflict_id in repair_ids
-            or str(conflict["about_id"]) in entity_ids
-            or any(value in entity_ids for value in conflict["values"])
+            if conflict_id not in excluded
+            and (
+                conflict_id in repair_ids
+                or str(conflict["about_id"]) in entity_ids
+                or any(value in entity_ids for value in conflict["values"])
+            )
         }
 
 
