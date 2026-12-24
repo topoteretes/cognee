@@ -11,13 +11,14 @@ their names and descriptions are shown in the catalog; the LLM calls the
 load_skill tool to fetch a body on demand (progressive disclosure).
 """
 
+import json
 import time
 from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from cognee.modules.engine.models import Skill, Tool
 from cognee.modules.engine.models.SkillRun import ToolCall as SkillRunToolCall
@@ -42,10 +43,47 @@ MAX_TOOL_OUTPUT_CHARS = 8_000
 
 class ToolCall(BaseModel):
     tool_name: str = Field(..., description="Name of the tool to call; must be in the manifest.")
-    arguments: dict = Field(
-        default_factory=dict,
-        description="Arguments for the tool, matching its input_schema.",
+    arguments_json: str = Field(
+        default="{}",
+        description=(
+            "JSON-encoded object of arguments for the tool, matching its input_schema "
+            '(e.g. \'{"query": "example"}\').'
+        ),
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_arguments(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "arguments_json" not in data and "arguments" in data:
+            data = dict(data)
+            raw_args = data.pop("arguments")
+            if raw_args is None:
+                data["arguments_json"] = "{}"
+            elif isinstance(raw_args, str):
+                data["arguments_json"] = raw_args
+            elif isinstance(raw_args, dict):
+                data["arguments_json"] = json.dumps(raw_args)
+            else:
+                raise ValueError("ToolCall.arguments must be a dict or JSON object string.")
+        return data
+
+    @field_validator("arguments_json")
+    @classmethod
+    def _validate_arguments_json(cls, value: str) -> str:
+        if not value or not value.strip():
+            return "{}"
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"arguments_json must be valid JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("arguments_json must decode to a JSON object.")
+        return value
+
+    @property
+    def arguments(self) -> dict[str, Any]:
+        """Parsed tool arguments dictionary decoded from ``arguments_json``."""
+        return json.loads(self.arguments_json)
 
 
 class AgentStep(BaseModel):
