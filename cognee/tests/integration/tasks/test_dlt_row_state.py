@@ -4,7 +4,8 @@ A table source (a database, a CSV file) is staged whole on every sync, and every
 row was read, hashed and written into the manifest, whatever had changed. The rows cognee
 applied are now recorded next to the staged ones (``dlt_row_state``), the comparison runs
 in the staging database, and the manifest of a changed source shows the changed rows, the
-unchanged rows linked with them and the nodes to delete.
+nodes to delete. A changed row's targets are found by key among the applied rows, and
+the edges unchanged rows had to it are read from the graph and written again.
 
 Real add + cognify against local stores, on SQLite and on PostgreSQL staging. The DLT route
 is LLM-free, and the embedder is replaced by one that records what it is asked to embed.
@@ -75,13 +76,13 @@ async def test_a_changed_source_is_read_and_recorded_by_its_changes(embedded, tm
     source.run("UPDATE orders SET status = 'shipped' WHERE id = 11")
     await source.sync()
 
-    assert sorted(rows_read) == ["customers:1", "orders:11"], (
-        "the changed row, and the row its foreign key points at"
-    )
+    assert rows_read == ["orders:11"], "the row its foreign key points at is not read"
     manifest = await _manifest()
     assert manifest["version"] == 2
-    assert sorted(row["primary_key_value"] for row in manifest["rows"]) == ["1", "11"]
-    assert manifest["removed"] == [before["orders:11"]]
+    (changed,) = manifest["rows"]
+    assert changed["primary_key_value"] == "11"
+    assert changed["replaces"] == manifest["removed"] == [before["orders:11"]]
+    assert [ref["target_node_id"] for ref in changed["fk_references"]] == [before["customers:1"]]
     assert {bare(name): table["row_count"] for name, table in manifest["tables"].items()} == {
         "customers": 2,
         "orders": 3,
@@ -128,7 +129,7 @@ async def test_a_removed_and_an_added_row(embedded, tmp_path, rows_read):
     source.run("DELETE FROM orders WHERE id = 12; INSERT INTO orders VALUES (13, 2, 'new')")
     await source.sync()
 
-    assert sorted(rows_read) == ["customers:2", "orders:13"]
+    assert rows_read == ["orders:13"]
     after = await _rows()
     assert set(after) == (set(before) - {"orders:12"}) | {"orders:13"}
     assert ("orders:13", "customers:2") in await _references()
@@ -153,10 +154,10 @@ async def test_a_changed_row_keeps_the_edges_of_the_rows_that_point_at_it(
     source.run("UPDATE customers SET name = 'Ada L.' WHERE id = 1")
     await source.sync()
 
-    assert set(rows_read) == {"customers:1", "orders:10", "orders:11"}, (
-        "the changed customer, and the orders whose edge to it is written again"
+    assert rows_read == ["customers:1"], (
+        "the orders that point at it are not read: their edges are read from the graph"
     )
-    assert len(_row_texts(embedded)) == 1, "the orders are not embedded again"
+    assert len(_row_texts(embedded)) == 1
     assert await _references() == {
         ("orders:10", "customers:1"),
         ("orders:11", "customers:1"),
@@ -317,7 +318,9 @@ async def test_composite_keys_empty_cells_and_a_key_to_a_unique_column(
     source.run("UPDATE stock SET amount = 3 WHERE warehouse = 'north' AND shelf = 2")
     await source.sync()
 
-    assert set(rows_read) == {"stock:north:2", "products:2"}
+    assert set(rows_read) == {"stock:north:2", "products:2"}, (
+        "a key to a UNIQUE column finds its row by reading it"
+    )
     after = await _rows()
     changed = {name for name in after if after[name] != before.get(name)}
     assert changed == {"stock:north:2"}
@@ -326,9 +329,7 @@ async def test_composite_keys_empty_cells_and_a_key_to_a_unique_column(
     source.run("UPDATE products SET note = NULL WHERE id = 2")
     await source.sync()
 
-    assert set(rows_read) == {"products:2", "stock:north:2"}, (
-        "an empty text is not an absent one, and the row that points at it is linked again"
-    )
+    assert rows_read == ["products:2"], "an empty text is not an absent one"
     nodes, edges = await row_level._graph()
     names = {str(node_id): bare(props.get("name")) for node_id, props in nodes}
     assert {

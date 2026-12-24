@@ -80,6 +80,7 @@ async def extract_dlt_source_edges(
         emitted_column_node_ids = ctx.extras.setdefault("dlt_emitted_column_node_ids", set())
         emitted_has_value_edges = ctx.extras.setdefault("dlt_emitted_has_value_edges", set())
         written_row_ids = ctx.extras.setdefault("dlt_written_row_ids", set())
+        edges_to_replaced_rows = ctx.extras.setdefault("dlt_edges_to_replaced_rows", {})
     else:
         # Direct invocation (unit tests, custom pipelines) without a pipeline
         # context: fresh per-call sets — batching dedup only.
@@ -88,6 +89,7 @@ async def extract_dlt_source_edges(
         emitted_column_node_ids = set()
         emitted_has_value_edges = set()
         written_row_ids = set()
+        edges_to_replaced_rows = {}
     # Group row chunks in this batch by their source document.
     source_docs = {}  # doc_id -> document
     batch_rows_by_doc: dict[str, set] = {}  # doc_id -> {row node id (str), ...}
@@ -119,6 +121,10 @@ async def extract_dlt_source_edges(
         # add_data_points has already written this batch's rows.
         batch_row_ids = batch_rows_by_doc[doc_id]
         rows_in_graph = written_row_ids | batch_row_ids
+        # The edges unchanged rows had to the rows these replace, which went with them
+        # (``purge_stale_dlt_source_artifacts``).
+        for row_node_id in batch_row_ids & set(edges_to_replaced_rows):
+            row_records.extend(edges_to_replaced_rows.pop(row_node_id))
         for row in manifest.get("rows", []):
             row_node_id = row["node_id"]
             fk_references = row.get("fk_references", [])

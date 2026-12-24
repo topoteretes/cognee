@@ -721,9 +721,9 @@ async def _build_source_manifest_item(
     setting ``dlt_temporal_columns``: every date cell).
 
     Rows read through their row state (``DltRows.changes``) make a manifest of the
-    whole source as any other rows do, or one of changes (version 2): the rows to
-    examine, which are the changed ones and the unchanged ones linked with them, and
-    the nodes to delete. Either is recorded with the row state as waiting for cognify.
+    whole source as any other rows do, or one of changes (version 2): the changed rows,
+    each with the nodes it replaces, and the nodes to delete. Either is recorded with
+    the row state as waiting for cognify.
     A source with no change keeps the manifest it has.
     """
     if not rows and getattr(getattr(rows, "changes", None), "base", None) is None:
@@ -736,10 +736,10 @@ async def _build_source_manifest_item(
 
     changes = getattr(rows, "changes", None)
     if changes is not None and changes.base is not None:
-        if not rows and not changes.removed and not changes.replaced_node_ids:
+        if not rows and not changes.removed and not changes.dropped_node_ids:
             return await _stored_manifest_item(changes.stored, source_name, dataset_name, user)
-        # The unchanged rows the changed ones are linked with resolve foreign keys with
-        # them, under the node ids applied for them.
+        # The unchanged rows a foreign key finds by a UNIQUE column take part in resolving
+        # it, under the node ids applied for them. The manifest does not show them.
         rows = [*rows, *changes.kept_rows]
 
     dlt_db_name = rows[0].dlt_db_name if rows else changes.staged.dlt_db_name
@@ -763,12 +763,25 @@ async def _build_source_manifest_item(
             if applied_id is not None:
                 node_ids[key] = UUID(applied_id)
 
-    fk_lookup: dict[tuple[str, str], UUID] = {}
+    # The unchanged rows that changed ones point at by their table's key are not read:
+    # the row records name their nodes.
+    fk_lookup: dict[tuple[str, str], UUID] = (
+        {target: UUID(node_id) for target, node_id in changes.target_node_ids.items()}
+        if changes is not None
+        else {}
+    )
     shadowed: dict[str, int] = {}
+    seen_keys: set[tuple[str, str]] = set()
+    kept = (
+        {(row.table_name, row.row_key) for row in changes.kept_rows}
+        if changes is not None
+        else set()
+    )
     for key, row in unique_rows.items():
         fk_key = (row.table_name, row.primary_key_value)
-        if fk_key in fk_lookup:
+        if fk_key in seen_keys:
             shadowed[row.table_name] = shadowed.get(row.table_name, 0) + 1
+        seen_keys.add(fk_key)
         fk_lookup[fk_key] = node_ids[key]
     for table_name, count in shadowed.items():
         logger.warning(
@@ -821,25 +834,26 @@ async def _build_source_manifest_item(
                 "dlt_db_name": row.dlt_db_name,
             }
 
-        # A row that is only pointed at has its own targets among the rows not read:
-        # they are not missing.
-        target_only = changes is not None and (row.table_name, row.row_key) in changes.target_only
-        manifest_rows.append(
-            manifest_row(
-                row,
-                node_ids[key],
-                _resolve_fk_references(
-                    row,
-                    fk_lookup,
-                    None if target_only else missing_fk_targets,
-                    key_columns,
-                    column_lookup,
-                    ambiguous_fks,
-                ),
-                column_value_columns=column_value_columns,
-                temporal_columns=temporal_columns,
-            )
+        if (row.table_name, row.row_key) in kept:
+            continue
+        record = manifest_row(
+            row,
+            node_ids[key],
+            _resolve_fk_references(
+                row, fk_lookup, missing_fk_targets, key_columns, column_lookup, ambiguous_fks
+            ),
+            column_value_columns=column_value_columns,
+            temporal_columns=temporal_columns,
         )
+        if changes is not None:
+            # The nodes the graph may hold for the row as it was: deleted, and the edges
+            # other rows had to them written again to this one.
+            replaced = changes.replaces.get((row.table_name, row.row_key), set()) - {
+                record["node_id"]
+            }
+            if replaced:
+                record["replaces"] = sorted(replaced)
+        manifest_rows.append(record)
 
     _report_missing_fk_targets(missing_fk_targets, set(key_columns))
     for src, col, ref, ref_col in sorted(ambiguous_fks):
@@ -881,7 +895,12 @@ async def _build_source_manifest_item(
             base=changes.base,
             tables=changes.tables,
             removed=sorted(
-                (changes.replaced_node_ids | {row.node_id for row in changes.removed}) - emitted_ids
+                (
+                    changes.dropped_node_ids
+                    | {row.node_id for row in changes.removed}
+                    | {node_id for row in manifest_rows for node_id in row.get("replaces", [])}
+                )
+                - emitted_ids
             ),
         )
         row_count = sum(table["row_count"] for table in changes.tables.values())
@@ -897,7 +916,6 @@ async def _build_source_manifest_item(
     if changes is not None:
         from cognee.modules.data.content_hash import compute_content_hash
 
-        kept = {(row.table_name, row.row_key) for row in changes.kept_rows}
         await changes.record(
             compute_content_hash(manifest_text),
             [
