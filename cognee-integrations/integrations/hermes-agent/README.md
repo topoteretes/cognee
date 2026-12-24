@@ -152,7 +152,7 @@ the tenant, authenticated with your API key via `X-Api-Key`.
 Type **local** at the mode prompt and paste your LLM API key when asked, or leave
 it blank to run without one (below). If the
 cognee runtime is not installed yet, the wizard offers to install it:
-`cognee==1.6.13` and its dependencies, about 1 GB from PyPI, into
+`cognee==1.6.17` and its dependencies, about 1 GB from PyPI, into
 `~/.cognee-plugin/hermes/runtime/venv`. With uv on your PATH that takes under a
 minute; without it, pip takes a few. Choosing local also clears a Cognee Cloud
 URL and key saved by an earlier remote setup.
@@ -473,17 +473,17 @@ LLM_API_KEY=sk-...
 ```
 
 Embedded mode, and the `sdk` transport (`COGNEE_TRANSPORT=sdk`), run cognee inside
-the Hermes process, so they need `cognee==1.6.13` in Hermes's own Python environment.
+the Hermes process, so they need `cognee==1.6.17` in Hermes's own Python environment.
 The plugin cannot declare it (its dependencies conflict with Hermes's, which is
 why local mode uses a private runtime), and the private runtime does not help here.
 You can install it into Hermes's venv yourself
-(`uv pip install --python <hermes venv python> cognee==1.6.13`), but this is
+(`uv pip install --python <hermes venv python> cognee==1.6.17`), but this is
 fragile: Hermes rebuilds its environment from its own lock whenever it updates or
 the enabled plugins change, which removes it, and cognee's pins may not resolve
 against your Hermes build at all. Prefer local mode unless you specifically need
 no server. With an older cognee there (such as the 1.6.5 that 1.3.x installed),
 embedded mode is unavailable, and Hermes's warning names the found version and
-the command that upgrades it (`<Hermes's python> -m pip install cognee==1.6.13`);
+the command that upgrades it (`<Hermes's python> -m pip install cognee==1.6.17`);
 `install-runtime` does not help embedded mode. Unset `COGNEE_EMBEDDED` to use
 local mode instead.
 
