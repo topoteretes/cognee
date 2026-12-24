@@ -73,15 +73,151 @@ def health_ok(url, timeout=2.0):
         return False
 
 
-def health_version(url, timeout=2.0):
-    """The cognee version a server's /health reports, "" when it reports none."""
+def _health_body(url, timeout=2.0):
+    """The JSON object a server's /health returns, {} when it returns none."""
     try:
         with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8") or "{}")
     except Exception:
-        return ""
-    version = body.get("version") if isinstance(body, dict) else ""
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def health_version(url, timeout=2.0):
+    """The cognee version a server's /health reports, "" when it reports none."""
+    version = _health_body(url, timeout=timeout).get("version")
     return str(version or "").strip()
+
+
+# Coding memory (SDK-1336). The Claude Code plugin starts the shared server in "coding
+# mode" by default, and Codex, Cursor and Antigravity when asked: the coding
+# distillation, which adds lessons only when improve runs (usually at session end)
+# and, with AUTO_FEEDBACK=false, never learns from per-turn feedback. Hermes starts
+# it that way only on an explicit COGNEE_CODING_MEMORY=true.
+_CODING_MEMORY_ON_VALUES = frozenset({"1", "true", "yes", "on"})
+_CODING_MODE_ENV = (
+    ("DISTILLATION_MODE", "coding"),
+    ("AUTO_FEEDBACK", "false"),
+    ("ACCEPT_LOCAL_FILE_PATH", "true"),
+)
+# The pidfile the Claude Code, Codex, Cursor and Antigravity plugins write for the
+# server they start, and read to learn a running server's mode (``coding_memory``).
+# Hermes writes it too, next to its own, so they see a Hermes server's mode.
+_SHARED_SERVER_PIDFILE = "server-{port}.pid"
+
+
+def write_shared_server_record(pid, port, coding_memory):
+    """Record a server Hermes started in the shared pidfile, best-effort.
+
+    The other plugins read only this file: without it they take a Hermes server
+    for one no plugin started, and cannot tell its mode. Hermes still stops
+    servers by its own pidfile (``runtime_env.write_server_pidfile``); the other
+    plugins drop this record once its process is gone.
+    """
+    try:
+        path = SHARED_PLUGIN_STATE_DIR / _SHARED_SERVER_PIDFILE.format(port=int(port))
+        record = {
+            "pid": int(pid),
+            "port": int(port),
+            "created_at": time.time(),
+            "coding_memory": bool(coding_memory),
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(record), encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def coding_memory_requested(env=None):
+    """True when ``COGNEE_CODING_MEMORY`` is 1/true/yes/on (any case) in ``env``
+    (default: the process environment). Unset or any other value: False."""
+    source = os.environ if env is None else env
+    value = str(source.get("COGNEE_CODING_MEMORY") or "").strip().lower()
+    return value in _CODING_MEMORY_ON_VALUES
+
+
+def apply_coding_mode_env(env):
+    """Put the coding-mode server settings into ``env`` when coding memory was
+    asked for; True when it was. setdefault: an explicit setting still wins."""
+    if not coding_memory_requested(env):
+        return False
+    for key, value in _CODING_MODE_ENV:
+        env.setdefault(key, value)
+    return True
+
+
+def _runs_coding_distillation(env):
+    return str(env.get("DISTILLATION_MODE") or "").strip().lower() == "coding"
+
+
+def _pidfile_coding_stamp(port):
+    """The ``coding_memory`` stamp of the live server on ``port``, from the
+    pidfile the Claude Code/Codex plugins write, then Hermes's own; None when
+    neither has a live record with a stamp."""
+    from . import runtime_env
+
+    paths = (
+        SHARED_PLUGIN_STATE_DIR / _SHARED_SERVER_PIDFILE.format(port=int(port)),
+        runtime_env._pidfile(port),
+    )
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            pid = int(record.get("pid") or 0)
+        except Exception:
+            continue
+        stamp = record.get("coding_memory")
+        if pid > 0 and isinstance(stamp, bool) and runtime_env._alive(pid):
+            return stamp
+    return None
+
+
+def server_coding_mode(port, timeout=1.5):
+    """Whether the local server on ``port`` runs coding mode, or None when unknown.
+
+    Returns ``{"coding": bool, "auto_feedback": bool | None}``. Read from the
+    ``modes`` field of ``/health`` (``distillation`` is "coding" or "default");
+    older servers omit it, and then the pidfile stamp decides, with
+    ``auto_feedback`` unknown (None).
+    """
+    modes = _health_body(f"http://127.0.0.1:{int(port)}", timeout=timeout).get("modes")
+    if isinstance(modes, dict) and isinstance(modes.get("distillation"), str):
+        auto_feedback = modes.get("auto_feedback")
+        return {
+            "coding": modes["distillation"].strip().lower() == "coding",
+            "auto_feedback": auto_feedback if isinstance(auto_feedback, bool) else None,
+        }
+    stamp = _pidfile_coding_stamp(port)
+    if stamp is None:
+        return None
+    return {"coding": stamp, "auto_feedback": None}
+
+
+def coding_server_note(port, env=None):
+    """The note for a Hermes session joining a local server another plugin
+    started in coding mode, or "" (also on any error). Never restarts the server."""
+    try:
+        if coding_memory_requested(env):
+            return ""
+        mode = server_coding_mode(port)
+        if not mode or not mode["coding"]:
+            return ""
+        feedback = "" if mode["auto_feedback"] is True else "it doesn't learn from feedback "
+        if feedback:
+            feedback += "on its answers, and "
+        return (
+            "Cognee · the shared Cognee server runs in coding mode, started by another "
+            "session, so Hermes's memory learns less while it runs: "
+            f"{feedback}it adds new lessons only when a session ends. To change that, set "
+            "COGNEE_CODING_MEMORY=false in ~/.cognee/.env, which the other plugins read "
+            "(Hermes reads it only from its own environment, and starts the server in normal "
+            "mode unless it is true there), and close every session that uses Cognee; the "
+            "next session starts the server in normal mode."
+        )
+    except Exception:
+        return ""
 
 
 class OutdatedServerError(CogneeNotInstalledError):
@@ -255,6 +391,9 @@ def _spawn(port, data_root, system_root, log_path, python=None):
         _warn_no_llm_key(env)
     env["COGNEE_AGENT_MODE"] = "true"  # server tears itself down once idle / no clients
     env["HTTP_API_PORT"] = str(port)
+    # Coding mode only on an explicit COGNEE_CODING_MEMORY=true, and before the
+    # AUTO_FEEDBACK=true default below so its AUTO_FEEDBACK=false lands.
+    apply_coding_mode_env(env)
     # The server must behave identically no matter which cognee plugin booted it,
     # so this mirrors the env the claude-code/codex/openclaw bootstraps set
     # (claude-code's apply_cognee_env). setdefault: an explicit user value wins.
@@ -319,7 +458,9 @@ def _spawn(port, data_root, system_root, log_path, python=None):
             start_new_session=True,  # detach: outlive the spawning call
         )
         # What `install-runtime` stops this server by (runtime_env.plugin_servers).
-        write_server_pidfile(proc.pid, port, python)
+        coding = _runs_coding_distillation(env)
+        write_server_pidfile(proc.pid, port, python, coding_memory=coding)
+        write_shared_server_record(proc.pid, port, coding)
         return proc
     finally:
         # The child inherited its own dup of the fd; close the parent's copy so we

@@ -106,6 +106,10 @@ def hermetic_env(request, monkeypatch, tmp_path):
     # decide whether a test's server is current.
     monkeypatch.setattr(runtime_env, "plugin_servers", lambda interpreters=None: [])
     monkeypatch.setattr(runtime_env, "_server_answering", lambda port: False)
+    # A spawned server is also recorded in the pidfile every plugin shares.
+    from cognee_integration_hermes import server_bootstrap
+
+    monkeypatch.setattr(server_bootstrap, "SHARED_PLUGIN_STATE_DIR", tmp_path / "shared")
     # The once-per-dataset recall note: its markers, and one waiting from another test.
     from cognee_integration_hermes import recall_notice
 

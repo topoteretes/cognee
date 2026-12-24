@@ -11,6 +11,25 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [1.4.4]
 
+### Added
+- **A warning when Hermes joins a server in coding mode (SDK-1336).** The Claude Code plugin
+  starts the shared local server in coding mode by default. Hermes's memory learns less on
+  such a server: it does not learn from feedback on answers when `AUTO_FEEDBACK` is off, and
+  it adds new lessons only when a session ends. When a session starts on one and Hermes did
+  not ask for it, Hermes logs one warning that says so and how to change it:
+  `COGNEE_CODING_MEMORY=false` in `~/.cognee/.env`, which the other plugins read and Hermes
+  does not. The mode comes from the `modes` field of `/health`, or from the pidfile on a
+  server that does not report it. Hermes never restarts or stops the server for this.
+- **`COGNEE_CODING_MEMORY=true` starts the local server in coding mode.** Set in Hermes's own
+  environment, it gives the server that Hermes starts `DISTILLATION_MODE=coding`,
+  `AUTO_FEEDBACK=false` and `ACCEPT_LOCAL_FILE_PATH=true`, as in the other plugins. A setting
+  of your own for any of these still wins. With the last one, every client that can log in to
+  the server can have it read any file you can read. Unset or any other value starts the
+  server in normal mode, as before.
+- **The other plugins see the mode of a server Hermes started.** Hermes also records it in
+  `~/.cognee-plugin/server-<port>.pid`, with `coding_memory`, next to its own pidfile. Without
+  it they took the server for one that no plugin started.
+
 ### Changed
 - **A shorter README opening (SDK-2157).** The README starts with what the plugin does
   in plain text, which the Hermes marketplace shows (it drops the HTML header), and
@@ -22,15 +41,22 @@ project adheres to [Semantic Versioning](https://semver.org/).
   [topoteretes/cognee](https://github.com/topoteretes/cognee); earlier history is in
   `integrations/hermes-agent` of topoteretes/cognee-integrations. The PyPI package name,
   the entry points and `cognee-hermes-install` are unchanged.
-- **Local mode installs cognee 1.6.13** (was 1.6.6, SDK-2152). A runtime installed for 1.6.6
+- **Local mode installs cognee 1.6.18** (was 1.6.6, SDK-2152). A runtime installed for 1.6.6
   keeps local mode off until `hermes cognee install-runtime` upgrades it, and
-  `hermes cognee status` shows it as outdated. Embedded mode now needs cognee 1.6.13 or newer
-  in Hermes's own environment. Without an LLM key, cognee 1.6.13 embeds with
+  `hermes cognee status` shows it as outdated. Embedded mode now needs cognee 1.6.18 or newer
+  in Hermes's own environment. Without an LLM key, cognee now embeds with
   `perplexity-ai/pplx-embed-v1-0.6b` (about 710 MB, downloaded on first use) instead of
   bge-small (67 MB), and re-embeds the datasets bge-small built once, when the server starts
   (see the README's keyless section).
-- **`hermes cognee index-repo` needs two server settings on cognee 1.6.13.** Left unset, cognee
-  1.6.13 refuses a local repository path (HTTP 400) unless the server runs with
+- **Update every cognee plugin on the machine together.** Local mode shares the `~/.cognee`
+  database with the Claude Code, Codex, Cursor, Antigravity and OpenClaw plugins. Once cognee
+  1.6.17 has migrated it, an older cognee cannot start on it (Alembic reports
+  `Can't locate revision`).
+- **Long texts are split into smaller chunks.** With `chunk_size` unset, cognee
+  splits what `cognee_remember` stores at 2048 tokens since 1.6.17 (4096 before), so a longer
+  text can take more LLM calls. Set `chunk_size` (`COGNEE_CHUNK_SIZE`) to 4096 for the earlier size.
+- **`hermes cognee index-repo` needs two server settings from cognee 1.6.13 on.** Left unset, cognee
+  refuses a local repository path (HTTP 400) unless the server runs with
   `ACCEPT_LOCAL_FILE_PATH=true`, and a git URL (HTTP 403) unless it runs with
   `ALLOW_HTTP_REQUESTS=true`; 1.6.6 allowed both. Like the other cognee plugins, this one sets
   neither on the local server it starts: with them, any client of that server can make it read

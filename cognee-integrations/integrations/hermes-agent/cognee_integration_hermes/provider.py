@@ -69,6 +69,7 @@ from .schemas import (
 )
 from .server_bootstrap import (
     ServerStillStartingError,
+    coding_server_note,
     default_server_log_path,
     ensure_local_server,
     wait_for_server,
@@ -378,6 +379,9 @@ class CogneeMemoryProvider(MemoryProvider):
         self._starting = False
         self._start_error = ""
         self._remote_mode = False
+        # The port of the local server this session runs against; 0 in remote
+        # and embedded mode (the coding-mode note is for the local server only).
+        self._local_port = 0
         # Set once a detached worker has taken this session's improve-then-
         # unregister; from then on this process must not touch either.
         self._close_handed_off = False
@@ -727,6 +731,7 @@ class CogneeMemoryProvider(MemoryProvider):
         # risk this PR removes; falling back from remote to local would mask config
         # errors and silently diverge data. Embedded is reachable only on purpose
         # (COGNEE_EMBEDDED=true).
+        self._local_port = 0
         if service_url:
             try:
                 api_key = str(self._config.get("api_key") or "")
@@ -749,8 +754,9 @@ class CogneeMemoryProvider(MemoryProvider):
                 boot_timeout = float(
                     self._config.get("server_boot_timeout", DEFAULT_SERVER_BOOT_TIMEOUT)
                 )
+                self._local_port = int(self._config.get("local_port") or DEFAULT_LOCAL_PORT)
                 local_url = ensure_local_server(
-                    int(self._config.get("local_port") or DEFAULT_LOCAL_PORT),
+                    self._local_port,
                     data_root=data_root,
                     system_root=system_root,
                     boot_timeout=boot_timeout,
@@ -807,6 +813,21 @@ class CogneeMemoryProvider(MemoryProvider):
             # Writes an earlier run could not deliver; replayed off the startup path.
             self._replay_in_background()
         self._queue_recall_notice()
+        self._warn_coding_server()
+
+    def _warn_coding_server(self) -> None:
+        """Warn once per session start when the shared local server runs in coding
+        mode that Hermes did not ask for (server_bootstrap.coding_server_note).
+        Never restarts the server; any error shows nothing."""
+        try:
+            port = getattr(self, "_local_port", 0)
+            if not port:
+                return
+            note = coding_server_note(port)
+            if note:
+                logger.warning("%s", note)
+        except Exception:
+            pass
 
     def _queue_recall_notice(self) -> None:
         """Hold the once-per-dataset note for this session's first reply: recall
