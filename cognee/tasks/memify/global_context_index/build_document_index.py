@@ -113,10 +113,6 @@ async def build_document_index(
         [str(summary.id) for summary in changed if str(summary.id) in data.existing_summary_texts],
     )
     await persist_context_summaries(changed, ctx)
-    # The routing collection mirrors this index and reconciles against the full
-    # desired set, not the diff, so a row it is missing is written too. Its rows
-    # copy the vectors just written to this dataset's store.
-    await sync_dataset_routes(data.dataset_id, list(desired.values()), unified_engine.vector)
     buckets = [summary for summary in desired.values() if not summary.is_root]
     # The edges are written after the nodes and their vectors, so the run that
     # left a node without a vector wrote no edge at all: every bucket is linked
@@ -139,6 +135,9 @@ async def build_document_index(
         else [],
         ctx=ctx,
     )
+    # Sync last. A retry reconciles every routing row, but it skips the edges
+    # of unchanged buckets that already have vectors.
+    await sync_dataset_routes(data.dataset_id, list(desired.values()), unified_engine.vector)
     return changed
 
 
