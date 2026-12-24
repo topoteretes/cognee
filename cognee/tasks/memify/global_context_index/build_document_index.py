@@ -85,12 +85,12 @@ async def build_document_index(
     # between the node write and its embedding, is written again: compared by
     # text alone it would stay unembedded, unreachable by vector search, and the
     # routing mirror below, which copies its vector, would fail on every run.
-    embedded = await embedded_context_ids(unified_engine.vector, list(desired))
-    unembedded = [
-        node_id
-        for node_id, summary in desired.items()
-        if node_id not in embedded and data.existing_summary_texts.get(node_id) == summary.text
-    ]
+    # Only a stored node can be in that state, so the store is asked about
+    # those alone: a first build, which has none, asks nothing. One whose text
+    # has changed since is written anyway and is asked about for its edges.
+    stored = [node_id for node_id in desired if node_id in data.existing_summary_texts]
+    embedded = await embedded_context_ids(unified_engine.vector, stored)
+    unembedded = {node_id for node_id in stored if node_id not in embedded}
     if unembedded:
         logger.warning(
             "Global context index of dataset %s: %d node(s) have no vector in %s; "
@@ -102,7 +102,7 @@ async def build_document_index(
     changed = [
         summary
         for node_id, summary in desired.items()
-        if data.existing_summary_texts.get(node_id) != summary.text or node_id not in embedded
+        if data.existing_summary_texts.get(node_id) != summary.text or node_id in unembedded
     ]
     # A changed summary keeps its id (derived from the dataset and document, not
     # the text), and the vector stores keep a conflicting row's stored vector
@@ -117,7 +117,12 @@ async def build_document_index(
     # desired set, not the diff, so a row it is missing is written too. Its rows
     # copy the vectors just written to this dataset's store.
     await sync_dataset_routes(data.dataset_id, list(desired.values()), unified_engine.vector)
-    changed_buckets = [summary for summary in changed if not summary.is_root]
+    buckets = [summary for summary in desired.values() if not summary.is_root]
+    # The edges are written after the nodes and their vectors, so the run that
+    # left a node without a vector wrote no edge at all: every bucket is linked
+    # again then, not only the ones written now.
+    linked = buckets if unembedded else [summary for summary in changed if not summary.is_root]
+    linked_ids = {summary.id for summary in linked}
     # A root the graph lacked took every surviving bucket's summarized_in edge
     # with it (a document deletion drops the root), so its rebuild links every
     # bucket to it again, not only the ones whose text changed.
@@ -125,15 +130,11 @@ async def build_document_index(
         data.existing_summary_texts
     )
     await _persist_bucket_edges(
-        changed_buckets,
+        linked,
         data.dataset_id,
         unified_engine,
         link_documents=link_documents,
-        relink=[
-            summary
-            for summary in desired.values()
-            if not summary.is_root and summary not in changed_buckets
-        ]
+        relink=[summary for summary in buckets if summary.id not in linked_ids]
         if root_was_missing
         else [],
         ctx=ctx,
@@ -160,8 +161,10 @@ async def _persist_bucket_edges(
 
     The root id derives from the dataset id alone, so it never changes and an
     unchanged bucket's edges stay correct. The cost is that a run that crashes
-    between the node write and here leaves those buckets unlinked until their
-    text changes again; they are reached by vector search, not by traversal.
+    after every vector is written and before it gets here leaves those buckets
+    unlinked until their text changes again; they are reached by vector search,
+    not by traversal. A run that left a node without a vector is noticed by the
+    next build, which links every bucket again.
     """
     if not buckets and not relink:
         return

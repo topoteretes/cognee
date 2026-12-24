@@ -39,7 +39,11 @@ async def embedded_context_ids(vector_engine: Any, ids: list[str]) -> set[str]:
     """
     if not ids:
         return set()
-    rows = await vector_engine.retrieve(GLOBAL_CONTEXT_SUMMARY_COLLECTION, ids)
+    try:
+        rows = await vector_engine.retrieve(GLOBAL_CONTEXT_SUMMARY_COLLECTION, ids)
+    except CollectionNotFoundError:
+        # No collection yet, so none of them has a vector.
+        return set()
     return {str(row.id) for row in rows}
 
 
