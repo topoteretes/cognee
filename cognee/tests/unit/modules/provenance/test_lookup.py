@@ -502,8 +502,15 @@ async def test_entity_evidence_for_more_ids_than_sqlite_binds(monkeypatch):
         )
         await session.commit()
 
-    evidence = await lookup.get_entity_evidence(dataset_id, [str(entity) for entity in entities])
-    assert len(evidence.rows) == 1200
-    assert sum(evidence.rows.values()) == 2 * 1199
-    assert sum(len(others) for others in evidence.linked.values()) == 2 * 1199
+    # A full read streams more than two pages from one claim query. A scoped
+    # read can find the same link from both endpoints in different ID batches.
+    full = await lookup.get_entity_evidence(dataset_id)
+    scoped = await lookup.get_entity_evidence(dataset_id, [str(entity) for entity in entities])
+    assert full == scoped
+    assert len(full.rows) == len(entities)
+    assert sum(full.rows.values()) == 2 * (len(entities) - 1)
+    assert sum(len(others) for others in full.linked.values()) == 2 * (len(entities) - 1)
+    for source, target in itertools.pairwise(map(str, entities)):
+        assert target in full.linked[source]
+        assert source in full.linked[target]
     await sql_engine.dispose()
