@@ -23,8 +23,8 @@ with it. A run that failed after this task deleted rows leaves them absent and p
 and the next run emits them; a row forgotten from the graph is emitted again.
 
 Value and time nodes belong to the source, not to its rows, so one many rows share
-carries one owner. One that no row of the manifest holds any more is removed here too,
-and the source's ownership of it only when something else still holds it.
+carries one owner. The ones the deleted rows pointed at are noted, and those no row points
+at any more are removed once the run has written its rows (``dlt_unheld_values``).
 
 Tables and columns are the source's too. They are written with the first rows a run
 emits; a run that emits none (only removals, or a change to the source that leaves every
@@ -46,10 +46,6 @@ if TYPE_CHECKING:
     from cognee.modules.pipelines.models import PipelineContext
 
 logger = get_logger("purge_stale_dlt_source_artifacts")
-
-# The node types of what one column of a table holds, a value or an instant
-# (``emit_dlt_schema_graph``): the source's, shared by every row that holds it.
-_VALUE_NODE_TYPES = frozenset({"DltColumn", "Timestamp"})
 
 
 async def purge_stale_dlt_source_artifacts(
@@ -154,6 +150,7 @@ async def _replace_changed_rows(
         column_value_node_id,
         emit_dlt_schema_graph,
     )
+    from cognee.tasks.ingestion.dlt_unheld_values import note_values_of_deleted_rows
     from cognee.tasks.ingestion.dlt_utils import manifest_row_revision
     from cognee.tasks.ingestion.extract_dlt_source_edges import manifest_tables
 
@@ -187,8 +184,9 @@ async def _replace_changed_rows(
             [make_chunk_source_ref_key(ctx.dataset.id, doc.id, UUID(node_id)) for node_id in stale]
         )
         deleted = DeletedGraphElements.from_source_ref_removal(removal)
-        deleted.merge(
-            await _remove_unheld_values(removal, set(stale), _held_values(manifest), doc, ctx)
+        # The value nodes they pointed at are checked once the run has written its rows.
+        note_values_of_deleted_rows(
+            ctx.dataset.id, doc.id, ctx.user.id, removal.deleted_edges, set(stale)
         )
         await _invalidate_sessions(ctx, deleted.node_ids, deleted.edge_ids)
 
@@ -245,95 +243,6 @@ async def _rows_written_whole(doc: Document, manifest: dict, row_ids: set[str]) 
         edges.append((row["node_id"], table_node_ids[table_name], ROW_OF_TABLE_EDGE))
     graph = await get_graph_engine()
     return {str(source_id) for source_id, _, _ in await graph.has_edges(edges)}
-
-
-def _held_values(manifest: dict) -> set[str]:
-    """The node id of every value and instant a row of the manifest holds."""
-    from cognee.modules.engine.utils.timestamp_from_text import timestamp_from_text
-    from cognee.tasks.ingestion.dlt_schema_graph import column_value_node_id
-
-    held: set[str] = set()
-    instants: dict[str, str | None] = {}  # time string -> node id, None when it is no date
-    for row in manifest.get("rows", []):
-        for column, value in (row.get("column_values") or {}).items():
-            held.add(str(column_value_node_id(row["table_name"], column, value)))
-        for timestamp_str in (row.get("timestamps") or {}).values():
-            if timestamp_str not in instants:
-                timestamp = timestamp_from_text(timestamp_str)
-                instants[timestamp_str] = None if timestamp is None else str(timestamp.id)
-            if instants[timestamp_str] is not None:
-                held.add(instants[timestamp_str])
-    return held
-
-
-async def _remove_unheld_values(removal, stale_row_ids: set[str], held_values: set[str], doc, ctx):
-    """Remove the value and time nodes the deleted rows pointed at that no row of the
-    manifest holds.
-
-    Such a node is the source's, so it survives its rows. The ones to check are the
-    targets of the edges that went with the deleted rows; one the manifest still names
-    stays, also when only a row emitted later in this run holds it. The source's ownership
-    of the rest is removed with its ``has_value`` edge from the column: a node something
-    else still owns stays in the graph (another source, or for an instant a document that
-    states it), and one nothing owns goes with its vector.
-    """
-    from cognee.infrastructure.databases.graph import get_graph_engine
-    from cognee.infrastructure.databases.provenance import make_source_ref_key
-    from cognee.infrastructure.databases.provenance.delete_data import EdgeIdentity
-    from cognee.infrastructure.databases.unified import get_unified_engine
-    from cognee.infrastructure.databases.unified.provenance_delete_planner import (
-        execute_source_ref_removal,
-    )
-    from cognee.modules.graph.methods.deleted_graph_elements import DeletedGraphElements
-    from cognee.tasks.ingestion.dlt_schema_graph import (
-        ROW_OF_TABLE_EDGE,
-        column_node_id_of_table,
-    )
-
-    row_edges = [edge for edge in removal.deleted_edges if edge.source_id in stale_row_ids]
-    # A cell's column node is found from its row's table (``column_node_id_of_table``).
-    table_of_row = {
-        edge.source_id: edge.target_id
-        for edge in row_edges
-        if edge.relationship_name == ROW_OF_TABLE_EDGE
-    }
-    # (value node id, column, table node id) of every cell edge that went with a deleted
-    # row. A row deleted without its edge to its table was not written whole: the row that
-    # replaces it holds the same cells.
-    cells = {
-        (edge.target_id, edge.relationship_name, table_of_row[edge.source_id])
-        for edge in row_edges
-        if edge.relationship_name != ROW_OF_TABLE_EDGE
-        and edge.target_id not in held_values
-        and edge.source_id in table_of_row
-    }
-    if not cells:
-        return DeletedGraphElements()
-
-    graph = await get_graph_engine()
-    candidates = await graph.get_node_delete_data(sorted({value_id for value_id, _, _ in cells}))
-    values = {
-        node_id: data for node_id, data in candidates.items() if data.node_type in _VALUE_NODE_TYPES
-    }
-    if not values:
-        return DeletedGraphElements()
-
-    source_key = make_source_ref_key(ctx.dataset.id, doc.id)
-    column_edges = [
-        EdgeIdentity(str(column_node_id_of_table(table_id, column)), value_id, "has_value")
-        for value_id, column, table_id in sorted(cells)
-        if value_id in values
-    ]
-    unified = await get_unified_engine()
-    removed = await execute_source_ref_removal(
-        graph,
-        unified.vector,
-        node_data=values,
-        edge_data=await graph.get_edge_delete_data(column_edges),
-        refs_by_node={value_id: [source_key] for value_id in values},
-        refs_by_edge={edge: [source_key] for edge in column_edges},
-    )
-    return DeletedGraphElements.from_source_ref_removal(removed)
 
 
 async def _invalidate_sessions(ctx: "PipelineContext", node_ids, edge_ids) -> None:

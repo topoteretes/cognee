@@ -11,13 +11,11 @@ from uuid import uuid4
 
 import pytest
 
-from cognee.modules.engine.utils.timestamp_from_text import timestamp_from_text
 from cognee.tasks.ingestion.dlt_schema_graph import (
     ROW_OF_TABLE_EDGE,
     _column_node_id,
     _table_node_id,
     column_node_id_of_table,
-    column_value_node_id,
 )
 from cognee.tasks.ingestion.dlt_utils import manifest_row_revision
 
@@ -88,24 +86,37 @@ async def test_no_row_to_check_asks_the_graph_nothing(monkeypatch):
     )
 
 
-def test_the_values_a_manifest_holds_include_its_instants():
-    """A time node is the source's like a value node: one no row holds any more is removed
-    with the rows that left, so the ones still held have to be known."""
-    manifest = {
-        "rows": [
-            _row(
-                str(uuid4()),
-                column_values={"status": "open"},
-                timestamps={"placed": "2024-03-01", "noted": "not a date"},
-            ),
-            _row(str(uuid4()), timestamps={"placed": "2024-03-01"}),
-        ]
-    }
+def test_the_cells_of_deleted_rows_are_noted_with_their_tables():
+    """A time node is the source's like a value node. Its edge from the column is found
+    from the table of the row that stated it, which goes with the row."""
+    unheld = importlib.import_module("cognee.tasks.ingestion.dlt_unheld_values")
+    dataset_id, data_id, user_id = uuid4(), uuid4(), uuid4()
+    row, half_written, table, instant, value = (str(uuid4()) for _ in range(5))
 
-    assert purge._held_values(manifest) == {
-        str(column_value_node_id("orders", "status", "open")),
-        str(timestamp_from_text("2024-03-01").id),
-    }
+    def edge(source_id, target_id, relationship_name):
+        return SimpleNamespace(
+            source_id=source_id, target_id=target_id, relationship_name=relationship_name
+        )
+
+    try:
+        unheld.note_values_of_deleted_rows(
+            dataset_id,
+            data_id,
+            user_id,
+            [
+                edge(row, table, ROW_OF_TABLE_EDGE),
+                edge(row, instant, "placed"),
+                edge(half_written, value, "status"),
+                edge(str(uuid4()), value, "status"),  # not a deleted row's
+            ],
+            {row, half_written},
+        )
+        noted = unheld._noted[dataset_id][data_id]
+    finally:
+        unheld._noted.pop(dataset_id, None)
+
+    assert noted.value_ids == {table, instant, value}
+    assert noted.cells == {(instant, "placed", table)}
 
 
 @pytest.mark.asyncio
