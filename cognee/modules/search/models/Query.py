@@ -21,6 +21,9 @@ class Query(Base):
     # attribute the query to, so they stay NULL.
     dataset_id = Column(Uuid, index=True, nullable=True)
 
+    # pipeline_run_id of the recall or search operation the question was asked in, NULL outside one.
+    operation_id = Column(Uuid, index=True, nullable=True)
+
     created_at = Column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True
     )

@@ -802,12 +802,15 @@ The MCP server exposes its functionality through tools. Call them from any MCP c
 
 ### Available Tools
 
-The MCP server exposes thirteen tools. By default, clients see `remember`, `recall`, `forget`, `list_datasets`, `code_search`, `create_session`, `remember_turn` and `improve`. The other five tools are discoverable through `search_tools`.
+The MCP server exposes sixteen tools. By default, clients see `remember`, `recall`, `forget`, `list_datasets`, `code_search`, `create_session`, `remember_turn` and `improve`. The other eight tools are discoverable through `search_tools`.
 
 - **remember**: Store data in memory. Pass `data` for text, or `filename` + `content_base64` to ingest an uploaded file (up to 10 MB). With `session_id`: fast session cache (text only). Without `session_id`: permanent graph memory
 - **recall**: Search memory with auto-routing. Searches session cache first when `session_id` is provided, then falls through to the permanent graph. `only_context=True` returns the retrieved context instead of the answer. `retriever_specific_config` passes retriever options such as `max_subqueries` for `HYBRID_COMPLETION_DECOMPOSITION`; see [Recall defaults](#recall-defaults) for server-side defaults
 - **forget**: Delete memory by dataset UUID, a single data item by `data_id` (paired with its `dataset_id`, both shown by `recall` with `include_references=True`), one session with `session_id`, or delete all owned memory with `everything=True`
 - **cognify_status**: Check the progress of background ingestion started by `remember(background=True)`. Unadvertised by default; discoverable via `search_tools` and callable by name
+- **memory_usage**: How memory was used over the last `days` days (default 7): calls, failures, latency and tokens per day, operation, user and dataset. Pass `dataset_id` to report on one dataset. Unadvertised by default; discoverable via `search_tools` and callable by name
+- **memory_coverage**: How much of what was asked memory could answer over the last `days` days: the hit rate of recall and search, the misses per cause, and the questions that missed or were asked again. Questions are only the caller's own and its agents'. Unadvertised by default; discoverable via `search_tools` and callable by name
+- **memory_health**: Whether memory is in a state to answer and its data is fresh: each connected data source with its last sync, how long ago, and its issues (`stale` when older than `stale_after_hours`), the memory state of each dataset and when it was last built, and the runs that failed in the last `days` days. Unadvertised by default; discoverable via `search_tools` and callable by name
 - **improve**: Run the improve loop over a dataset and report each stage. With `session_ids` it writes those sessions into the graph: their Q&A turns, and lessons distilled from them and from the comments `add_feedback` stored. Without a dataset, sessions are improved in the dataset they belong to. Pass `dataset_id` to select a dataset. It must match the sessions’ existing dataset. With `run_in_background=True` it returns at once and the run goes on; its outcome is then only in the log
 - **create_session**: Start a session for the conversation and return its `session_id` (prefixed with the client's name, e.g. `cursor_vscode_<id>`). Nothing is stored until the first turn
 - **remember_turn**: Store one turn (the user's `question` and the agent's `answer`, optional `context`) in a session, and return its `qa_id`
@@ -852,11 +855,18 @@ The [Cognee Claude Code plugin](https://github.com/topoteretes/cognee-integratio
 ```python
 create_session()
 # -> Created session 'cursor_vscode_3f9c0a1b2d4e5f60'. ...
-remember_turn(session_id="cursor_vscode_3f9c0a1b2d4e5f60",
-              question="Which database do we use?", answer="Postgres, through Neon.")
+remember_turn(
+    session_id="cursor_vscode_3f9c0a1b2d4e5f60",
+    question="Which database do we use?",
+    answer="Postgres, through Neon.",
+)
 # -> Stored the turn in session '...' (dataset 'cursor_vscode_memory', qa_id=8db1e2af-...).
-add_feedback(session_id="cursor_vscode_3f9c0a1b2d4e5f60", qa_id="8db1e2af-...",
-             score=5, comment="right, and it named the provider")
+add_feedback(
+    session_id="cursor_vscode_3f9c0a1b2d4e5f60",
+    qa_id="8db1e2af-...",
+    score=5,
+    comment="right, and it named the provider",
+)
 improve(session_ids="cursor_vscode_3f9c0a1b2d4e5f60", run_in_background=True)
 ```
 
@@ -1080,7 +1090,11 @@ Pass `ontology_key` to `remember` to ground permanent-memory extraction with one
 or more previously uploaded OWL ontologies:
 
 ```python
-remember(data="Alice works at Acme.", dataset_id="<workspace_a UUID from list_datasets>", ontology_key="workspace_a_v2")
+remember(
+    data="Alice works at Acme.",
+    dataset_id="<workspace_a UUID from list_datasets>",
+    ontology_key="workspace_a_v2",
+)
 remember(
     data="Acme develops software.",
     ontology_key=["organizations", "software"],

@@ -30,6 +30,11 @@ from cognee.modules.observability import (
     new_span,
 )
 from cognee.modules.operations import get_current_operation, record_operation
+from cognee.modules.operations.recall_outcome import (
+    note_recall_entries,
+    note_search_results,
+    note_searched_datasets,
+)
 from cognee.modules.recall.methods.graph_warmup import (
     STATE_BUILD_FAILED,
     STATE_EMPTY,
@@ -1127,6 +1132,7 @@ async def recall(
                     ]
                     if not search_dataset_ids:
                         raise DatasetNotFoundError(message="No datasets found.")
+                note_searched_datasets(search_dataset_ids)
 
                 from cognee.modules.recall.config import get_recall_config
 
@@ -1208,6 +1214,9 @@ async def recall(
                         )
                         span.set_attribute("cognee.recall.warmup_shortcircuit", True)
                         span.set_attribute("cognee.recall.warmup_state", probe.state)
+                        # No search ran, so nothing logged the question: without this
+                        # a question memory could not answer would leave no trace.
+                        await log_search_history(query_text, local_query_type.value, user.id, [])
                         return _graph_lane_without_memory(
                             _warmup_marker(probe, recall_config),
                             sources=sources,
@@ -1333,6 +1342,7 @@ async def recall(
                             if lane or held_markers
                             else "no graph results",
                         )
+                        await log_search_history(query_text, local_query_type.value, user.id, [])
                         return lane
                     # The memory's state promised chunks the store does not have
                     # for this search (a pinned type that needs the graph, or the
@@ -1344,6 +1354,7 @@ async def recall(
                         local_query_type.value,
                         partial_probe.memory_state,
                     )
+                    await log_search_history(query_text, local_query_type.value, user.id, [])
                     return _graph_lane_without_memory(
                         _partial_memory_marker(partial_probe, recall_config),
                         sources=sources,
@@ -1360,6 +1371,7 @@ async def recall(
                 # logging that search() wraps around it. Agents recall through this
                 # endpoint, so their questions were absent from history entirely.
                 await log_search_history(query_text, local_query_type.value, user.id, graph_results)
+                note_search_results(graph_results)
 
                 tagged = []
                 for r in graph_results:
@@ -1478,6 +1490,7 @@ async def recall(
                     ]
                     if not search_dataset_ids:
                         raise DatasetNotFoundError(message="No datasets found.")
+                note_searched_datasets(search_dataset_ids)
 
                 try:
                     code_results = await authorized_search(
@@ -1643,6 +1656,7 @@ async def recall(
             if skills_task is not None:
                 merged.extend(await skills_task)
             merged.extend(held_markers)
+            note_recall_entries(merged)
 
             if session_result_count:
                 span.set_attribute(COGNEE_SESSION_ENTRY_COUNT, session_result_count)
