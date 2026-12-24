@@ -14,12 +14,14 @@ import email
 import email.utils
 import io
 import json
+import math
 import re
 import sqlite3
 import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import regex
 
@@ -30,6 +32,8 @@ TABLE_MIN_AGREEMENT = 0.95
 TABLE_SEPARATORS = (",", "\t", "|", ";")
 # A column is numeric when at least this share of its non-empty values are numbers.
 NUMERIC_SHARE = 0.95
+# Most digits a signed 64-bit integer can have.
+INT64_DIGITS = 19
 # Values of a line kept as columns v1 ... v8.
 LINE_VALUES = 8
 # Line shapes are shown only when the text is templated: at most this many distinct
@@ -94,16 +98,33 @@ class _Built:
     foreign_keys: set[str] = field(default_factory=set)
 
 
-def _number(value: str) -> int | float | None:
-    """The value as a number, or None. An id with a leading zero ("00123") stays text."""
+def _number_text(value: str) -> str | None:
+    """The number as written, without commas, or None. An id ("00123") is not a number."""
     cleaned = value.strip()
     if not _NUMBER.fullmatch(cleaned):
         return None
     digits = cleaned.lstrip("+-")
     if len(digits) > 1 and digits[0] == "0" and digits[1] != ".":
         return None
-    number = float(cleaned.replace(",", ""))
-    return int(number) if "." not in cleaned and number.is_integer() else number
+    return cleaned.replace(",", "")
+
+
+def _number(value: str) -> int | float | None:
+    """The value as a number, or None. An id with a leading zero ("00123") stays text."""
+    raw = _number_text(value)
+    if raw is None:
+        return None
+    if "." not in raw:
+        # Checked before int(), which refuses very long digit strings.
+        if len(raw.lstrip("+-")) > INT64_DIGITS:
+            return None
+        number = int(raw)
+        # SQLite INTEGER is signed 64-bit; larger ints stay TEXT instead of losing precision.
+        return number if -(1 << 63) <= number < (1 << 63) else None
+    number = float(raw)
+    if not math.isfinite(number):
+        return None
+    return number
 
 
 def _column_type(values: list[str]) -> str:
@@ -111,7 +132,11 @@ def _column_type(values: list[str]) -> str:
     numbers = [_number(v) for v in filled]
     if not filled or sum(n is not None for n in numbers) < NUMERIC_SHARE * len(filled):
         return "TEXT"
-    return "INTEGER" if all(isinstance(n, int) for n in numbers if n is not None) else "REAL"
+    if not all(isinstance(n, int) for n in numbers if n is not None):
+        return "REAL"
+    # INTEGER affinity would round an integer beyond 64 bits to REAL, merging distinct ids.
+    unparsed = (_number_text(v) for v, n in zip(filled, numbers) if n is None)
+    return "TEXT" if any(raw and "." not in raw for raw in unparsed) else "INTEGER"
 
 
 def _identifier(name: str, taken: set[str]) -> str:
@@ -133,12 +158,50 @@ def norm(value: object) -> str | None:
     return " ".join("".join(c for c in decomposed if not unicodedata.combining(c)).split())
 
 
+# What joins two words into one term: "long-term", "long term", "and/or", "snake_case".
+_SEPARATORS = r"\s\-‐-―−/_"
+_BETWEEN_WORDS = re.compile(rf"(?<=[^\W_])[{_SEPARATORS}]+(?=[^\W_])")
+
+
+def _separators_interchangeable(text: str) -> str:
+    """``text`` as a regular expression in which a space, hyphen, dash, slash or underscore
+    between two letters or digits matches any run of them, so that "long term" finds
+    "long-term" and the other way round. A separator anywhere else stays itself: the
+    hyphen of "A-" or "-5" carries meaning."""
+    pieces, end = [], 0
+    for found in _BETWEEN_WORDS.finditer(text):
+        pieces += [re.escape(text[end : found.start()]), f"[{_SEPARATORS}]+"]
+        end = found.end()
+    return "".join([*pieces, re.escape(text[end:])])
+
+
 def _words(text: str | None, term: str | None) -> int:
-    """How many times ``term`` appears in ``text`` as whole words, compared by norm()."""
+    """How many times ``term`` appears in ``text`` as whole words, compared by norm() and
+    with interchangeable separators."""
     if not text or not term:
         return 0
-    words = [re.escape(w) for w in (norm(term) or "").split()]
-    return len(re.findall(r"(?<!\w)" + r"\s+".join(words) + r"(?!\w)", norm(text) or ""))
+    pattern = _separators_interchangeable(norm(term) or "")
+    return len(re.findall(r"(?<!\w)" + pattern + r"(?!\w)", norm(text) or ""))
+
+
+@lru_cache(maxsize=256)
+def _like_match(pattern: str):
+    """A LIKE pattern as a match over a whole value: ``%`` is any text, ``_`` any one
+    character, and the rest is compared without case and with interchangeable separators."""
+    pieces = [
+        ".*" if piece == "%" else "." if piece == "_" else _separators_interchangeable(piece)
+        for piece in re.split(r"([%_])", pattern)
+    ]
+    return re.compile("".join(pieces), re.IGNORECASE | re.DOTALL).fullmatch
+
+
+def _like(pattern: object, value: object) -> bool | None:
+    """SQL ``value LIKE pattern`` for the store. SQLite's own LIKE compares character by
+    character, so a query for '%long term%' misses a text that writes "long-term". A LIKE
+    with an ESCAPE clause is a different SQL function and keeps SQLite's comparison."""
+    if pattern is None or value is None:
+        return None
+    return _like_match(str(pattern))(str(value)) is not None
 
 
 # --- recognising records -----------------------------------------------------------------
@@ -311,6 +374,7 @@ class RecordStore:
         self.connection.execute("PRAGMA temp_store = MEMORY")
         self.connection.create_function("words", 2, _words, deterministic=True)
         self.connection.create_function("norm", 1, norm, deterministic=True)
+        self.connection.create_function("like", 2, _like, deterministic=True)
         self.tables: dict[str, _Built] = {}
         self.by_columns: dict[tuple[str, ...], str] = {}
         self.names: set[str] = {"lines"}

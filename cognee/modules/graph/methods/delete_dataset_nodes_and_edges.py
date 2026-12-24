@@ -1,8 +1,15 @@
 from uuid import UUID
 
 from cognee.context_global_variables import backend_access_control_enabled
+from cognee.infrastructure.databases.exceptions import DatasetStorageMissingError
 from cognee.infrastructure.databases.provenance.markers import stores_provenance_in_graph
 from cognee.infrastructure.databases.unified import get_unified_engine
+from cognee.infrastructure.databases.utils.get_or_create_dataset_database import (
+    _existing_dataset_database,
+)
+from cognee.infrastructure.databases.utils.preflight_dataset_storage import (
+    ensure_dataset_storage_exists,
+)
 from cognee.modules.data.methods.get_authorized_dataset import get_authorized_dataset
 from cognee.modules.graph.legacy.has_edges_in_legacy_ledger import has_edges_in_legacy_ledger
 from cognee.modules.graph.legacy.has_nodes_in_legacy_ledger import has_nodes_in_legacy_ledger
@@ -21,21 +28,39 @@ from cognee.modules.graph.methods.deleted_graph_elements import DeletedGraphElem
 from cognee.modules.users.methods.get_user import get_user
 
 
-async def delete_dataset_nodes_and_edges(dataset_id: UUID, user_id: UUID) -> DeletedGraphElements:
+async def delete_dataset_nodes_and_edges(
+    dataset_id: UUID, user_id: UUID, *, allow_missing_storage: bool = False
+) -> DeletedGraphElements:
+    """Remove dataset artifacts and ownership records.
+
+    Only a full dataset delete may allow missing storage: its caller must then
+    drop the remaining stores through the dataset handlers. Standalone artifact
+    cleanup still fails if a store is missing.
+    """
     user = await get_user(user_id)
     # Check if user has delete permission for the dataset before proceeding with deletion of related graph/vector nodes and edges.
     dataset = await get_authorized_dataset(user, dataset_id, "delete")
     dataset_id = dataset.id
 
-    # Graph-provenance graphs carry provenance in the graph (no relational ledger
-    # rows). Route them through the unified boundary, which removes the
-    # dataset's source refs and hard-deletes any artifact left unowned.
-    unified = await get_unified_engine()
-    if unified.supports_graph_provenance_delete():
-        graph_engine = unified.graph
-        if await stores_provenance_in_graph(graph_engine):
-            await unified.delete_by_dataset_id(str(dataset_id))
-            return DeletedGraphElements()
+    storage_missing = False
+    if allow_missing_storage and backend_access_control_enabled():
+        row = await _existing_dataset_database(dataset_id)
+        if row is not None:
+            try:
+                await ensure_dataset_storage_exists(row, use_cache=False)
+            except DatasetStorageMissingError:
+                storage_missing = True
+
+    if not storage_missing:
+        # Graph-provenance graphs carry provenance in the graph (no relational ledger
+        # rows). Route them through the unified boundary, which removes the
+        # dataset's source refs and hard-deletes any artifact left unowned.
+        unified = await get_unified_engine()
+        if unified.supports_graph_provenance_delete():
+            graph_engine = unified.graph
+            if await stores_provenance_in_graph(graph_engine):
+                await unified.delete_by_dataset_id(str(dataset_id))
+                return DeletedGraphElements()
 
     if backend_access_control_enabled():
         affected_nodes = await get_dataset_related_nodes(dataset_id)
@@ -46,7 +71,7 @@ async def delete_dataset_nodes_and_edges(dataset_id: UUID, user_id: UUID) -> Del
             await get_global_dataset_related_edges(dataset_id) if affected_nodes else []
         )
 
-    if affected_nodes:
+    if affected_nodes and not storage_missing:
         is_legacy_node = await has_nodes_in_legacy_ledger(affected_nodes)
         is_legacy_edge = await has_edges_in_legacy_ledger(affected_edges)
 

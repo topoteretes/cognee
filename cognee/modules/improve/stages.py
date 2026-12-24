@@ -17,7 +17,14 @@ from cognee.shared.logging_utils import get_logger
 
 from .constants import AGENT_TRACE_FEEDBACKS_NODE_SET
 from .inputs import ImproveRunInputs
-from .result import LEGACY_CUSTOM_TASKS_STAGE_NAME, REASON_BACKEND_UNSUPPORTED, StageResult
+from .result import (
+    LEGACY_CUSTOM_TASKS_STAGE_NAME,
+    LESSONS_RUN_INFO_KEY,
+    REASON_BACKEND_UNSUPPORTED,
+    REASON_NO_CHECKOUT,
+    REASON_NOT_CODING_DISTILLATION,
+    StageResult,
+)
 from .stage import BaseStage
 
 logger = get_logger("improve")
@@ -298,7 +305,7 @@ class ExtractAgentContextStage(BaseStage):
     Delegates to ``agent_context_extraction.extract_pending_agent_context`` per
     session, sharing the watermark mid-session extraction uses.
     ``min_new_traces=1`` flushes whatever is still unprocessed before
-    distillation. With ``DISTILLATION_MODE=coding`` it delegates to
+    distillation. In coding mode it delegates to
     ``coding_unit_extraction.extract_coding_unit_context`` instead: the whole
     pending unit of work, once, with tool inputs and the final answer. That
     path needs no per-turn feedback analysis, so ``AUTO_FEEDBACK`` does not gate
@@ -368,6 +375,20 @@ class ExtractAgentContextStage(BaseStage):
         return StageResult.completed(self.name, **counts)
 
 
+async def run_lesson_gate(inputs: ImproveRunInputs):
+    """The quality gate of the run's checkout, or None (``lesson_gate.open_gate``).
+
+    Opening it reads the whole checkout, so the first stage that asks opens it and
+    every later session and stage of the run gets the same one.
+    """
+    from cognee.modules.session_distillation.lesson_gate import open_gate
+
+    cache = inputs.lesson_gate_cache
+    if "gate" not in cache:
+        cache["gate"] = await open_gate(inputs.checkout)
+    return cache["gate"]
+
+
 class DistillSessionsStage(BaseStage):
     """Stage 5: distill each session's gated guidance into lessons (``session_learnings``).
 
@@ -388,7 +409,15 @@ class DistillSessionsStage(BaseStage):
     async def run(self, inputs: ImproveRunInputs) -> StageResult:
         from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
         from cognee.modules.session_distillation import distill_session
+        from cognee.modules.session_distillation.distill import DistillationCallsFailedError
         from cognee.modules.session_distillation.summary import publish_session_summary
+
+        mode = inputs.config.distillation_mode or "default"
+        lessons: dict[str, list[dict]] = {"stored": [], "rejected": []}
+
+        def report(session_id: str, stored: list[dict], rejected: list[dict]) -> None:
+            lessons["stored"] += [{"session_id": session_id, **lesson} for lesson in stored]
+            lessons["rejected"] += [{"session_id": session_id, **lesson} for lesson in rejected]
 
         distilled = 0
         summaries = 0
@@ -404,7 +433,12 @@ class DistillSessionsStage(BaseStage):
                     dataset=inputs.dataset_id,
                     user=inputs.user,
                     max_batches=inputs.config.distill_max_batches_per_run,
+                    distillation_mode=mode,
+                    gate=(
+                        await run_lesson_gate(inputs) if inputs.config.coding_distillation else None
+                    ),
                 )
+                report(session_id, result.stored, result.rejected)
                 distilled += len(result.documents)
                 uncurated += result.uncurated_entries
                 if result.status == "completed":
@@ -430,6 +464,8 @@ class DistillSessionsStage(BaseStage):
             except Exception as e:
                 failed += 1
                 last_error = e
+                if isinstance(e, DistillationCallsFailedError):
+                    report(session_id, e.stored, e.rejected)
                 logger.warning(
                     "improve: session distillation failed for '%s' (non-fatal): %s",
                     session_id,
@@ -441,7 +477,10 @@ class DistillSessionsStage(BaseStage):
             try:
                 summaries += int(
                     await publish_session_summary(
-                        session_id, dataset=inputs.dataset_id, user=inputs.user
+                        session_id,
+                        dataset=inputs.dataset_id,
+                        user=inputs.user,
+                        distillation_mode=mode,
                     )
                 )
             except LLMPaymentRequiredError as e:
@@ -472,8 +511,15 @@ class DistillSessionsStage(BaseStage):
             "entries_uncurated": uncurated,
         }
         if failed or summaries_failed:
-            return StageResult.errored(self.name, last_error, **counts)
-        return StageResult.completed(self.name, **counts)
+            result = StageResult.errored(self.name, last_error, **counts)
+        else:
+            result = StageResult.completed(self.name, **counts)
+        if inputs.config.coding_distillation:
+            result.lessons = lessons
+            # Kept on the run's row too, so the report of a background run can be
+            # read back (``GET /api/v1/activity/pipeline-runs``).
+            result._run_info_stamp = {LESSONS_RUN_INFO_KEY: lessons}
+        return result
 
 
 class UpdateUserPreferencesStage(BaseStage):
@@ -569,8 +615,48 @@ class BuildTruthSubspaceStage(BaseStage):
         return StageResult.completed(self.name, **counts)
 
 
+class JudgeStoredLessonsStage(BaseStage):
+    """Stage 8: judge the project's stored coding lessons by the quality gate.
+
+    Delegates to ``session_distillation.stored_lessons.judge_stored_lessons``, which
+    marks each lesson that has no verdict yet as passed or failed, and judges again
+    the ones that failed against another checkout or commit. It needs coding
+    distillation, an LLM and the run's ``checkout``; the project is the one the run's
+    sessions are pinned to.
+    """
+
+    name = "judge_stored_lessons"
+    needs_sessions = True
+
+    def gate(self, inputs: ImproveRunInputs) -> str | None:
+        if not inputs.config.coding_distillation:
+            return REASON_NOT_CODING_DISTILLATION
+        if not inputs.checkout:
+            return REASON_NO_CHECKOUT
+        if not llm_available():
+            return REASON_NO_LLM_CONFIGURED
+        return None
+
+    async def run(self, inputs: ImproveRunInputs) -> StageResult:
+        from cognee.modules.session_distillation.stored_lessons import judge_stored_lessons
+
+        try:
+            counts = await judge_stored_lessons(
+                inputs.dataset_id,
+                inputs.user,
+                inputs.session_id_list,
+                await run_lesson_gate(inputs),
+            )
+        except Exception as error:
+            logger.warning("improve: judging stored lessons failed: %s", error, exc_info=True)
+            return StageResult.errored(self.name, error)
+        if "skipped" in counts:
+            return StageResult.skipped(self.name, counts["skipped"])
+        return StageResult.completed(self.name, **counts)
+
+
 class ReviewConflictsStage(BaseStage):
-    """Review changed facts and repair conflicts with missing citations or pending writes."""
+    """Stage 9: review changed facts and repair conflicts with missing citations or pending writes."""
 
     name = "review_conflicts"
 
@@ -597,7 +683,12 @@ class ReviewConflictsStage(BaseStage):
             REVIEW_WATERMARK_KEY,
             exclude_operation_id=inputs.improve_operation_id,
         )
-        review = await review_conflicts(watermark, dataset=inputs.dataset, user=inputs.user)
+        review = await review_conflicts(
+            watermark,
+            dataset=inputs.dataset,
+            user=inputs.user,
+            config=inputs.review_conflicts_config,
+        )
         if review is None:
             result = _already_completed(self.name, REASON_NO_NEW_FACTS)
         else:
@@ -642,7 +733,7 @@ class LegacyCustomTasksStage(BaseStage):
 
 
 class GlobalContextIndexStage(BaseStage):
-    """Stage 9: build retrieval-ready bucket and root summaries (opt-in).
+    """Stage 10: build retrieval-ready bucket and root summaries (opt-in).
 
     The pipeline's default method counts entities instead of prompting, so this
     stage runs on the keyless path too. ``already_completed`` when only reads
@@ -684,6 +775,7 @@ class GlobalContextIndexStage(BaseStage):
                 user=inputs.user,
                 dataset=inputs.dataset_id,
                 run_in_background=False,
+                config=inputs.global_context_index_config,
             )
             logger.info("improve: global context index updated")
             result = StageResult.from_pipeline_run(self.name, run_result)

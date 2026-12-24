@@ -70,7 +70,7 @@ or write.
 | Goal | Use |
 |---|---|
 | Turn an existing relational database into a graph | `migrate_relational_database(graph_db, schema)` (`cognee/tasks/ingestion/migrate_relational_database.py`), with the source DB set by `MIGRATION_DB_PROVIDER` / `_PATH` / `_NAME` / `_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD`. Examples: `examples/demos/ingestion_and_migration/` |
-| Back up a dataset, or move it to another cognee instance | A COGX archive, see below |
+| Back up a dataset, or move it to another cognee instance or another Open Memory Protocol store | A COGX archive, see below |
 | Export a dataset's graph for other tools | `await cognee.export(dataset, format=...)`: `"json"`, `"graphml"` or `"cypher"` write a file (one way: cognee can't import them back); `"pydantic"` (default) returns typed DataPoint objects in memory |
 | Import from another memory system (Mem0, Zep/Graphiti, Letta, LangMem) | Build a `MemorySource` (`cognee/modules/migration/sources/`) and pass it to `await cognee.remember(source, dataset_name=...)` |
 
@@ -79,54 +79,102 @@ another.
 
 #### COGX archives
 
-COGX (Cognee eXchange, `cognee/modules/migration/cogx.py`) is cognee's
-portable memory format and the only export format cognee can import back.
-An archive is a directory with a `manifest.json` (COGX version, source
-system, the dataset's data-migration revision) and one JSONL file per record
-kind (`documents`, `episodes`, `entities`, `facts`, `memories`,
-`memory_blocks`), plus `nodes.jsonl` with the raw graph nodes. The Mem0,
-Zep, Letta and LangMem importers also translate into COGX records first.
+COGX (Cognee eXchange) is cognee's portable memory format and the only
+export format cognee can import back. COGX 1.0 is an Open Memory Protocol
+(OMP) export payload: every data item of the dataset is one **memory**, every
+forget is a **tombstone**, and the knowledge graph travels beside them as a
+Cognee extension another store ignores.
 
-Since COGX 0.2 every record also carries an optional OMP header, the fields
-proposed to the Open Memory Protocol exchange group: `origin` (first system
-and id, kept across copies), `content_hash` (sha256 of the body, for dedupe;
-distinct from an integrity checksum), `subject`, `semantic_kind` (fact,
-decision, commitment, procedure, preference, observation, other),
-`valid_from`/`valid_to` with `invalidated_by`, `evidence[]` (role, ref,
-confidence), `confidence` (outcome, verified_at, verified_by, score),
-`version`, `content_type` (the body's format), `tags`, a record `checksum`
-stamped by the writer, and provenance as `contributors[]` (role, actor,
-kind, at) with the `accountable` human and `ai_involvement`. The
-cognee exporter fills what it can read from the graph and declares the rest
-in the manifest's `coverage` map. The loader keeps the header as one
-`omp_header` JSON in a data item's external metadata, on Entity nodes and on
-fact edges, so a re-export preserves it; a chunk re-exports with its
-document's header. A record with no `origin` originates at its own
-`external_system`/`external_id`, so a Mem0 memory stays Mem0's.
-0.1 archives read unchanged.
+A bundle (`export(format="cogx")`) is a directory:
 
-Use it to back up and restore a dataset, or to copy one to another cognee
-instance:
+| File | Holds |
+|---|---|
+| `manifest.json` | The OMP manifest (`protocol_version`, the store's `origin`, `files` with counts and checksums, `grants` when the exporter holds `share`) plus Cognee's keys: `cogx_version`, `cognee.*` |
+| `tombstones.jsonl` | Every forget tombstone the dataset holds. They are in every export |
+| `withdrawals.jsonl` | Withdrawal records an earlier import carried, as received. Only present when there are any |
+| `memories.jsonl` | One memory per data item: `identifier`, `rev`, `body`, `title`, `tags`, `scope`, `access`, `checksum` |
+| `cognee/graph/` | `entities.jsonl`, `facts.jsonl`, `nodes.jsonl`: the graph, each element naming the memories it was derived from (`cognee.derived_from`) |
+| `permissions.json` | Only with `include_permissions=True` |
+
+`export(format="cogx_inline")` writes the same manifest, tombstones and
+memories as one JSON file, without the graph and without `permissions.json`.
 
 ```python
-from cognee.migration import COGXArchiveSource
+from cognee.migration import OMPSource, open_archive_source
 
 await cognee.export("my_dataset", format="cogx", destination="backup_cogx")
-await cognee.remember(COGXArchiveSource("backup_cogx"), dataset_name="my_dataset")
+result = await cognee.remember(open_archive_source("backup_cogx"), dataset_name="my_dataset")
+result.receipt.counts()   # e.g. {"memory.accepted": 12, "tombstone.accepted": 1}
+
+await cognee.export("my_dataset", format="cogx_inline", destination="backup.json")
+await cognee.remember(OMPSource("backup.json"), dataset_name="my_dataset")
 ```
 
-- A restore defaults to `mode="preserve"`: the archived graph is written
-  back as-is, with no LLM calls. `mode="hybrid"` also re-cognifies the raw
-  content; `mode="re-derive"` ignores the archived graph and extracts again
-  (costs LLM tokens).
-- `cognee.push()` / `cognee-cli push` does the same to Cognee Cloud: it
-  exports to COGX, packs it as a `.cogx.tar.gz` and uploads it, and the
-  receiving instance restores it (preserve mode unless you pass `mode=`).
+`open_archive_source(path)` picks the reader: a `.json` file or a manifest
+with `cogx_version` 1.x (or `protocol_version` alone) is an OMP payload
+(`OMPSource`); `cogx_version` 0.x is a COGX 0.2 record archive
+(`COGXArchiveSource`). Unpack a `.tar` / `.tar.gz` / `.zip` first with
+`cognee.modules.migration.archive.unpack_archive`. Over HTTP, upload the
+packed bundle or the `.json` file to `POST /api/v1/remember` with
+`content_type=cogx-archive`.
+
+What an import does (`cognee/modules/migration/import_source.py`):
+
+- Every memory has an `identifier` (permanent) and a `rev` (one per edit).
+  The first export mints them, so an export writes to the relational
+  database (`memory_revisions`), and an edited data item gets a new `rev`.
+- Each record gets one outcome in `result.receipt.records`: `accepted`,
+  `branched` (a second head, with a `conflict_id`), `unchanged` (already
+  held), `stale` (older than what is held) or `rejected` with a reason:
+  `invalid` (malformed or failing its checksum), `forgotten` (a tombstone
+  covers it), `forbidden` (the importer lacks `delete`).
+- The importer needs `write` and `share` on the target dataset, and `delete`
+  for anything that erases: a tombstone, or a revision replacing a held one.
+- Tombstones are applied before memories. `forget(data_id=..., reason=...)`
+  writes one (`reason`: `user_request`, `legal`, `retention_expiry` or
+  `error`); it stays after the dataset is deleted, so the memory cannot come
+  back from an old export. `datasets.delete_data` is a local delete and
+  writes none.
+- A memory left with several heads by a `branched` import is closed with
+  `cognee.resolve_memory_conflict(identifier, keep_rev, origin, dataset=...)`:
+  the kept head supersedes the others and their content is erased (needs
+  `delete`).
+- Withdrawal records erase nothing. They are stored as received
+  (`memory_withdrawals`) and sent on with the next export. Any record with a
+  `withdrawal` key counts as one; a malformed one is ignored, never run as a
+  forget.
+- Everything lands in the target dataset only. The `scope`, `access` and
+  manifest `grants` of the exporter are kept as its claims
+  (`receipt.unmapped_principals`, `receipt.grants_seen`) and never applied.
+- `mode="preserve"` (default) stores the memories and writes the bundle's
+  graph back as it was, with no LLM calls. `mode="hybrid"` also cognifies
+  the memories; `mode="re-derive"` ignores the bundle's graph and extracts
+  again (costs LLM tokens).
+- `cognee.push()` / `cognee-cli push` exports to COGX 1.0, packs it as a
+  `.cogx.tar.gz` and uploads it. The receiving instance must run a cognee
+  that reads 1.0; an older one rejects the upload.
 - `export(..., include_permissions=True)` also writes `permissions.json`
-  with the dataset owner and ACL grants, **including password hashes**, so
-  the restore recreates working accounts. Treat that archive as a secret.
-- An archive written by a newer major COGX version is rejected with a
-  `ValueError`; upgrade cognee on the importing side.
+  with the dataset owner and ACL grants, **including password hashes**.
+  Treat that bundle as a secret. It is applied only on request, by a
+  superuser: `OMPSource(path, apply_permissions=True)`.
+- A cognee older than 1.0 support rejects a 1.0 bundle with a `ValueError`;
+  upgrade it.
+
+`await cognee.lookup(identifier, rev=None, origin=None)` (HTTP:
+`POST /omp/lookup`) reads one memory by the identifier an export gave it, in
+the datasets the caller may read: `{"results": [{"memory": {...}}]}`, one
+entry per head, or `{"error": "not_found"}` for an unknown, forgotten or
+unreadable one. `origin` defaults to this store's own; pass the exporter's
+for an imported memory. `GET /omp/info` states which OMP runtime calls the
+server offers.
+
+COGX 0.2 archives (a directory with one JSONL file per record kind:
+`documents`, `episodes`, `entities`, `facts`, `memories`, `memory_blocks`,
+plus `nodes.jsonl`) still import. Their content records, and the records of
+the Mem0, Zep, Letta and LangMem importers, go through the same receiving
+path under the origin `source:<system>`; importing the same records again
+is `unchanged`, and changed content replaces the previous version (which
+needs `delete`). Their graph records load as before.
 
 ## Pitfalls
 

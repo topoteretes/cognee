@@ -93,7 +93,7 @@ class GeminiAdapter(GenericAPIAdapter):
         self.instructor_mode = instructor_mode if instructor_mode else self.default_instructor_mode
 
         self.aclient = instructor.from_litellm(
-            litellm.acompletion, mode=instructor.Mode(self.instructor_mode)
+            litellm.acompletion, async_client=True, mode=instructor.Mode(self.instructor_mode)
         )
 
     @observe(as_type="generation")

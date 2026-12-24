@@ -23,6 +23,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from cognee.infrastructure.databases.vector.config import get_vectordb_config
 from cognee.infrastructure.databases.vector.embeddings.vector_size import engine_vector_size
 from cognee.modules.data.methods.get_data_ids_by_dataset import get_data_ids_by_dataset
 from cognee.shared.logging_utils import get_logger
@@ -47,6 +48,14 @@ def backend_access_control_enabled() -> bool:
     return backend_access_control_enabled()
 
 
+def _index_rows_per_write() -> int:
+    # Imported at call time, like the id functions below: the improve package
+    # imports the stages, whose pipelines lead back to this module.
+    from cognee.modules.improve.config import get_improve_config
+
+    return get_improve_config().index_rows_per_write
+
+
 def dataset_route_ids(dataset_id: UUID | str, document_ids: list[UUID | str]) -> list[str]:
     """The routing row ids a dataset can have: its root, then one bucket per document."""
     # The id functions live with the index that writes the nodes; imported here
@@ -64,7 +73,10 @@ def dataset_route_ids(dataset_id: UUID | str, document_ids: list[UUID | str]) ->
 
 
 async def sync_dataset_routes(
-    dataset_id: str, desired: list[GlobalContextSummary], index_engine
+    dataset_id: str,
+    desired: list[GlobalContextSummary],
+    index_engine,
+    rows_per_step: int | None = None,
 ) -> int:
     """Make the dataset's routing rows equal to ``desired``; returns how many rows changed.
 
@@ -83,9 +95,21 @@ async def sync_dataset_routes(
     schema stores that shape). One embedding model for the deployment is what
     makes the copy correct, and it is the assumption routing rests on anyway
     (the width check above is its guard).
+
+    The rows are compared and copied ``rows_per_step`` at a time, never all at
+    once: a row is copied with its vector. Left out, ``rows_per_step`` is
+    ``IMPROVE_INDEX_ROWS_PER_WRITE``, the size of the index's own writes.
+
+    A sync that writes or deletes rows compacts the routing collection
+    afterwards. A compaction failure is logged and does not fail the sync.
     """
     if not backend_access_control_enabled():
         return 0
+    if rows_per_step is None:
+        rows_per_step = _index_rows_per_write()
+    if rows_per_step < 1:
+        # A negative size would compare and copy nothing and say nothing.
+        raise ValueError(f"rows_per_step must be >= 1, got {rows_per_step}.")
 
     engine = await get_dataset_route_engine()
     if not await routing_width_matches(engine):
@@ -95,18 +119,27 @@ async def sync_dataset_routes(
     addressable = set(dataset_route_ids(dataset_id, documents.get(UUID(dataset_id), [])))
     wanted = {str(summary.id): summary for summary in desired if str(summary.id) in addressable}
 
-    existing = {
-        str(row.id): (row.payload or {}).get("text")
-        for row in await engine.retrieve(DATASET_ROUTE_COLLECTION, list(addressable))
-    }
-    stale = [UUID(row_id) for row_id in existing if row_id not in wanted]
-    changed = [
-        summary for row_id, summary in wanted.items() if existing.get(row_id) != summary.text
-    ]
+    stale: list[UUID] = []
+    unchanged: set[str] = set()
+    row_ids = sorted(addressable)
+    for start in range(0, len(row_ids), rows_per_step):
+        page = row_ids[start : start + rows_per_step]
+        existing = {
+            str(row.id): (row.payload or {}).get("text")
+            for row in await engine.retrieve(DATASET_ROUTE_COLLECTION, page)
+        }
+        stale.extend(UUID(row_id) for row_id in existing if row_id not in wanted)
+        unchanged.update(
+            row_id
+            for row_id, text in existing.items()
+            if row_id in wanted and text == wanted[row_id].text
+        )
+    changed = [summary for row_id, summary in wanted.items() if row_id not in unchanged]
     if stale:
         await engine.delete_data_points(DATASET_ROUTE_COLLECTION, stale)
-    if changed:
-        rows = await _index_rows(index_engine, dataset_id, changed)
+    for start in range(0, len(changed), rows_per_step):
+        batch = changed[start : start + rows_per_step]
+        rows = await _index_rows(index_engine, dataset_id, batch)
         try:
             await engine.upsert_raw_vectors(
                 DATASET_ROUTE_COLLECTION,
@@ -120,7 +153,7 @@ async def sync_dataset_routes(
                             if key != "vector"
                         },
                     }
-                    for summary in changed
+                    for summary in batch
                 ],
             )
         except NotImplementedError:
@@ -131,6 +164,21 @@ async def sync_dataset_routes(
                 dataset_id,
             )
             return len(stale)
+    if stale or changed:
+        # No cognify runs on the default store, so its compaction never
+        # reaches this collection. Each sync appends fragments here.
+        try:
+            await engine.compact(DATASET_ROUTE_COLLECTION)
+        except Exception:
+            # The rows are already committed and the callers have writes still
+            # to make (bucket edges, the rebuilt root), so a failed compaction
+            # must not fail the sync. The next sync that writes compacts again.
+            logger.warning(
+                "Compaction of the dataset routing collection failed after the sync of %s; "
+                "the rows are written.",
+                dataset_id,
+                exc_info=True,
+            )
     logger.info(
         "Dataset routing index for %s: %d row(s) written, %d removed",
         dataset_id,
@@ -226,6 +274,33 @@ async def copy_dataset_routes(dataset_id: UUID | str, index_engine) -> int:
         )
         return 0
     return len(rows)
+
+
+async def prepare_dataset_route_width(index_engine) -> None:
+    """Apply an explicit routing width before a refresh can remove existing routes."""
+    width = get_vectordb_config().vector_collection_dimensions.get(DATASET_ROUTE_COLLECTION)
+    if width is None or not backend_access_control_enabled():
+        return
+    route_engine = await get_dataset_route_engine()
+    if not await _embed_with_one_model(index_engine, route_engine):
+        return
+    stored = await route_engine.get_collection_vector_size(DATASET_ROUTE_COLLECTION)
+    if stored is None or stored == width:
+        return
+    # Only the model's full width is known to hold this model's vectors; any other
+    # was written by another model or cannot be shortened to ``width``.
+    model_width = await engine_vector_size(route_engine.embedding_engine)
+    if stored != model_width:
+        logger.warning(
+            "Dataset routing stays off: the routing collection holds %d-dimensional vectors, "
+            "neither the configured %d nor the embedding model's %d. Drop it "
+            "(prune_dataset_routes) to rebuild it.",
+            stored,
+            width,
+            model_width,
+        )
+        return
+    await route_engine.shorten_collection_vectors(DATASET_ROUTE_COLLECTION, width)
 
 
 async def _embed_with_one_model(index_engine, route_engine) -> bool:

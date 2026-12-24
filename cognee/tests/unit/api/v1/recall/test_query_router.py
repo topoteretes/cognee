@@ -72,10 +72,21 @@ GOLDEN = [
     # a count phrase that does not open the question is prose or a title
     ("I don't know how many people came, what did Alice say?", SearchType.HYBRID_COMPLETION),
     ("Tell me about the movie How Many Kinds of Love", SearchType.HYBRID_COMPLETION),
+    # list_question: a request that opens by asking for every record
+    ("List all scientists", SearchType.BROAD),
+    ("list every open ticket", SearchType.BROAD),
+    ("Please enumerate each failed deployment", SearchType.BROAD),
+    ("Name all the customers in Berlin", SearchType.BROAD),
+    ("Give me a complete list of suppliers", SearchType.BROAD),
+    ("Show the full list of releases", SearchType.BROAD),
+    # a list that is not asked for whole is often a summary
+    ("List the main risks of the plan", SearchType.HYBRID_COMPLETION),
+    ("Give me a list of ideas for the offsite", SearchType.HYBRID_COMPLETION),
+    # a list phrase that does not open the question is prose
+    ("We should list all options first, what did Bob propose?", SearchType.HYBRID_COMPLETION),
     # default
     ("Who won Nobel Prizes?", SearchType.HYBRID_COMPLETION),
     ("What did Einstein discover?", SearchType.HYBRID_COMPLETION),
-    ("List all scientists", SearchType.HYBRID_COMPLETION),
     ("Tell me something interesting", SearchType.HYBRID_COMPLETION),
     ("What is the return policy?", SearchType.HYBRID_COMPLETION),
     ("How do I reset my password?", SearchType.HYBRID_COMPLETION),
@@ -195,6 +206,16 @@ def test_code_wins_over_count():
 def test_count_wins_over_temporal():
     """TEMPORAL only reranks HYBRID's top results, so a dated count is BROAD's."""
     assert route_query("How many incidents happened in 2019?").rule == "count_question"
+
+
+def test_code_wins_over_list():
+    """BROAD reads document text and code has none, so a code question that lists is CODE's."""
+    assert route_query("List all callers of parse_config").rule == "code_question"
+
+
+def test_list_wins_over_temporal():
+    """TEMPORAL only reranks HYBRID's top results, so a dated complete list is BROAD's."""
+    assert route_query("List every incident in 2019").rule == "list_question"
 
 
 class TestRouteDecision:
@@ -351,14 +372,19 @@ class TestRoutingConstraints:
             search_type=ROUTER_FALLBACK_TYPE, rule="time_scoped_question", only_context=True
         )
 
-    def test_no_llm_sends_a_count_pick_to_the_fallback(self):
-        """BROAD writes its answer with an LLM, so with no LLM a count resolves to the
-        fallback too."""
-        decision = route_query(
-            "How many tickets are open?", RoutingConstraints(llm_available=False)
-        )
+    @pytest.mark.parametrize(
+        "query, rule",
+        [
+            ("How many tickets are open?", "count_question"),
+            ("List all open tickets", "list_question"),
+        ],
+    )
+    def test_no_llm_sends_a_broad_pick_to_the_fallback(self, query, rule):
+        """BROAD writes its answer with an LLM, so with no LLM a count or a complete list
+        resolves to the fallback too."""
+        decision = route_query(query, RoutingConstraints(llm_available=False))
         assert decision == RouteDecision(
-            search_type=ROUTER_FALLBACK_TYPE, rule="count_question", only_context=True
+            search_type=ROUTER_FALLBACK_TYPE, rule=rule, only_context=True
         )
 
     @pytest.mark.parametrize("search_type", sorted(CYPHER_TYPES, key=lambda s: s.value))
@@ -419,6 +445,7 @@ class TestNodeNameScopedRouting:
         [
             ("What calls parse_config?", "code_question"),
             ("How many tickets are open?", "count_question"),
+            ("List all open tickets", "list_question"),
         ],
     )
     def test_a_type_that_cannot_apply_the_filter_resolves_to_the_fallback(self, query, rule):

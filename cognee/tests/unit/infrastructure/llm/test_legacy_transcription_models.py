@@ -11,7 +11,8 @@ deployment sends media to the wrong model instead of reporting that the setting
 did nothing.
 """
 
-from unittest.mock import patch
+from contextlib import ExitStack
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -46,8 +47,22 @@ def _client(provider: str, model: str, **overrides):
         **overrides,
     )
     factory._get_llm_client_cached.cache_clear()
-    with patch.object(factory, "get_llm_context_config", return_value=config):
-        return factory.get_llm_client()
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(factory, "get_llm_context_config", return_value=config))
+        if provider == "anthropic":
+            stack.enter_context(patch("anthropic.DefaultAsyncHttpxClient"))
+            sdk = stack.enter_context(patch("anthropic.AsyncAnthropic"))
+            sdk.return_value.messages.create = AsyncMock()
+        elif provider == "mistral":
+            from cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.mistral import (
+                adapter,
+            )
+
+            stack.enter_context(patch.object(adapter, "Mistral"))
+        try:
+            return factory.get_llm_client()
+        finally:
+            factory._get_llm_client_cached.cache_clear()
 
 
 def _skip_without(requires, provider):

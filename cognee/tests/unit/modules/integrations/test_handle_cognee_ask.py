@@ -6,6 +6,7 @@ text is built from the search results. Asking itself is ``handle_cognee_mention.
 import json
 
 import pytest
+import pytest_asyncio
 
 from cognee.modules.integrations.slack.handle_cognee_ask import _format_answer
 
@@ -414,8 +415,52 @@ async def _stored_score(credential, member, qa_id):
     return entries[0].feedback_score if entries else "missing"
 
 
+@pytest_asyncio.fixture
+async def answer_records(monkeypatch, tmp_path):
+    """Use a real isolated cache regardless of environment or test ordering.
+
+    These tests exercise answer ownership and cache deletion. Vector cleanup is
+    covered by session lifecycle tests and must not require a model download here.
+    """
+    import importlib
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.cache.sql.SqlCacheAdapter import SqlCacheAdapter
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.session_lifecycle.models import SessionRecord
+
+    engine = get_relational_engine()
+    async with engine.get_async_session() as db:
+        previous = set(
+            (await db.execute(select(SessionRecord.user_id, SessionRecord.session_id))).all()
+        )
+    cache = SqlCacheAdapter(
+        f"sqlite+aiosqlite:///{tmp_path / 'answers.db'}", session_ttl_seconds=None
+    )
+    factory = importlib.import_module("cognee.infrastructure.session.get_session_manager")
+    deletion = importlib.import_module("cognee.modules.session_lifecycle.delete_session")
+    monkeypatch.setattr(factory, "get_cache_engine", lambda: cache)
+    monkeypatch.setattr(deletion, "delete_session_qa_vectors", AsyncMock())
+    monkeypatch.setattr(
+        "cognee.infrastructure.session.session_manager.delete_session_qa_vectors", AsyncMock()
+    )
+    try:
+        yield cache
+    finally:
+        await cache.close()
+        # SessionManager also records best-effort relational metrics. Remove
+        # this test's rows so later invalidation tests see only their own data.
+        async with engine.get_async_session() as db:
+            current = set(
+                (await db.execute(select(SessionRecord.user_id, SessionRecord.session_id))).all()
+            )
+        await deletion._delete_session_rows(list(current - previous))
+
+
 @pytest.mark.asyncio
-async def test_the_asker_rates_an_answer_and_a_second_click_changes_the_rating():
+async def test_the_asker_rates_an_answer_and_a_second_click_changes_the_rating(answer_records):
     """👍 is 5 and 👎 is 1 on the answer's own session Q&A, kept under the workspace's
     owner with the graph elements it used, so improve's feedback_weights stage can apply it.
     A second click stores its score in place of the first."""
@@ -442,7 +487,7 @@ async def test_the_asker_rates_an_answer_and_a_second_click_changes_the_rating()
 
 
 @pytest.mark.asyncio
-async def test_someone_else_cannot_rate_an_answer_they_did_not_ask_for():
+async def test_someone_else_cannot_rate_an_answer_they_did_not_ask_for(answer_records):
     """The button value is the answer's random id alone; the rater is the signed payload's
     user. Another member's click finds no answer in their own session and changes nothing."""
     from unittest.mock import AsyncMock, patch
@@ -466,7 +511,9 @@ async def test_someone_else_cannot_rate_an_answer_they_did_not_ask_for():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scoped_to_owner", [True, False], ids=["disconnect", "uninstall"])
-async def test_forgetting_a_workspace_deletes_every_answer_record(monkeypatch, scoped_to_owner):
+async def test_forgetting_a_workspace_deletes_every_answer_record(
+    monkeypatch, scoped_to_owner, answer_records
+):
     """An answer's record quotes the workspace's memory. Its session_records row is written
     best-effort (a locked database is swallowed), so disconnect and uninstall cannot find the
     records through those rows alone: the session cache itself is the source of truth, as
@@ -502,7 +549,9 @@ async def test_forgetting_a_workspace_deletes_every_answer_record(monkeypatch, s
 
 
 @pytest.mark.asyncio
-async def test_forgetting_a_workspace_keeps_other_owners_and_other_teams_unless_asked():
+async def test_forgetting_a_workspace_keeps_other_owners_and_other_teams_unless_asked(
+    answer_records,
+):
     """A disconnect removes what is kept under the disconnecting owner; an uninstall also
     removes what an earlier owner of the workspace kept. Another team's answers, even one
     whose id starts with this team's, are never touched."""

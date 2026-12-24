@@ -20,8 +20,10 @@ class LLMCallRecord(BaseModel):
     ``system_prompt``, ``text_input`` and ``output`` are the only fields that can
     hold user content. They are set only when the record was built with content
     included (``content_included``); the lengths and the system prompt hash are
-    always set, so scrubbed records can still be grouped by prompt and size.
+    always based on original content. ``content_scrubbed`` marks records whose
+    included text was processed by the local PII scrubber.
 
+    ``tenant_id`` is the Cloud customer, set only on records sent to the proxy.
     ``stage`` is the model stage that chose the call's model settings
     (extraction, summarization or query), or None outside one. ``caller`` names
     the enclosing piece of cognee work (``caller_scope``), and ``chunk_id`` the
@@ -33,6 +35,7 @@ class LLMCallRecord(BaseModel):
 
     schema_version: int = SCHEMA_VERSION
     event_id: UUID = Field(default_factory=uuid4)
+    tenant_id: UUID | None = None
     started_at: datetime
     duration_ms: float
 
@@ -55,6 +58,7 @@ class LLMCallRecord(BaseModel):
     output_chars: int | None
 
     content_included: bool
+    content_scrubbed: bool = False
     system_prompt: str | None = None
     text_input: str | None = None
     output: str | None = None

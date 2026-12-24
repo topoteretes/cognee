@@ -2,7 +2,7 @@ import os
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from cognee.exceptions import CogneeConfigurationError
@@ -10,6 +10,13 @@ from cognee.shared.data_models import DefaultContentPrediction, SummarizedConten
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("cognify.config")
+
+# The chunk size, in tokens, a call cuts with when neither it nor DEFAULT_CHUNK_SIZE
+# names one. Not the setting's own default, because the two are lowered differently:
+# this value gives way silently to the automatic size (the embedding token limit,
+# half the LLM context) where that is smaller, while a size somebody set is kept up
+# to the embedding token limit and reported when it has to be lowered.
+BUILT_IN_DEFAULT_CHUNK_SIZE = 2048
 
 
 class CognifyConfig(BaseSettings):
@@ -21,10 +28,21 @@ class CognifyConfig(BaseSettings):
     # texts, one per line, no LLM call. "llm": one LLM call per chunk.
     summary_method: Literal["llm", "from_extraction"] = "from_extraction"
     chunks_per_batch: int | None = None
+    # The chunk size, in tokens, every call that passes none uses: cognify(),
+    # remember(), the CLI, the API and cognee's own pipelines (env:
+    # DEFAULT_CHUNK_SIZE). Unset (default): BUILT_IN_DEFAULT_CHUNK_SIZE, or the
+    # automatic size where that is smaller. A value above the embedding token limit
+    # is lowered to it (see resolve_chunk_size).
+    default_chunk_size: int | None = Field(default=None, gt=0)
     # The chunker every call that names none uses: cognify(), remember(), update(),
     # the CLI, the API and cognee's own pipelines (env: DEFAULT_CHUNKER). TextChunker,
     # or a name added with register_chunker() in every process that reads it.
     default_chunker: str = "TextChunker"
+    # Per-document chunkers by the source file's mime type, as a JSON object of mime
+    # type to registered chunker name (env: CHUNKER_BY_TYPE), e.g.
+    # {"text/markdown": "MarkdownChunker"}. Applies only where a call uses the default
+    # chunker; wins over register_chunker(for_types=...) for a type both set.
+    chunker_by_type: str = ""
     # Write chunks (and their documents) to the graph and vector stores right
     # after chunking, before the LLM extraction (env: EARLY_CHUNK_INDEXING).
     # On (default): chunk-based searches answer while entities are still being
@@ -64,11 +82,20 @@ class CognifyConfig(BaseSettings):
     gliner_inference_threads: int = Field(default=0, ge=0)
     model_config = SettingsConfigDict(extra="allow")
 
+    @field_validator("default_chunk_size", mode="before")
+    @classmethod
+    def _blank_default_chunk_size_is_unset(cls, value: object) -> object:
+        """``DEFAULT_CHUNK_SIZE=`` with no value means unset, like a blank DEFAULT_CHUNKER."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     def to_dict(self) -> dict:
         return {
             "classification_model": self.classification_model,
             "summarization_model": self.summarization_model,
             "chunks_per_batch": self.chunks_per_batch,
+            "default_chunk_size": self.default_chunk_size,
             "early_chunk_indexing": self.early_chunk_indexing,
             "provenance_tracking": self.provenance_tracking,
             "graph_extractor": self.graph_extractor,
@@ -77,6 +104,7 @@ class CognifyConfig(BaseSettings):
             "gliner_inference_threads": self.gliner_inference_threads,
             "summary_method": self.summary_method,
             "default_chunker": self.default_chunker,
+            "chunker_by_type": self.chunker_by_type,
         }
 
 
@@ -106,10 +134,32 @@ def _warn_if_triplet_embedding_is_set() -> None:
         )
 
 
+LEGACY_CHUNK_SETTINGS = ("CHUNK_SIZE", "CHUNK_OVERLAP", "CHUNK_STRATEGY")
+
+
+def _warn_if_legacy_chunk_settings_are_set() -> None:
+    """A set CHUNK_SIZE would otherwise look like it sized the chunks cognify cuts.
+
+    These variables only configure the standalone chunk engines in
+    ``cognee.infrastructure.data.chunking``, which no cognee pipeline uses. Called
+    from the cached read, so the warning fires once per process.
+    """
+    found = [name for name in LEGACY_CHUNK_SETTINGS if os.getenv(name) is not None]
+    if found:
+        logger.warning(
+            "%s %s no effect on remember() or cognify(). Set DEFAULT_CHUNK_SIZE (tokens) or "
+            "pass chunk_size= for the chunk size, and DEFAULT_CHUNKER or chunker= for the "
+            "chunker.",
+            ", ".join(found),
+            "has" if len(found) == 1 else "have",
+        )
+
+
 @lru_cache
 def get_cognify_config():
     _warn_if_contradiction_detection_is_set()
     _warn_if_triplet_embedding_is_set()
+    _warn_if_legacy_chunk_settings_are_set()
     return CognifyConfig()
 
 

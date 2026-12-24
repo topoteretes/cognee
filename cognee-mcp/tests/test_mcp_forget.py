@@ -48,7 +48,7 @@ async def test_forget_data_item_success_reads_as_deleted(monkeypatch):
 
     monkeypatch.setattr(server, "cognee_client", RecordingForgetClient(_receipt("success")))
 
-    [reply] = await server.forget(dataset="ds", data_id=DATA_ID)
+    [reply] = await server.forget(dataset_id=DATASET_ID, data_id=DATA_ID)
 
     assert reply.text == f"Data item '{DATA_ID}' deleted (status=success)."
 
@@ -60,7 +60,7 @@ async def test_forget_data_item_not_found_never_reads_as_deleted(monkeypatch):
     fake_client = RecordingForgetClient(_receipt("not_found"))
     monkeypatch.setattr(server, "cognee_client", fake_client)
 
-    [reply] = await server.forget(dataset="ds", data_id=DATA_ID)
+    [reply] = await server.forget(dataset_id=DATASET_ID, data_id=DATA_ID)
 
     assert "not found" in reply.text
     assert "nothing was deleted" in reply.text
@@ -70,7 +70,7 @@ async def test_forget_data_item_not_found_never_reads_as_deleted(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_forget_dataset_wording_is_unchanged(monkeypatch):
+async def test_forget_dataset_identifies_the_deleted_uuid(monkeypatch):
     from src import server
 
     monkeypatch.setattr(
@@ -79,6 +79,6 @@ async def test_forget_dataset_wording_is_unchanged(monkeypatch):
         RecordingForgetClient({"dataset_id": DATASET_ID, "status": "success"}),
     )
 
-    [reply] = await server.forget(dataset="ds")
+    [reply] = await server.forget(dataset_id=DATASET_ID)
 
-    assert reply.text == "Dataset 'ds' deleted (status=success)."
+    assert reply.text == f"Dataset '{DATASET_ID}' deleted (status=success)."

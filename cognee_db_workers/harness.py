@@ -718,7 +718,8 @@ class SubprocessSession:
         self._respawn_factory = respawn_factory
         self._max_retries = max(0, int(max_retries)) if respawn_factory else 0
         self._replay_steps: list[ReplayStep] = []
-        self._handle_remap: dict[int, int] = {}
+        self._generation: int = 0
+        self._generation_remaps: list[dict[int, int]] = []
         # Per-request pending registry: request_id -> concurrent.futures.Future.
         # The reader thread sets ``set_result(resp)`` on the matching future;
         # both sync and async callers wait on the same primitive (sync via
@@ -1065,7 +1066,7 @@ class SubprocessSession:
                 raise SubprocessTransportError("Subprocess session is closed")
             self._pending[rid] = fut
 
-    def _issue(self, req: Request, timeout) -> Response:
+    def _issue(self, req: Request, timeout, generation: int) -> Response:
         """Single-shot sync RPC: register a future, send the request, block
         on ``future.result(timeout)``. ``try/finally`` pops the registry
         entry on every exit path (success, timeout, exception) so the
@@ -1080,7 +1081,7 @@ class SubprocessSession:
         self._check_alive()
         rid = next(self._id_counter)
         fut: concurrent.futures.Future = concurrent.futures.Future()
-        req_to_send = self._apply_remap(replace(req, request_id=rid))
+        req_to_send = self._apply_remap(replace(req, request_id=rid), generation)
         self._register_pending(rid, fut)
         try:
             self.touch()
@@ -1101,7 +1102,7 @@ class SubprocessSession:
             with self._pending_lock:
                 self._pending.pop(rid, None)
 
-    async def _issue_async(self, req: Request, timeout) -> Response:
+    async def _issue_async(self, req: Request, timeout, generation: int) -> Response:
         """Async counterpart of ``_issue``. Wraps the ``concurrent.futures.Future``
         for the current event loop and awaits with ``asyncio.wait_for`` so
         per-call deadlines work uniformly across sync / async callers.
@@ -1111,7 +1112,7 @@ class SubprocessSession:
         self._check_alive()
         rid = next(self._id_counter)
         fut: concurrent.futures.Future = concurrent.futures.Future()
-        req_to_send = self._apply_remap(replace(req, request_id=rid))
+        req_to_send = self._apply_remap(replace(req, request_id=rid), generation)
         self._register_pending(rid, fut)
         try:
             self.touch()
@@ -1175,10 +1176,11 @@ class SubprocessSession:
         certainly wedged at that point and issuing the same RPC against
         it would just time out again.
         """
+        generation = self._generation
         attempts_left = self._max_retries
         while True:
             try:
-                return self._issue(req, timeout)
+                return self._issue(req, timeout, generation)
             except TimeoutError:
                 if attempts_left <= 0 or not self._can_respawn():
                     raise
@@ -1201,10 +1203,11 @@ class SubprocessSession:
         the close-error to the awaiting coroutine.
         """
         loop = asyncio.get_running_loop()
+        generation = self._generation
         attempts_left = self._max_retries
         while True:
             try:
-                return await self._issue_async(req, timeout)
+                return await self._issue_async(req, timeout, generation)
             except TimeoutError:
                 if attempts_left <= 0 or not self._can_respawn():
                     raise
@@ -1221,17 +1224,19 @@ class SubprocessSession:
     def _can_respawn(self) -> bool:
         return self._respawn_factory is not None and not self._shutdown_requested
 
-    def _apply_remap(self, req: Request) -> Request:
-        """After a successful respawn, previously-allocated handle ids are
-        dead. Any in-flight Request still referring to an old id gets
-        rewritten to the new id recorded in ``_handle_remap``.
+    def _apply_remap(self, req: Request, generation: int) -> Request:
+        """Rewrite ``req.handle_id`` across any respawns that occurred since
+        ``generation``. Requests originating in the current generation
+        (``generation >= self._generation``) are never rewritten.
         """
-        if not self._handle_remap or req.handle_id is None:
+        if req.handle_id is None or generation >= self._generation:
             return req
-        new_id = self._handle_remap.get(req.handle_id)
-        if new_id is None:
-            return req
-        return replace(req, handle_id=new_id)
+        hid: int | None = req.handle_id
+        for remap in self._generation_remaps[generation:]:
+            hid = remap.get(hid)
+            if hid is None:
+                return req
+        return replace(req, handle_id=hid) if hid != req.handle_id else req
 
     def _resolve_deadline(self, timeout) -> tuple:
         """Collapse (``...``, ``None``, float) into ``(deadline, effective_timeout)``.
@@ -1388,24 +1393,8 @@ class SubprocessSession:
                     if old_id is not None:
                         new_remap[old_id] = resp.new_handle_id
 
-            # Compose this respawn's remap with the accumulated one so that
-            # in-flight Requests carrying a handle id from *any* previous
-            # incarnation (not just the immediately preceding one) get
-            # rewritten to the current generation's id.
-            #
-            # Illustration across two respawns:
-            #   prior self._handle_remap = {original -> id_A}   (after respawn #1)
-            #   this respawn's new_remap = {id_A -> id_B}       (replay promoted id_A to id_B)
-            # We want the composed remap to route both ``original`` and
-            # ``id_A`` to ``id_B``. Overwriting with ``new_remap`` alone would
-            # strand ``original`` — it would keep pointing at the now-dead
-            # ``id_A``.
-            composed: dict[int, int] = {}
-            for orig, intermediate in self._handle_remap.items():
-                composed[orig] = new_remap.get(intermediate, intermediate)
-            for old, new in new_remap.items():
-                composed.setdefault(old, new)
-            self._handle_remap = composed
+            self._generation_remaps.append(new_remap)
+            self._generation += 1
 
             # Replay finished, remap is final, reader can take over.
             # Clear the close flag and start the reader in that order so
@@ -1536,7 +1525,7 @@ class SubprocessSession:
         # pre-PEP-442). Clearing also lets the child's worker-side state —
         # held indirectly through the proxies — become collectable sooner.
         self._replay_steps.clear()
-        self._handle_remap.clear()
+        self._generation_remaps.clear()
 
     def _terminate(self, timeout: float = 2.0) -> None:
         """Force-terminate the worker process and wait until it has actually

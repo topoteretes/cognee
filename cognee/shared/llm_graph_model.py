@@ -525,7 +525,7 @@ def _llm_annotation_for(annotation: Any, cache: dict, strip_metadata: bool) -> A
     if origin is dict:
         key_type = _llm_annotation_for(args[0], cache, strip_metadata)
         value_type = _llm_annotation_for(args[1], cache, strip_metadata)
-        return dict[key_type, value_type]
+        return dict[key_type, value_type]  # ty:ignore[invalid-type-form] - runtime-built alias
 
     if _is_union(origin):
         return Union[tuple(_llm_annotation_for(arg, cache, strip_metadata) for arg in args)]  # noqa: UP007 - built from a runtime tuple; no | spelling
