@@ -19,8 +19,10 @@ writes until it is reopened.
 - In the failure examined byte by byte, the read was at position 122,880 of a file that
   held 135,432 bytes when read from macOS. The bytes existed; the container was told
   that the file had ended.
-- All five stores left by failed runs opened and read without errors on macOS, from
+- The five stores kept from failed runs opened and read without errors on macOS, from
   copies.
+- With this decision in place, three new datasets of about 105 KB each, one with a second
+  document of 109 KB, completed at the same time on 2026-12-24 without a checkpoint error.
 - About 3,294 checkpoints of a Ladybug-only write test on virtiofs did not fail. What in
   the full pipeline triggers the short read is not known.
 
