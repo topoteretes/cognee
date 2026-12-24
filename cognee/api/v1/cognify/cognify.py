@@ -518,10 +518,10 @@ async def cognify(
                 chunker DEFAULT_CHUNKER names (TextChunker when unset).
         ontology_file_path: Optional path, or comma-separated paths, to the ontology
                     used for both extraction schema planning and graph integration.
-        chunk_size: Maximum tokens per chunk. Auto-calculated based on LLM if None.
-                   Formula: min(embedding token limit, llm_max_completion_tokens // 2). A value
+        chunk_size: Maximum tokens per chunk. None uses DEFAULT_CHUNK_SIZE when it is
+                   set, else 2048, or less where the models take less:
+                   min(embedding token limit, llm_max_completion_tokens // 2). A value
                    above what the embedding model accepts is lowered to that limit with a warning.
-                   Default limits: ~512-8192 tokens depending on models.
                    Smaller chunks = more granular but potentially fragmented knowledge.
         chunks_per_batch: Number of chunks to be processed in a single batch in Cognify tasks.
         vector_db_config: Custom vector database configuration for embeddings storage.
@@ -595,10 +595,11 @@ async def cognify(
                  file that is already built and unchanged gets no vectors by
                  turning this on later, and a changed one gets them for its
                  changed facts only. Set it on the run that first builds the code.
+                 ``extract_first_lessons=True`` starts a background job that uses
+                 the host's LLM to extract lessons from local repository guidance
+                 files. It defaults to False regardless of ``DISTILLATION_MODE``.
                  The keys ``add()`` reads are accepted and ignored, so one dict
-                 serves both calls. While connected to a remote instance a
-                 batch_size other than the default or ``index_vectors=True`` is
-                 sent to it.
+                 serves both calls. Remote calls send non-default options.
         summary_method: How the standard pipeline writes each chunk's summary. "llm"
                  makes one LLM call per chunk; "from_extraction" joins the chunk's
                  extracted types and relation texts with no LLM call, and a chunk
@@ -978,7 +979,9 @@ async def cognify(
                 batch_size=code_graph_batch_size, index_vectors=index_vectors
             ),
             CognifyRoute.CODE_REPO: get_code_repo_tasks(
-                batch_size=code_graph_batch_size, index_vectors=index_vectors
+                batch_size=code_graph_batch_size,
+                index_vectors=index_vectors,
+                extract_first_lessons=codegraph.get("extract_first_lessons", False),
             ),
         }
 

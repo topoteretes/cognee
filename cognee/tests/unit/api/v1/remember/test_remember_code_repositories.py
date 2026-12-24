@@ -185,6 +185,15 @@ async def test_code_only_repositories_probe_no_provider_and_run_no_improve(env, 
 
 
 @pytest.mark.asyncio
+async def test_code_only_remember_can_request_first_lessons_without_session_improve(env):
+    config = {**CODE_ONLY, "extract_first_lessons": True}
+    await _remember(env, "/local/repo", codegraph_config=config)
+
+    assert env.cognify.await_args.kwargs["codegraph_config"] == config
+    env.improve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_embedding_the_code_keeps_the_provider_checks(env):
     await _remember(env, "/local/repo", codegraph_config={**CODE_ONLY, "index_vectors": True})
 
@@ -194,10 +203,16 @@ async def test_embedding_the_code_keeps_the_provider_checks(env):
 
 @pytest.mark.asyncio
 async def test_declared_repositories_with_their_documents_are_improved(env):
-    await _remember(env, "/local/repo", codegraph_config={"treat_as_repository": True})
+    await _remember(
+        env,
+        "/local/repo",
+        codegraph_config={"treat_as_repository": True},
+        distillation_mode="coding",
+    )
 
     assert env.add.await_args.kwargs["skip_connection_test"] is False
     env.improve.assert_awaited_once()
+    assert env.improve.await_args.kwargs["distillation_mode"] == "coding"
 
 
 @pytest.mark.asyncio
@@ -284,7 +299,6 @@ async def test_a_key_given_both_ways_with_different_values_raises(env):
     ("kwargs", "message"),
     [
         ({"content_type": "code", "session_id": "s1"}, "session_id is not applicable"),
-        ({"content_type": "code", "branch": "dev"}, "branch is supported only without"),
         ({"codegraph_config": CODE_ONLY, "session_id": "s1"}, "only for permanent ingestion"),
         ({"codegraph_config": CODE_ONLY, "content_type": "skills"}, "only for permanent"),
         ({"codegraph_config": CODE_ONLY, "dry_run": True}, "only for permanent ingestion"),
@@ -299,6 +313,17 @@ async def test_options_no_path_would_read_are_refused(env, kwargs, message):
         await _remember(env, "/local/repo", **kwargs)
 
     env.add.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore::FutureWarning")
+@pytest.mark.parametrize(
+    "kwargs", [{"codegraph_config": {"branch": "dev"}}, {"branch": "dev"}], ids=["key", "alias"]
+)
+async def test_the_code_content_type_clones_the_branch_asked_for(env, kwargs):
+    await _remember(env, "https://github.com/org/repo", content_type="code", **kwargs)
+
+    assert env.add.await_args.kwargs["codegraph_config"] == {**CODE_ONLY, "branch": "dev"}
 
 
 @pytest.mark.asyncio
@@ -359,6 +384,9 @@ async def test_a_remote_instance_is_sent_either_spelling_as_given(env, monkeypat
 
     await _remember(env, "https://github.com/org/repo", codegraph_config=CODE_ONLY)
     assert client.remember.await_args.kwargs["codegraph_config"] == CODE_ONLY
+    config = {**CODE_ONLY, "extract_first_lessons": True}
+    await _remember(env, "/srv/repo", codegraph_config=config)
+    assert client.remember.await_args.kwargs["codegraph_config"] == config
     env.add.assert_not_awaited()
 
 

@@ -52,6 +52,7 @@ features, cookbooks build an application.** See [Contributing](#-contributing-a-
 | [`global_context_index.py`](guides/global_context_index.py) | Building the index with `improve(build_global_context_index=True)` and updating it incrementally |
 | [`global_context_index_recall.py`](guides/global_context_index_recall.py) | What `include_global_context_index` adds to `GRAPH_COMPLETION` retrieval |
 | [`importance_weight.py`](guides/importance_weight.py) | Boosting specific memories in retrieval ranking |
+| [`portable_memory_cogx.py`](guides/portable_memory_cogx.py) | Moving a dataset as a COGX 1.0 (Open Memory Protocol) file: `export(format="cogx_inline")`, `lookup` by identifier, a forget that travels as a tombstone, and the import receipt (no LLM call) |
 
 ### Retrieval
 | Script | Demonstrates |
@@ -76,7 +77,7 @@ features, cookbooks build an application.** See [Contributing](#-contributing-a-
 | [`ontology_quickstart.py`](guides/ontology_quickstart.py) | Grounding extraction in an OWL ontology |
 | [`entity_deduplication.py`](guides/entity_deduplication.py) | Merging duplicate entities (dry-run, then real) |
 | [`consolidate_entity_descriptions_example.py`](guides/consolidate_entity_descriptions_example.py) | Deprecated: `review_conflicts.py` reviews facts instead and leaves descriptions as extracted |
-| [`low_level_llm.py`](guides/low_level_llm.py) | Direct LLM-gateway structured output |
+| [`low_level_llm.py`](guides/low_level_llm.py) | Direct LLM-gateway structured output and optional scrubbed call export |
 
 ### Ingestion
 | Script | Demonstrates |

@@ -1,3 +1,5 @@
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
 pytest.importorskip("anthropic")
@@ -34,31 +36,18 @@ def _build_client(monkeypatch, endpoint):
         _get_llm_client_cached.cache_clear()
 
 
-def test_llm_endpoint_is_used_as_anthropic_base_url(monkeypatch):
-    captured = {}
-    real = AnthropicAdapter.__init__.__globals__["anthropic"].AsyncAnthropic
-
-    def spy(**kwargs):
-        captured.update(kwargs)
-        return real(**kwargs)
-
-    monkeypatch.setattr(AnthropicAdapter.__init__.__globals__["anthropic"], "AsyncAnthropic", spy)
-    client = _build_client(monkeypatch, "https://gateway.example.test")
+@pytest.mark.parametrize(
+    ("endpoint", "expected_url"),
+    [("https://gateway.example.test", "https://gateway.example.test"), ("", None)],
+)
+def test_anthropic_base_url(monkeypatch, endpoint, expected_url):
+    with (
+        patch("anthropic.DefaultAsyncHttpxClient"),
+        patch("anthropic.AsyncAnthropic") as sdk_client,
+    ):
+        sdk_client.return_value.messages.create = AsyncMock()
+        client = _build_client(monkeypatch, endpoint)
 
     assert isinstance(client, AnthropicAdapter)
-    assert captured["base_url"] == "https://gateway.example.test"
-    assert client.endpoint == "https://gateway.example.test"
-
-
-def test_blank_endpoint_keeps_anthropic_default(monkeypatch):
-    captured = {}
-    real = AnthropicAdapter.__init__.__globals__["anthropic"].AsyncAnthropic
-
-    def spy(**kwargs):
-        captured.update(kwargs)
-        return real(**kwargs)
-
-    monkeypatch.setattr(AnthropicAdapter.__init__.__globals__["anthropic"], "AsyncAnthropic", spy)
-    _build_client(monkeypatch, "")
-
-    assert captured.get("base_url") is None
+    assert sdk_client.call_args.kwargs["base_url"] == expected_url
+    assert client.endpoint == endpoint

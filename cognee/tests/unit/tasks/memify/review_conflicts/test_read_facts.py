@@ -42,7 +42,7 @@ class Graph:
     async def get_nodes(self, ids):
         return [dict(self.nodes[node_id]) for node_id in ids if node_id in self.nodes]
 
-    async def get_filtered_graph_data(self, filters):
+    async def get_filtered_graph_data(self, filters, *, include_edges=True):
         self.filter_calls.append(filters)
         if "id" in filters[0]:
             return [
@@ -131,6 +131,8 @@ async def test_reads_competing_entities_and_full_sources_without_internal_nodes(
     graph.edge(alice, bob, "contradicts", edge_text="legacy")
     old_conflict = conflict(graph, dataset_id, acme, [alice, bob], [chunk])
     graph.edge(old_conflict, acme, "conflict_about", edge_text="disputed")
+    second_chunk = graph.node("second source", "DocumentChunk")
+    undated_chunk = graph.node("invalid date", "DocumentChunk")
     now = datetime(2025, 2, 1, tzinfo=timezone.utc)
     records = [
         EdgeEvidenceRecord(
@@ -139,14 +141,14 @@ async def test_reads_competing_entities_and_full_sources_without_internal_nodes(
         EdgeEvidenceRecord(
             UUID(first),
             uuid4(),
-            uuid4(),
+            UUID(second_chunk),
             0,
             "two",
             {"effective_date": "2024-12-31T23:30:00-02:00"},
             now,
         ),
         EdgeEvidenceRecord(
-            UUID(second), uuid4(), uuid4(), 0, "bad", {"effective_date": "invalid"}, now
+            UUID(second), uuid4(), UUID(undated_chunk), 0, "bad", {"effective_date": "invalid"}, now
         ),
         EdgeEvidenceRecord(
             UUID(statement), uuid4(), UUID(chunk), 0, "bad", {"effective_date": "invalid"}, now
@@ -181,6 +183,45 @@ async def test_reads_competing_entities_and_full_sources_without_internal_nodes(
 
 
 @pytest.mark.asyncio
+async def test_review_keeps_live_sources_outside_one_hop(setup, monkeypatch):
+    graph, _, ctx = setup
+    subject, value = graph.node("Acme"), graph.node("Alice")
+    edge = UUID(graph.edge(subject, value, "has_ceo"))
+    live = UUID(graph.node("surviving source", "DocumentChunk"))
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    records = [
+        EdgeEvidenceRecord(edge, uuid4(), live, 0, "live", {"effective_date": "2025-01-01"}, now)
+    ]
+    monkeypatch.setattr(read_facts, "get_edge_sources", answer_for_requested_edges(records))
+
+    scope = await read_facts.read_entity_facts([{}], ctx=ctx)
+
+    fact = scope.facts[str(edge)]
+    assert [source["chunk_id"] for source in fact["sources"]] == [str(live)]
+    assert fact["effective_date"] == "2025-01-01"
+    assert fact["observed_at"] == now
+
+
+@pytest.mark.asyncio
+async def test_review_refuses_evidence_that_cites_a_missing_chunk(setup, monkeypatch):
+    """A conflict would cite the chunk and its write would fail on the missing node."""
+    graph, _, ctx = setup
+    subject, value = graph.node("Acme"), graph.node("Alice")
+    edge = UUID(graph.edge(subject, value, "has_ceo"))
+    live = UUID(graph.node("surviving source", "DocumentChunk"))
+    retired = uuid4()
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    records = [
+        EdgeEvidenceRecord(edge, uuid4(), live, 0, "live", {}, now),
+        EdgeEvidenceRecord(edge, uuid4(), retired, 0, "old", {}, now),
+    ]
+    monkeypatch.setattr(read_facts, "get_edge_sources", answer_for_requested_edges(records))
+
+    with pytest.raises(ValueError, match=str(retired)):
+        await read_facts.read_entity_facts([{}], ctx=ctx)
+
+
+@pytest.mark.asyncio
 async def test_lost_citations_pending_writes_and_missing_subjects_are_recoverable(
     setup, monkeypatch
 ):
@@ -210,9 +251,9 @@ async def test_lost_citations_pending_writes_and_missing_subjects_are_recoverabl
     # The typed read already returned these properties; an ID reread is unnecessary.
     filtered = graph.get_filtered_graph_data
 
-    async def no_conflict_reread(filters):
+    async def no_conflict_reread(filters, **kwargs):
         assert dropped not in filters[0].get("id", [])
-        return await filtered(filters)
+        return await filtered(filters, **kwargs)
 
     monkeypatch.setattr(graph, "get_filtered_graph_data", no_conflict_reread)
 
@@ -223,6 +264,29 @@ async def test_lost_citations_pending_writes_and_missing_subjects_are_recoverabl
     assert result.conflicts[dropped]["values"] == [alice]
     assert untouched not in result.entities
     assert other_dataset not in result.conflicts
+
+
+@pytest.mark.asyncio
+async def test_cited_nodes_are_checked_in_pages_that_keep_no_chunk_text(setup, monkeypatch):
+    """Whether a conflict's chunks still exist is asked a page at a time, and only their kind is kept."""
+    graph, dataset_id, _ = setup
+    acme = graph.node("Acme")
+    chunks = [
+        graph.node(f"chunk {index}", "DocumentChunk", text="long " * 500) for index in range(7)
+    ]
+    whole = conflict(graph, dataset_id, acme, [], chunks)
+    lost = conflict(graph, dataset_id, acme, [], [*chunks[:2], str(uuid4())])
+    monkeypatch.setattr(read_facts, "NODE_KIND_PAGE_SIZE", 3)
+
+    stored = await read_facts.read_stored_conflicts(graph, dataset_id, None)
+
+    assert stored.ids_to_review == [lost]  # a chunk on a later page is still found missing
+    assert stored.ids_to_drop == []
+    assert whole in stored.by_id
+    id_reads = [filters[0]["id"] for filters in graph.filter_calls if "id" in filters[0]]
+    assert [len(page) for page in id_reads] == [3, 3, 3]  # 7 chunks, the subject, the lost id
+    kinds = await read_facts._read_node_kinds(graph, chunks)
+    assert kinds[chunks[0]] == {"type": "DocumentChunk", "is_internal": None}
 
 
 @pytest.mark.asyncio
@@ -361,9 +425,10 @@ async def test_subjects_need_a_value_group_or_a_stored_conflict(setup, monkeypat
     ]
     documents = [uuid4() for _ in claims + statements]
     documents[4] = documents[3]
+    sources = [graph.node("claim source", "DocumentChunk") for _ in claims] + chunks
     records = [
-        EdgeEvidenceRecord(UUID(edge_id), data_id, uuid4(), 0, "doc")
-        for edge_id, data_id in zip(claims + statements, documents)
+        EdgeEvidenceRecord(UUID(edge_id), data_id, UUID(source), 0, "doc")
+        for edge_id, data_id, source in zip(claims + statements, documents, sources)
     ]
     monkeypatch.setattr(read_facts, "get_edge_sources", AsyncMock(return_value=records))
     chunk = graph.node("cited", "DocumentChunk")
@@ -384,9 +449,12 @@ async def test_subjects_need_a_value_group_or_a_stored_conflict(setup, monkeypat
     since = datetime(2026, 1, 1, tzinfo=timezone.utc)
     later = since + timedelta(days=1)
     new_claim = graph.edge(dated, alice, "has_ceo")
+    new_chunk = graph.node("new source", "DocumentChunk")
     records += [
-        EdgeEvidenceRecord(UUID(new_claim), uuid4(), uuid4(), 0, "doc", observed_at=later),
-        EdgeEvidenceRecord(UUID(statements[0]), uuid4(), uuid4(), 0, "doc", observed_at=later),
+        EdgeEvidenceRecord(UUID(new_claim), uuid4(), UUID(new_chunk), 0, "doc", observed_at=later),
+        EdgeEvidenceRecord(
+            UUID(statements[0]), uuid4(), UUID(chunks[0]), 0, "doc", observed_at=later
+        ),
     ]
     result = await read_facts.read_entity_facts(
         [{}], entity_ids=[dated, disputed, paired, one_document, mixed_types], since=since, ctx=ctx
@@ -407,10 +475,10 @@ async def test_failed_node_reads_cannot_be_mistaken_for_deleted_entities(
     monkeypatch.setattr(graph, "get_nodes", permissive_read)
     filtered = graph.get_filtered_graph_data
 
-    async def failing_id_read(filters):
+    async def failing_id_read(filters, **kwargs):
         if "id" in filters[0]:
             raise RuntimeError("node read failed")
-        return await filtered(filters)
+        return await filtered(filters, **kwargs)
 
     monkeypatch.setattr(graph, "get_filtered_graph_data", failing_id_read)
     with pytest.raises(RuntimeError, match="node read failed"):

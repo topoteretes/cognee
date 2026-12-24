@@ -71,7 +71,9 @@ class CognifyPayloadDTO(InDTO):
         description=(
             "Options for the code files and repositories this run builds: 'index_vectors' "
             "(also embed the code facts; default false, since code search reads the graph) "
-            "and 'batch_size' (nodes per graph write, default 2000). The keys the add route "
+            "and 'batch_size' (nodes per graph write, default 2000). 'extract_first_lessons' "
+            "(default false) uses the server's LLM to write lessons from local repository "
+            "guidance files after indexing. The keys the add route "
             "reads are accepted and ignored. An unknown key or a mistyped value is a 400."
         ),
     )
@@ -106,8 +108,9 @@ class CognifyPayloadDTO(InDTO):
         default=None,
         examples=[None],
         description=(
-            "Maximum tokens per chunk (e.g. 4096). Leave null for automatic model-based "
-            "sizing. Larger chunks give more context per LLM extraction pass; smaller "
+            "Maximum tokens per chunk (e.g. 4096). Leave null for the server's default: "
+            "its DEFAULT_CHUNK_SIZE setting, else 2048, or less where the configured "
+            "models take less. Larger chunks give more context per LLM extraction pass; smaller "
             "chunks give finer-grained extraction at higher LLM cost."
         ),
     )
@@ -172,11 +175,21 @@ def get_cognify_router() -> APIRouter:
         - **run_in_background** (Optional[bool]): Whether to execute processing asynchronously. Defaults to False (blocking).
         - **graph_model** (Optional[dict]): JSON schema describing a custom graph model for entity extraction. When omitted or {}, the default KnowledgeGraph model is used.
         - **custom_prompt** (Optional[str]): Custom prompt for entity extraction and graph generation. If provided, this prompt will be used instead of the default prompts for knowledge graph extraction.
-        - **chunk_size** (Optional[int]): Maximum tokens per chunk. If omitted, Cognee chooses
-          a size from the configured LLM and embedding limits.
+        - **chunk_size** (Optional[int]): Maximum tokens per chunk. If omitted, the server's
+          default applies: its DEFAULT_CHUNK_SIZE setting, else 2048, or less where the
+          configured models take less.
         - **ontology_key** (Optional[List[str]]): Reference to one or more previously uploaded ontology files to use for knowledge graph construction.
         - **chunks_per_batch** (Optional[int]): Number of chunks to process per task batch in Cognify. Uses the pipeline default when omitted.
         - **data_per_batch** (Optional[int]): Maximum number of data items to process concurrently within a dataset. Defaults to 20.
+        - **codegraphConfig** (Optional[dict]): Options for the code files and repositories this run
+          builds: 'index_vectors' (also embed the code facts; default false, since code search reads
+          the graph) and 'batch_size' (nodes per graph write, default 2000). Set
+          `extract_first_lessons` to true to write lessons from local repository guidance files
+          in the background with the server's LLM (default false). The keys the add route
+          reads are accepted and ignored. An unknown key or a mistyped value is a 400.
+        - **dataIds** (Optional[List[UUID]]): Build only these data items in exactly one dataset. An
+          empty selection, or an id that is not a data item of that dataset, is rejected with HTTP
+          422.
 
         ## Response
         - **Blocking execution**: Complete pipeline run information with entity counts, processing duration, and success/failure status

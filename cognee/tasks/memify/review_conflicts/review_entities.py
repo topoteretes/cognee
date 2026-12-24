@@ -6,8 +6,9 @@ module decides which sections share a call, what a section too large for one cal
 leaves out, and how a failed call is retried.
 """
 
+import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
@@ -231,7 +232,7 @@ async def _review(
 
 async def review_entities(
     scope: ReviewScope, failed_entity_ids: list[str], skipped_entity_ids: list[str]
-) -> AsyncIterator[ConflictsToWrite | ConflictsToFinalize]:
+) -> AsyncGenerator[ConflictsToWrite | ConflictsToFinalize, None]:
     """Review the scope's subjects in LLM calls, and yield each call's conflicts to the writer.
 
     The conflicts the reader found to drop go first, and ``ConflictsToFinalize`` last. The calls
@@ -248,7 +249,11 @@ async def review_entities(
     system_prompt = render_prompt(PROMPT_FILE, {})
     tokenizer = get_llm_tokenizer()
     user_prompt_token_budget = _compute_user_prompt_token_budget(system_prompt, tokenizer)
-    comparisons = find_fact_comparisons(scope.facts, scope.nodes, scope.since)
+    # Off the event loop: pairing an entity's statements compares each with every other,
+    # which takes seconds for an entity thousands of chunks mention.
+    comparisons = await asyncio.to_thread(
+        find_fact_comparisons, scope.facts, scope.nodes, scope.since
+    )
     subject_ids = select_subject_ids(scope, comparisons)
     to_finalize = ConflictsToFinalize(dropped_conflict_ids=list(scope.conflict_ids_to_drop))
     if scope.conflict_ids_to_drop:

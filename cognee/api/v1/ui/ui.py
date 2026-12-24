@@ -524,20 +524,59 @@ def start_ui(
     """
     Start the cognee frontend UI server, optionally with the backend API server and MCP server.
 
+    This is the launcher behind ``cognee-cli -ui``, which enables all three servers. One call
+    gives a local web interface on this machine. The frontend runs in local mode
+    (``NEXT_PUBLIC_IS_CLOUD_ENVIRONMENT=false`` unless the environment already sets it), so
+    it talks to a cognee API at ``http://localhost:8000`` instead of the cloud service. The
+    frontend does not follow ``backend_port``; set ``COGNEE_BACKEND_URL`` to point it at
+    another address. With ``start_backend=True`` this call also starts that API; otherwise
+    the caller must already serve it, as the cookbook UI scripts do with an in-process
+    uvicorn server on port 8000.
+
     This function will:
-    1. Optionally start the cognee backend API server
+    1. Check that the frontend port and, if requested, the backend port are free
     2. Optionally start the cognee MCP server
-    3. Find the cognee-frontend directory (development) or download it (pip install)
-    4. Check if Node.js and npm are available (for development mode)
-    5. Install dependencies if needed (development mode)
-    6. Start the frontend server
-    7. Optionally open the browser
+    3. Optionally start the cognee backend API server
+    4. Find the cognee-frontend directory (development) or download it (pip install)
+    5. Check if Node.js and npm are available
+    6. Install dependencies if needed (``npm install`` when ``node_modules`` is missing)
+    7. Start the frontend server (``npm run dev``)
+    8. Optionally open the browser
+
+    The backend and MCP server bind to localhost only. The backend runs
+    ``cognee.api.client:app`` with ``DEFAULT_USER_PASSWORD`` set to ``default_password``
+    unless the environment already sets it. This lets the login form sign in as the default
+    user on a fresh install.
+
+    The MCP server is optional, and its failures do not stop the launch. It runs the
+    ``cognee/cognee-mcp:main`` Docker image with the SSE transport. If its port is in use,
+    the Docker daemon is unreachable, the image pull fails or ``docker run`` cannot be
+    launched, the launcher logs the reason and continues without it. A container that exits
+    after launch is not detected; its error shows in the ``[MCP]`` output. When
+    ``start_backend`` is True, MCP runs in API mode: it sends requests to the started
+    backend, and each MCP client sends an API key of that backend. The MCP server forwards
+    that key in the ``X-Api-Key`` header, where the API reads API keys. Otherwise it runs in
+    direct mode: it reads ``.env`` from the current working directory and needs an account
+    that callers can sign in with, such as ``DEFAULT_USER_PASSWORD`` in that file.
+
+    A checkout that contains ``cognee-frontend/`` uses it directly. A pip install downloads
+    the source archive of the GitHub tag that matches the installed cognee version, takes
+    ``cognee-frontend/`` from it and caches it in ``~/.cognee/ui-cache/`` until that version
+    changes.
+
+    This call blocks for several seconds while servers start (longer on the first download
+    or ``npm install``). In async code, run it in a worker thread, for example with
+    ``asyncio.to_thread``.
 
     Args:
-        pid_callback: Callback to notify with PID of each spawned process
+        pid_callback: Callback to notify with PID of each spawned process. The backend and
+            frontend report an int PID. The MCP server reports a ``(PID, container_name)``
+            tuple, because stopping it also requires removing its Docker container.
         port: Port to run the frontend server on (default: 3000)
         open_browser: Whether to open the browser automatically (default: True)
-        auto_download: If True, download frontend without prompting (default: False)
+        auto_download: If True, download frontend without prompting (default: False).
+            When False and no frontend is found, the user is asked on stdin; declining
+            returns None.
         start_backend: If True, also start the cognee API backend server (default: False)
         backend_port: Port to run the backend server on (default: 8000)
         start_mcp: If True, also start the cognee MCP server (default: False)
@@ -545,9 +584,14 @@ def start_ui(
 
     Returns:
         subprocess.Popen object representing the running frontend server, or None if failed
+        A busy frontend or backend port, an early backend or frontend exit, a declined or
+        failed download, missing Node.js/npm, a failed ``npm install`` or any other startup
+        exception (which is logged) causes a None result.
+        The UI is reachable once Next.js finishes compiling, which can be after this returns.
         Failed startup cleans up processes and containers created by this call.
         After successful startup, the caller owns shutdown of all resources reported
-        through pid_callback (including the MCP PID/container-name tuple).
+        through pid_callback (including the MCP PID/container-name tuple). Pass each
+        container name to :func:`remove_ui_container` and each PID to :func:`stop_ui_pid`.
 
     Example:
         >>> import cognee
@@ -563,7 +607,7 @@ def start_ui(
         >>> # Start frontend with MCP server
         >>> server = cognee.start_ui(dummy_callback, start_mcp=True)
         >>> # UI will be available at http://localhost:3000
-        >>> # MCP server will be available at http://127.0.0.1:8001/sse
+        >>> # MCP server will be available at http://localhost:8001/sse
         >>> # Track the callback's PIDs/container name to stop all servers later.
     """
     # Keep ownership until the entire startup succeeds. ExitStack also handles
@@ -668,7 +712,9 @@ def _start_ui(
                 "--name",
                 container_name,
                 "-p",
-                f"{mcp_port}:8000",
+                # Loopback only: like the backend this launcher starts, the MCP
+                # server is for this machine.
+                f"127.0.0.1:{mcp_port}:8000",
                 "--rm",
                 "-e",
                 "TRANSPORT_MODE=sse",
@@ -679,6 +725,10 @@ def _start_ui(
                     [
                         "-e",
                         f"API_URL=http://localhost:{backend_port}",
+                        # Clients send a cognee API key, and the API reads
+                        # API keys only from X-Api-Key.
+                        "-e",
+                        "COGNEE_API_AUTH_SCHEME=x-api-key",
                     ]
                 )
                 logger.info(
@@ -689,6 +739,11 @@ def _start_ui(
                 cwd = os.getcwd()
                 env_file = os.path.join(cwd, ".env")
                 docker_cmd.extend(["--env-file", env_file])
+                # Direct mode: callers sign in with a cognee account, and the
+                # browser is sent back to the address published above. Sign-in
+                # needs DEFAULT_USER_PASSWORD (or another account) in .env; the
+                # server does not start while nobody could sign in.
+                docker_cmd.extend(["-e", f"MCP_BASE_URL=http://localhost:{mcp_port}"])
 
             docker_cmd.append(image)
 
@@ -712,7 +767,7 @@ def _start_ui(
 
             mode_info = "API mode" if start_backend else "direct mode"
             logger.info(
-                f"✓ Cognee MCP server starting on http://127.0.0.1:{mcp_port}/sse ({mode_info})"
+                f"✓ Cognee MCP server starting on http://localhost:{mcp_port}/sse ({mode_info})"
             )
         except Exception:
             logger.exception("Failed to start MCP server with Docker")

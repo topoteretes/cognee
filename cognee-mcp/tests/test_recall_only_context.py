@@ -31,10 +31,10 @@ async def test_direct_client_passes_only_context_only_when_set():
     client = CogneeClient()
     client.cognee = SimpleNamespace(recall=AsyncMock(return_value=[]))
 
-    await client.recall("q", datasets=["d"], system_prompt="s", only_context=True)
+    await client.recall("q", system_prompt="s", only_context=True)
     assert client.cognee.recall.call_args.kwargs["only_context"] is True
 
-    await client.recall("q", datasets=["d"], system_prompt="s")
+    await client.recall("q", system_prompt="s")
     assert "only_context" not in client.cognee.recall.call_args.kwargs
 
 
@@ -50,8 +50,8 @@ async def test_api_client_sends_only_context_only_when_set():
     await client.client.aclose()
     client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
-        await client.recall("q", datasets=["d"], system_prompt="s", only_context=True)
-        await client.recall("q", datasets=["d"], system_prompt="s")
+        await client.recall("q", system_prompt="s", only_context=True)
+        await client.recall("q", system_prompt="s")
     finally:
         await client.close()
 

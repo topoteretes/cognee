@@ -8,10 +8,13 @@ from cognee.tasks.code_graph.config import CodeGraphConfig, validate_codegraph_c
 
 CODEGRAPH_CONFIG_DESCRIPTION = (
     "Options for code repositories, as a JSON object: 'include_documents' (default true; "
-    "false indexes the code graph only, leaving the README and docs out), "
+    "false skips ingesting the README and docs as ordinary documents), "
     "'treat_as_repository' (every raw_data entry is a repository path or git URL, cloned "
     "or used in place without detection), 'repo_credentials' (a token for cloning private "
-    "repository URLs), 'index_vectors' (also embed the code facts) and 'batch_size'."
+    "repository URLs), 'branch' (the branch to clone for repository URLs instead of the "
+    "remote's default; not for local paths), 'index_vectors' (also embed the code facts) "
+    "and 'batch_size'. On remember and cognify, 'extract_first_lessons' (default false) "
+    "uses the server's LLM to write lessons from local repository guidance files after indexing."
 )
 
 

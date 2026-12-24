@@ -662,7 +662,20 @@ def get_integrations_router():
     async def set_default_sync_policy(
         policy: SyncPolicy, user: User = Depends(get_authenticated_user)
     ) -> SyncPolicyDTO:
-        """Create or replace the caller's default sync policy. A pause is kept."""
+        """Create or replace the caller's default sync policy. A pause is kept.
+
+        ## Request Parameters
+        - **intervalMinutes** (int): Minutes between syncs: a listed preset or whole hours
+          within the custom range (see intervalPresets and customHours in the response); any
+          other value returns 400. A weekly interval takes exactly one weekday.
+        - **timezone** (str): IANA timezone name (e.g. Europe/Belgrade) in which the
+          weekdays and the next due slot are interpreted; a name absent from the tz database
+          returns 400. Defaults to 'UTC'.
+        - **weekdays** (Tuple[int, Ellipsis]): Local days on which the sync may run, 0
+          (Monday) through 6 (Sunday); duplicates are dropped and the days stored sorted. An
+          empty list or a day outside that range returns 400. Defaults to (0, 1, 2, 3, 4, 5,
+          6).
+        """
         return _sync_policy_dto(await save_sync_policy(user, user.id, policy))
 
     @integrations_router.delete("/sync/policy", status_code=204)
@@ -831,7 +844,7 @@ def get_integrations_router():
         returned key is shown once and never retrievable again.
 
         Provisioning never deletes a key. An agent already holding
-        ``MAX_USER_API_KEYS`` keys (default 10) answers 409 and nothing changes:
+        ``MAX_USER_API_KEYS`` keys (default 100) answers 409 and nothing changes:
         free a slot through ``DELETE /plugins/{plugin_key}/keys/{key_id}``.
         Provisioning does not revoke a leaked key either: revoke it the same
         way, or every key through ``DELETE /plugins/{plugin_key}``.
@@ -1571,6 +1584,19 @@ def get_integrations_router():
 
         ## Query Parameters
         - **account_id** (str, optional): As for POST /{provider}/sync.
+
+        ## Request Parameters
+        - **intervalMinutes** (int): Minutes between syncs for this connection: a listed
+          preset or whole hours within the custom range (see intervalPresets and customHours
+          in the response); any other value returns 400. A weekly interval takes exactly one
+          weekday.
+        - **timezone** (str): IANA timezone name (e.g. Europe/Belgrade) in which the
+          weekdays and the next due slot are interpreted; a name absent from the tz database
+          returns 400. Defaults to 'UTC'.
+        - **weekdays** (Tuple[int, Ellipsis]): Local days on which this connection may sync,
+          0 (Monday) through 6 (Sunday); duplicates are dropped and the days stored sorted.
+          An empty list or a day outside that range returns 400. Defaults to (0, 1, 2, 3, 4,
+          5, 6).
         """
         credential = await _connected_credential_or_404(
             user, _integration_or_404(provider), account_id

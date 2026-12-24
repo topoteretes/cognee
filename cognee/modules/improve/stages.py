@@ -305,7 +305,7 @@ class ExtractAgentContextStage(BaseStage):
     Delegates to ``agent_context_extraction.extract_pending_agent_context`` per
     session, sharing the watermark mid-session extraction uses.
     ``min_new_traces=1`` flushes whatever is still unprocessed before
-    distillation. With ``DISTILLATION_MODE=coding`` it delegates to
+    distillation. In coding mode it delegates to
     ``coding_unit_extraction.extract_coding_unit_context`` instead: the whole
     pending unit of work, once, with tool inputs and the final answer. That
     path needs no per-turn feedback analysis, so ``AUTO_FEEDBACK`` does not gate
@@ -412,6 +412,7 @@ class DistillSessionsStage(BaseStage):
         from cognee.modules.session_distillation.distill import DistillationCallsFailedError
         from cognee.modules.session_distillation.summary import publish_session_summary
 
+        mode = inputs.config.distillation_mode or "default"
         lessons: dict[str, list[dict]] = {"stored": [], "rejected": []}
 
         def report(session_id: str, stored: list[dict], rejected: list[dict]) -> None:
@@ -432,6 +433,7 @@ class DistillSessionsStage(BaseStage):
                     dataset=inputs.dataset_id,
                     user=inputs.user,
                     max_batches=inputs.config.distill_max_batches_per_run,
+                    distillation_mode=mode,
                     gate=(
                         await run_lesson_gate(inputs) if inputs.config.coding_distillation else None
                     ),
@@ -475,7 +477,10 @@ class DistillSessionsStage(BaseStage):
             try:
                 summaries += int(
                     await publish_session_summary(
-                        session_id, dataset=inputs.dataset_id, user=inputs.user
+                        session_id,
+                        dataset=inputs.dataset_id,
+                        user=inputs.user,
+                        distillation_mode=mode,
                     )
                 )
             except LLMPaymentRequiredError as e:
@@ -678,7 +683,12 @@ class ReviewConflictsStage(BaseStage):
             REVIEW_WATERMARK_KEY,
             exclude_operation_id=inputs.improve_operation_id,
         )
-        review = await review_conflicts(watermark, dataset=inputs.dataset, user=inputs.user)
+        review = await review_conflicts(
+            watermark,
+            dataset=inputs.dataset,
+            user=inputs.user,
+            config=inputs.review_conflicts_config,
+        )
         if review is None:
             result = _already_completed(self.name, REASON_NO_NEW_FACTS)
         else:
@@ -765,6 +775,7 @@ class GlobalContextIndexStage(BaseStage):
                 user=inputs.user,
                 dataset=inputs.dataset_id,
                 run_in_background=False,
+                config=inputs.global_context_index_config,
             )
             logger.info("improve: global context index updated")
             result = StageResult.from_pipeline_run(self.name, run_result)

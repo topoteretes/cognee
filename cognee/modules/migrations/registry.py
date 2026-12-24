@@ -21,6 +21,12 @@ from cognee.modules.migrations.versions.drop_name_keyed_dlt_staging import (
 from cognee.modules.migrations.versions.drop_name_keyed_dlt_staging import (
     migrate as drop_name_keyed_dlt_staging,
 )
+from cognee.modules.migrations.versions.drop_stale_chunk_evidence import (
+    downgrade as drop_stale_chunk_evidence_down,
+)
+from cognee.modules.migrations.versions.drop_stale_chunk_evidence import (
+    migrate as drop_stale_chunk_evidence,
+)
 from cognee.modules.migrations.versions.ladybug_graph_provenance_columns import (
     downgrade as ladybug_graph_provenance_columns_down,
 )
@@ -207,15 +213,28 @@ MIGRATIONS: list[Migration] = [
         down=pgvector_bit_indexes_down,
     ),
     # dlt staging used to be one database per dataset name, shared by every dataset of
-    # that name; it is now one per dataset id. Deletes the name-keyed staging database
-    # of the dataset and the dlt pipeline directories that loaded into it. Reverting
-    # restores nothing: the previous release stages again under the name.
+    # that name; it is now one per dataset id. Renames the name-keyed staging database
+    # of the dataset, and the pipeline states in it, to their id-keyed names, so its
+    # sources keep their staged rows and sync cursors. Only the one dataset of the
+    # name that imported through dlt receives the staging. Ambiguous staging stays in
+    # place. A rollback to 1.6.12 can delete stored documents at the next partial sync.
     Migration(
         slug="drop_name_keyed_dlt_staging",
         cognee_version="1.6.12",
         up=drop_name_keyed_dlt_staging,
         down_revision="pgvector_bit_indexes",
         down=drop_name_keyed_dlt_staging_down,
+    ),
+    # CLO-2078: incremental updates deleted retired chunks and kept their edge evidence,
+    # so conflict review cited missing nodes and failed. Deletes the evidence rows whose
+    # chunk the graph no longer holds. Reverting restores nothing: those rows cite
+    # nodes that are gone.
+    Migration(
+        slug="drop_stale_chunk_evidence",
+        cognee_version="1.6.16",
+        up=drop_stale_chunk_evidence,
+        down_revision="drop_name_keyed_dlt_staging",
+        down=drop_stale_chunk_evidence_down,
     ),
 ]
 

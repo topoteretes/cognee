@@ -102,7 +102,9 @@ async def test_a_config_that_declares_nothing_keeps_the_upload_path():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call", ["add", "remember"])
 @pytest.mark.parametrize(
-    "config", [{"include_documents": False}, {"repo_credentials": "tok"}], ids=["code", "token"]
+    "config",
+    [{"include_documents": False}, {"repo_credentials": "tok"}, {"branch": "dev"}],
+    ids=["code", "token", "branch"],
 )
 async def test_a_repository_url_the_options_are_for_travels_as_a_spec(call, config):
     """Uploaded as text the server would store a document holding a URL and detect nothing."""
@@ -112,6 +114,7 @@ async def test_a_repository_url_the_options_are_for_travels_as_a_spec(call, conf
     await getattr(client, call)([url, "a note"], "repos", codegraph_config=config)
 
     fields = _fields(server.posts[0][1])
+    assert json.loads(fields["codegraph_config"][0]) == config
     assert fields["raw_data"] == [url]
     assert len(fields["data"]) == 1  # the note is still a text upload
 

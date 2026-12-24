@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -548,6 +549,47 @@ def require_access_for_declared_repositories(data) -> None:
         require_server_path_access()
 
 
+def refuse_branch_for_local_specs(specs: list, branch: str | None) -> None:
+    """Raise when a branch is given and any declared repository spec is local.
+
+    Reads only the strings, never the disk, so ``remember()`` runs it before the
+    dataset exists or a background run starts, whether or not failures are
+    isolated. ``resolve_repo_source`` rejects it too, but only once its loop
+    reaches that spec.
+    """
+    if branch is None:
+        return
+    local_spec = next((spec for spec in specs if not is_remote_repo(spec)), None)
+    if local_spec is not None:
+        raise CodeRepositoryError(
+            message=f"branch is only supported for remote repositories, but '{local_spec}' "
+            "is a local path. Check the branch out in that directory instead.",
+            status_code=400,  # a caller mistake, not a failure
+        )
+
+
+def refuse_branch_for_local_directories(data, *, warn_only: bool) -> None:
+    """Raise (or, with ``warn_only``, warn) when ``data`` names a local directory.
+
+    For an ``add()`` with a branch: detection reads a local project from its
+    current checkout, and the branch cannot apply to it. Deferred import:
+    resolve_data_directories imports this module.
+    """
+    from cognee.tasks.ingestion.resolve_data_directories import local_directory_specs
+
+    local = local_directory_specs(data)
+    if not local:
+        return
+    message = (
+        f"branch is only supported for repository URLs, but '{local[0]}' is a local "
+        "directory, read from its current checkout. Check the branch out there instead."
+    )
+    if warn_only:
+        warnings.warn(message, UserWarning, stacklevel=3)
+        return
+    raise CodeRepositoryError(message=message, status_code=400)  # a caller mistake
+
+
 def check_declared_repositories(data, branch: str | None = None) -> list[tuple]:
     """Check every declared repository spec before anything is cloned or stored.
 
@@ -585,15 +627,7 @@ def check_declared_repositories(data, branch: str | None = None) -> list[tuple]:
             f"codegraph_config treat_as_repository: '{redact_repo_spec(not_a_repository)}' is "
             "not a repository path or git URL. Drop treat_as_repository to ingest it normally."
         )
-    # Before anything is cloned: resolve_repo_source rejects a branch for a
-    # local path too, but only once the loop reaches it.
-    if branch is not None:
-        local_spec = next((item for item in items if not is_remote_repo(item)), None)
-        if local_spec is not None:
-            raise CodeRepositoryError(
-                message=f"branch is only supported for remote repositories, but '{local_spec}' "
-                "is a local path. Check the branch out in that directory instead."
-            )
+    refuse_branch_for_local_specs(items, branch)
     return wrapped
 
 
@@ -652,6 +686,7 @@ async def extract_code_repo_graph(
     ctx: Optional["PipelineContext"] = None,
     code_graph_batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE,
     index_vectors: bool = False,
+    extract_first_lessons: bool = False,
 ) -> list:
     """Cognify CODE_REPO-route adapter: one enola run over the whole project.
 
@@ -678,12 +713,10 @@ async def extract_code_repo_graph(
     external_metadata (identical shape to classify_documents) and passes it
     down so every code node -- CodeRepository included -- carries it too.
 
-    Once a repository is indexed, its first lessons start as a background
-    operation of their own (``first_lessons.start_first_lessons``, coding
-    distillation only); this task does not wait for them.
+    With ``extract_first_lessons=True``, indexing starts a separate background
+    job to write lessons from repository guidance files using the host's LLM.
     """
     from cognee.infrastructure.files.utils.open_data_file import open_data_file
-    from cognee.modules.session_distillation.first_lessons import start_first_lessons
     from cognee.tasks.code_graph.cluster import load_dataset_cluster
     from cognee.tasks.code_graph.extract_code_graph import load_code_graph
 
@@ -717,18 +750,26 @@ async def extract_code_repo_graph(
             )
             logger.info("Code repo graph extracted for %s (%s).", repo_path, data_item.id)
 
-        start_first_lessons(data_item, getattr(ctx, "dataset", None), getattr(ctx, "user", None))
+        if extract_first_lessons:
+            from cognee.modules.session_distillation.first_lessons import start_first_lessons
+
+            start_first_lessons(
+                data_item, getattr(ctx, "dataset", None), getattr(ctx, "user", None)
+            )
 
     return data_documents
 
 
 def get_code_repo_tasks(
-    batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE, index_vectors: bool = False
+    batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    index_vectors: bool = False,
+    extract_first_lessons: bool = False,
 ) -> list:
     """The cognify CODE_REPO-route task list: one adapter task, no LLM stages.
 
     ``batch_size`` is the code graph's (see ``load_code_graph``);
-    ``index_vectors`` also embeds the code facts.
+    ``index_vectors`` also embeds the code facts. ``extract_first_lessons`` opts
+    into a separate LLM job after indexing.
     """
     from cognee.modules.pipelines.tasks.task import Task
 
@@ -738,5 +779,6 @@ def get_code_repo_tasks(
             needs_llm=False,
             code_graph_batch_size=batch_size,
             index_vectors=index_vectors,
+            extract_first_lessons=extract_first_lessons,
         )
     ]

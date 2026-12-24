@@ -15,7 +15,12 @@ Environment variables (prefix ``IMPROVE_``)::
     IMPROVE_FEEDBACK_ALPHA=0.1         # learning rate for feedback weights, (0, 1]
     IMPROVE_REVIEW_CONFLICTS=true      # review source facts and dated conflicts
     IMPROVE_REVIEW_INPUT_TOKENS=32000  # tokens one conflict-review call may send
+    IMPROVE_REVIEW_EVIDENCE_ROWS_PER_BATCH=1000  # evidence rows one conflict review batch reads
+    IMPROVE_REVIEW_CONCURRENT_BATCHES=1  # conflict review batches whose LLM calls wait together
+
     IMPROVE_GLOBAL_CONTEXT_INDEX=true  # build the global context index (dataset routing reads it)
+    IMPROVE_INDEX_DOCUMENTS_PER_PAGE=50  # documents one read of the index build covers
+    IMPROVE_INDEX_ROWS_PER_WRITE=100   # index nodes or routing rows one write of it holds
     IMPROVE_EFFECTIVE_DATE_KEY=effective_date  # document metadata source-date key
     IMPROVE_TRACE_WINDOW_STEPS=0       # agent trace steps per persisted document; 0 = all pending
     IMPROVE_TRACE_WINDOWS_PER_RUN=0    # max agent trace documents per run; 0 = drain
@@ -26,14 +31,67 @@ Environment variables (prefix ``IMPROVE_``)::
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    field_validator,
+    with_config,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from typing_extensions import TypedDict
 
+from cognee.shared.distillation import DistillationMode, validate_distillation_mode
 from cognee.shared.logging_utils import get_logger
 
 from .constants import DEFAULT_FEEDBACK_ALPHA
 
 logger = get_logger("improve")
+
+
+_BatchSize = Annotated[int, Field(ge=1)]
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class ReviewConflictsConfig(TypedDict, total=False):
+    """How much conflict review reads and runs at once, as ``improve(review_conflicts_config=...)``.
+
+    A missing key takes its ``IMPROVE_REVIEW_*`` setting. The defaults are 1,000
+    evidence rows per batch and one concurrent batch. Larger values are allowed.
+    Each subject keeps all of its facts, even when it exceeds the batch size.
+    """
+
+    # Evidence rows the entities of one batch may be named by together, so about how
+    # many facts one read holds. An entity named by more rows is a batch alone,
+    # because a conflict is judged with all of its subject's facts in view. Larger
+    # batches make fewer reads and put more subjects before the LLM at once.
+    evidence_rows_per_batch: _BatchSize
+    # Batches in flight at once: their reads and LLM calls wait together, their
+    # writes stay one at a time, and a batch that shares a fact with an earlier one
+    # still runs after it, so the result is that of 1. Each batch in flight holds
+    # its own facts in memory.
+    concurrent_batches: _BatchSize
+
+
+_REVIEW_CONFLICTS_CONFIG = TypeAdapter(ReviewConflictsConfig)
+
+
+def validate_review_conflicts_config(
+    config: ReviewConflictsConfig | None,
+) -> ReviewConflictsConfig:
+    """The call's own options; an unknown key or a value that is not an int >= 1 raises."""
+    return _REVIEW_CONFLICTS_CONFIG.validate_python({} if config is None else config)
+
+
+class ReviewBatchOptions(BaseModel):
+    """Batch size and concurrency fixed for a local review, including the run's defaults."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    evidence_rows_per_batch: _BatchSize
+    concurrent_batches: _BatchSize
 
 
 class ImproveConfig(BaseSettings):
@@ -58,7 +116,17 @@ class ImproveConfig(BaseSettings):
     # unindexed dataset is searched only when the routed ones retrieve
     # nothing (or when no dataset is indexed at all).
     global_context_index: bool = True
+    # The index build reads and writes in steps. These are the defaults of
+    # improve(global_context_index_config=...), described on GlobalContextIndexConfig.
+    # The root written again after a document deletion uses them too.
+    index_documents_per_page: int = Field(default=50, ge=1)
+    index_rows_per_write: int = Field(default=100, ge=1)
     effective_date_key: str = "effective_date"
+    # Conflict review reads, reviews and writes its entities in batches. These are the
+    # defaults of improve(review_conflicts_config=...), described on
+    # ReviewConflictsConfig: how large a batch is, and how many are in flight at once.
+    review_evidence_rows_per_batch: int = Field(default=1_000, ge=1)
+    review_concurrent_batches: int = Field(default=1, ge=1)
     # Debounce for automatic improves (plan item B6). The defaults mean "no
     # debounce": every trigger runs, exactly as today. With debounce_seconds
     # set and debounce_entries left at this default 1 — which fires on every
@@ -93,6 +161,16 @@ class ImproveConfig(BaseSettings):
     )
 
     model_config = SettingsConfigDict(env_prefix="IMPROVE_", extra="ignore")
+
+    def review_batch_options(self, options: ReviewConflictsConfig) -> ReviewBatchOptions:
+        """Fill missing keys of the validated overrides from this run's settings."""
+        # Both the caller's overrides and the settings have already been validated.
+        return ReviewBatchOptions.model_construct(
+            evidence_rows_per_batch=options.get(
+                "evidence_rows_per_batch", self.review_evidence_rows_per_batch
+            ),
+            concurrent_batches=options.get("concurrent_batches", self.review_concurrent_batches),
+        )
 
     @property
     def coding_distillation(self) -> bool:
@@ -174,15 +252,12 @@ class ImproveConfig(BaseSettings):
         return value
 
 
-def coding_distillation_enabled() -> bool:
-    """True when ``DISTILLATION_MODE=coding`` is set.
-
-    Read from the cached config, the one an improve run's stages get as
-    ``inputs.config``: the stage gate, the distillation and the per-trace hook then
-    agree on the mode for the life of the process, and a trace write builds nothing.
-    Code that changes the env afterwards clears ``get_improve_config``'s cache.
-    """
-    return get_improve_config().coding_distillation
+def coding_distillation_enabled(distillation_mode: DistillationMode | None = None) -> bool:
+    """Use the caller's mode when supplied, otherwise the cached process default."""
+    if distillation_mode is None:
+        return get_improve_config().coding_distillation
+    validate_distillation_mode(distillation_mode)
+    return distillation_mode == "coding"
 
 
 @lru_cache
@@ -206,3 +281,31 @@ def get_improve_config() -> ImproveConfig:
     if removed:
         logger.warning("IMPROVE_STAGES_DISABLED names removed stage(s) %s; ignoring them", removed)
     return config
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class GlobalContextIndexConfig(TypedDict, total=False):
+    """How much one step of the index build holds, as ``improve(global_context_index_config=...)``.
+
+    A key left out takes its ``IMPROVE_INDEX_*`` setting. Both trade memory for speed and
+    neither changes the index that is stored.
+    """
+
+    # Documents one read covers: their chunks, the entities those mention and the edges
+    # between them are in memory together. A document is never split, so one very large
+    # document is still one page. Larger pages make fewer graph reads.
+    documents_per_page: Annotated[int, Field(ge=1)]
+    # Index nodes one write embeds and stores, and routing rows one step compares or
+    # copies. A write holds the vector of every row it was given. Larger writes make
+    # fewer store commits.
+    rows_per_write: Annotated[int, Field(ge=1)]
+
+
+_GLOBAL_CONTEXT_INDEX_CONFIG = TypeAdapter(GlobalContextIndexConfig)
+
+
+def validate_global_context_index_config(
+    config: GlobalContextIndexConfig | None,
+) -> GlobalContextIndexConfig:
+    """The call's own options; an unknown key or a value that is not an int >= 1 raises."""
+    return _GLOBAL_CONTEXT_INDEX_CONFIG.validate_python({} if config is None else config)
