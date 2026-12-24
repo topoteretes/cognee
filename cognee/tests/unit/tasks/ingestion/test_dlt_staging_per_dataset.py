@@ -382,3 +382,44 @@ async def test_staging_without_a_dataset_id_is_refused(staging, tmp_path, datase
             _customers([{"id": 1, "name": "Alice"}]), "main_dataset", dataset_id
         )
     assert not list(tmp_path.glob("dlt_database_*"))
+
+
+@pytest.mark.asyncio
+async def test_dropping_a_dataset_removes_pipeline_dir_with_non_ascii_state(
+    postgres_drop, tmp_path, monkeypatch
+):
+    """``state.json`` is always UTF-8; reading it without an explicit encoding fails on
+    non-UTF-8 locales (such as Windows cp1252) and leaves the pipeline directory behind."""
+    import json
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(ingest, "_pg_staging_exists", AsyncMock(return_value=False))
+
+    pipeline_dir = tmp_path / "pipelines" / pipeline_name_for_scope("pages", ALICE)
+    pipeline_dir.mkdir(parents=True)
+    state_path = pipeline_dir / "state.json"
+    # Bytes for "🚀" (f0 9f 9a 80) include 0x9a/0x80, which are invalid in cp1252.
+    state_path.write_text(
+        json.dumps(
+            {
+                "destination_name": f"dlt_database_{ALICE.hex}",
+                "sources": {"notion": {"cursor": "café 日本語 🚀"}},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    orig_read_text = Path.read_text
+
+    def read_text_with_cp1252_default(self, encoding=None, errors=None):
+        if encoding is None:
+            encoding = "cp1252"
+        return orig_read_text(self, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", read_text_with_cp1252_default)
+
+    await ingest.drop_dlt_dataset(ALICE)
+
+    assert not pipeline_dir.exists()
