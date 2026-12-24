@@ -231,3 +231,69 @@ async def test_concurrent_first_writes_after_an_upgrade_keep_every_row(tmp_path)
         str(first_id): "first dataset",
         str(second_id): "second dataset",
     }
+
+
+class _RecordingTable:
+    """A LanceDB table whose queries record which columns their rows came back with."""
+
+    def __init__(self, table, columns_read):
+        self._table = table
+        self._columns_read = columns_read
+
+    def query(self):
+        return _RecordingQuery(self._table.query(), self._columns_read)
+
+
+class _RecordingQuery:
+    def __init__(self, query, columns_read):
+        self._query = query
+        self._columns_read = columns_read
+
+    def __getattr__(self, name):
+        def forward(*args, **kwargs):
+            self._query = getattr(self._query, name)(*args, **kwargs)
+            return self
+
+        return forward
+
+    async def to_list(self):
+        rows = await self._query.to_list()
+        self._columns_read.extend(sorted(row) for row in rows)
+        return rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_LANCEDB, reason="lancedb not installed")
+async def test_lancedb_retrieve_reads_the_vector_only_when_asked(tmp_path, monkeypatch):
+    """The vector is the widest column by far, and the default result does not carry it."""
+    adapter = LanceDBAdapter(
+        url=str(tmp_path / "db"),
+        api_key=None,
+        embedding_engine=_FakeEmbeddingEngine(),
+    )
+    collection = "RawCentroid_vector"
+    point_id = uuid4()
+    payload = {"slot": 0, "label": "first", "centroid": [1.0, 0.0, 0.0]}
+    await adapter.upsert_raw_vectors(
+        collection,
+        [{"id": point_id, "vector": [0.0, 1.0, 0.0], "payload": payload}],
+        payload_schema=_RawPayload,
+    )
+    columns_read = []
+    get_collection = adapter.get_collection
+
+    async def recording_collection(collection_name):
+        return _RecordingTable(await get_collection(collection_name), columns_read)
+
+    monkeypatch.setattr(adapter, "get_collection", recording_collection)
+
+    (row,) = await adapter.retrieve(collection, [str(point_id)])
+
+    assert row.payload == payload
+    assert columns_read == [["id", "payload"]]
+
+    columns_read.clear()
+    (row,) = await adapter.retrieve(collection, [str(point_id)], include_vector=True)
+
+    assert row.payload == {**payload, "vector": [0.0, 1.0, 0.0]}
+    assert columns_read == [["id", "payload", "vector"]]

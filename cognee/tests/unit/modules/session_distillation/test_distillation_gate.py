@@ -371,7 +371,6 @@ async def test_distill_session_holds_the_run_to_the_gate_it_is_given_and_reports
     async def fake_watermark(scope, context_entries):
         return None
 
-    monkeypatch.setattr(distill_module, "coding_distillation_enabled", lambda: True)
     monkeypatch.setattr(distill_module, "resolve_distillation_scope", fake_scope)
     monkeypatch.setattr(distill_module, "load_distillable_context_entries", fake_entries)
     monkeypatch.setattr(distill_module, "select_undistilled_entries", fake_undistilled)
@@ -381,7 +380,9 @@ async def test_distill_session_holds_the_run_to_the_gate_it_is_given_and_reports
     monkeypatch.setattr(distill_module, "publish_distilled_lessons", fake_publish)
     monkeypatch.setattr(distill_module, "advance_distillation_watermark", fake_watermark)
 
-    result = await distill_module.distill_session("s-1", dataset="repo", user=USER, gate=gate)
+    result = await distill_module.distill_session(
+        "s-1", dataset="repo", user=USER, gate=gate, distillation_mode="coding"
+    )
 
     assert seen == {"propose_gate": True, "accept_gate": gate}
     assert result.stored == [{"data_id": "d-1", "statement": "Use `x`.", "lesson_type": "other"}]
@@ -389,10 +390,13 @@ async def test_distill_session_holds_the_run_to_the_gate_it_is_given_and_reports
         {"statement": "verify database credentials", "reason": REASON_NAMES_NOTHING}
     ]
 
-    await distill_module.distill_session("s-1", dataset="repo", user=USER)
+    await distill_module.distill_session(
+        "s-1", dataset="repo", user=USER, distillation_mode="coding"
+    )
     assert seen == {"propose_gate": False, "accept_gate": None}
 
     # Outside coding distillation a gate is not used.
-    monkeypatch.setattr(distill_module, "coding_distillation_enabled", lambda: False)
-    await distill_module.distill_session("s-1", dataset="repo", user=USER, gate=gate)
+    await distill_module.distill_session(
+        "s-1", dataset="repo", user=USER, gate=gate, distillation_mode="default"
+    )
     assert seen == {"propose_gate": False, "accept_gate": None}

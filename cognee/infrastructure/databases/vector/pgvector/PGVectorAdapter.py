@@ -1467,7 +1467,8 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
     ):
         """Return rows from `collection_name` matching any of `data_point_ids`.
 
-        With ``include_vector`` the stored embedding rides along as ``payload["vector"]``.
+        With ``include_vector`` the stored embedding rides along as ``payload["vector"]``;
+        without it the vector column is not read.
         """
         # Get PGVectorDataPoint Table from database
         try:
@@ -1476,12 +1477,17 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             # If collection doesn't exist, return empty list (no items to retrieve)
             return []
 
+        # The vector is the widest column by far, so it is read only when asked for.
+        columns = [PGVectorDataPoint.c.id, PGVectorDataPoint.c.payload]
+        if include_vector:
+            columns.append(PGVectorDataPoint.c.vector)
+
         async with self.get_async_session() as session:
             results = []
             for start_index in range(0, len(data_point_ids), QUERY_BATCH_SIZE):
                 id_batch = data_point_ids[start_index : start_index + QUERY_BATCH_SIZE]
                 batch_results = await session.execute(
-                    select(PGVectorDataPoint).where(PGVectorDataPoint.c.id.in_(id_batch))
+                    select(*columns).where(PGVectorDataPoint.c.id.in_(id_batch))
                 )
                 results.extend(batch_results.all())
 

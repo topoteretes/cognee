@@ -105,7 +105,7 @@ class LlamaCppAPIAdapter(LLMInterface):
     ) -> None:
         """Initialize local mode using llama-cpp-python library directly"""
         try:
-            import llama_cpp  # ty:ignore[unresolved-import]
+            import llama_cpp  # ty:ignore[import-not-found]
         except ImportError:
             raise ImportError(
                 "llama-cpp-python is not installed. Install with: pip install llama-cpp-python"

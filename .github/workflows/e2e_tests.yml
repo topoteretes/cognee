@@ -228,6 +228,20 @@ jobs:
       - name: Run offline bundled-extension e2e
         run: ./cognee/tests/e2e/bundled_extension/run_offline_e2e.sh
 
+      # Reuse the pinned image already pulled above. The v1.6.3 seed needs
+      # v0.19.0, which the public extension server intermittently returns 404 for.
+      - name: Include the legacy Linux JSON extension for upgrade tests
+        if: ${{ inputs.has-secrets }}
+        run: ./scripts/fetch_ladybug_json_extension.sh v0.19.0 linux_amd64
+
+      - name: Share Linux JSON extensions with both upgrade jobs
+        if: ${{ inputs.has-secrets }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: compatibility-ladybug-json
+          path: cognee_db_workers/ladybug_extensions/*/linux_amd64/libjson.lbug_extension
+          if-no-files-found: error
+
   run-keyless-e2e:
     name: Keyless e2e — GLiNER + fastembed, no LLM key
     # Bare runner on purpose: the ci-image carries pre-installed extras and
@@ -252,6 +266,9 @@ jobs:
           python-version: '3.12.x'
           base-extras: ''
           extra-dependencies: ''
+
+      - name: Check OpenAI-compatible embeddings against a local server
+        run: uv run python ./cognee/tests/e2e/keyless/test_openai_compatible_embeddings.py
 
       # No LLM_API_KEY, no EMBEDDING_*: GRAPH_EXTRACTOR=auto must resolve to
       # GLiNER and embeddings to fastembed, and add -> cognify -> search ->
@@ -2195,6 +2212,7 @@ jobs:
         run: uv run pytest cognee/tests/api/test_agents_e2e.py -v
 
   backwards-compatibility-sqlite:
+    needs: run-bundled-extension-offline
     name: Backwards compatibility — SQLite + LanceDB + Kuzu
     if: ${{ inputs.has-secrets }}
     runs-on: ubuntu-22.04
@@ -2246,6 +2264,12 @@ jobs:
       - name: Switch to cognee ${{ env.COGNEE_COMPATIBILITY_TEST_VERSION }}
         run: git checkout ${{ env.COGNEE_COMPATIBILITY_TEST_VERSION }}
 
+      - name: Install Linux JSON extensions for both engine versions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: compatibility-ladybug-json
+          path: cognee_db_workers/ladybug_extensions
+
       - name: Install cognee ${{ env.COGNEE_COMPATIBILITY_TEST_VERSION }} dependencies
         run: uv sync --extra api --extra docs --extra dev --extra dlt
 
@@ -2274,6 +2298,7 @@ jobs:
         run: uv run python cognee/tests/backwards_compatibility/phase2_verify.py
 
   backwards-compatibility-postgres:
+    needs: run-bundled-extension-offline
     name: Backwards compatibility — PostgreSQL + PGVector + Kuzu
     if: ${{ inputs.has-secrets }}
     runs-on: ubuntu-22.04
@@ -2357,6 +2382,12 @@ jobs:
       # ── Phase 1: legacy version ────────────────────────────────────────────
       - name: Switch to cognee ${{ env.COGNEE_COMPATIBILITY_TEST_VERSION }}
         run: git checkout ${{ env.COGNEE_COMPATIBILITY_TEST_VERSION }}
+
+      - name: Install Linux JSON extensions for both engine versions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: compatibility-ladybug-json
+          path: cognee_db_workers/ladybug_extensions
 
       - name: Install cognee ${{ env.COGNEE_COMPATIBILITY_TEST_VERSION }} dependencies (with postgres extra)
         run: uv sync --extra api --extra docs --extra dev --extra postgres --extra dlt

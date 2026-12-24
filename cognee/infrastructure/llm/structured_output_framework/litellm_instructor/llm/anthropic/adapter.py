@@ -1,7 +1,7 @@
 import logging
 from typing import Any
 
-import anthropic  # ty:ignore[unresolved-import]
+import anthropic  # ty:ignore[import-not-found]
 import instructor
 from instructor.core.patch import AsyncInstructorChatCompletionCreate
 from pydantic import BaseModel
@@ -83,6 +83,7 @@ class AnthropicAdapter(GenericAPIAdapter):
                 base_url=endpoint or None,
                 http_client=anthropic.DefaultAsyncHttpxClient(http2=False),
             ).messages.create,
+            provider=instructor.Provider.ANTHROPIC,
             mode=instructor.Mode(self.instructor_mode),
         )
 

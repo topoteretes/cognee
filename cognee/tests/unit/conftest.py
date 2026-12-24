@@ -139,6 +139,27 @@ async def enola_serve_sandbox(monkeypatch, tmp_path):
 
 
 @pytest.fixture
+def presidio_spacy_model(monkeypatch):
+    for dependency in ("faker", "presidio_analyzer"):
+        pytest.importorskip(dependency, reason="needs the capture-scrub extra")
+    spacy = pytest.importorskip("spacy", reason="needs the capture-scrub extra")
+
+    from cognee.modules.observability.llm_calls.scrubber import _get_scrubber
+
+    model = spacy.blank("en")
+    model.add_pipe("entity_ruler").add_patterns(
+        [
+            {"label": "PERSON", "pattern": name}
+            for name in ("John Smith", "Jane Doe", "June Brown", "Will Smith")
+        ]
+    )
+    monkeypatch.setattr(spacy, "load", lambda _: model)
+    _get_scrubber.cache_clear()
+    yield
+    _get_scrubber.cache_clear()
+
+
+@pytest.fixture
 def stub_run_reservation(monkeypatch):
     """Reserve a permanent ``remember()``'s add and cognify runs without databases.
 

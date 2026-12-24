@@ -18,7 +18,8 @@ class SessionQAVector(DataPoint):
     """Vector index row for one cached QA turn."""
 
     text: str
-    metadata: dict = {"index_fields": ["text"]}
+    # MetaData validation would drop custom keys and require index_fields.
+    metadata: dict = {"index_fields": ["text"]}  # ty: ignore[incompatible-attribute-override]
 
 
 def session_scope_tag(user_id: str, session_id: str) -> str:

@@ -448,7 +448,7 @@ async def _apply_single_candidate(
     user_id,
     session_id,
     source_id,
-    candidate: CandidateContextUpdate,
+    candidate: CandidateContextUpdate | AgentCandidateContextUpdateVariant,
     qa_id: str = "",
 ) -> str | None:
     """Apply one validated candidate. Returns the touched/created entry id, or None to skip.
@@ -563,7 +563,9 @@ async def _apply_single_candidate(
     return new_entry.id
 
 
-def _coerce_candidate_model(candidate) -> CandidateContextUpdate:
+def _coerce_candidate_model(
+    candidate,
+) -> CandidateContextUpdate | AgentCandidateContextUpdateVariant:
     """Validate a raw candidate (dict or model) into the right profile's candidate model."""
     if isinstance(candidate, CandidateContextUpdate):
         return candidate

@@ -104,13 +104,13 @@ class OpenAIAdapter(GenericAPIAdapter):
         #       structured outputs. Make sure all new gpt models will work with this mode as well.
         if "gpt-5" in model or "gpt-6" in model or explicit_instructor_mode:
             self.aclient = instructor.from_litellm(
-                litellm.acompletion, mode=instructor.Mode(self.instructor_mode)
+                litellm.acompletion, async_client=True, mode=instructor.Mode(self.instructor_mode)
             )
             self.client = instructor.from_litellm(
                 litellm.completion, mode=instructor.Mode(self.instructor_mode)
             )
         else:
-            self.aclient = instructor.from_litellm(litellm.acompletion)
+            self.aclient = instructor.from_litellm(litellm.acompletion, async_client=True)
             self.client = instructor.from_litellm(litellm.completion)
 
         self.streaming = streaming
