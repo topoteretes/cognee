@@ -334,7 +334,8 @@ async def test_a_bad_index_config_is_refused_before_anything_is_sent_or_written(
 ):
     resolved = SimpleNamespace(id=uuid4(), name="new_name", owner_id=uuid4())
     improve_module = _stub_orchestrator(monkeypatch, resolved)
-    startup = import_module("cognee.modules.migrations.startup")
+    # improve() calls the name it imported, so that is the reference to watch.
+    monkeypatch.setattr(improve_module, "run_migrations_and_block", AsyncMock(return_value=None))
     opened, telemetry = [], []
 
     @asynccontextmanager
@@ -361,6 +362,6 @@ async def test_a_bad_index_config_is_refused_before_anything_is_sent_or_written(
     # The name was never resolved, so no dataset was created for it, the database was not
     # migrated, no improve was recorded as failed and nothing went to a remote server.
     improve_module.resolve_authorized_user_datasets.assert_not_awaited()
-    startup.run_migrations_and_block.assert_not_awaited()
+    improve_module.run_migrations_and_block.assert_not_awaited()
     client.improve.assert_not_awaited()
     assert (opened, telemetry) == ([], [])
