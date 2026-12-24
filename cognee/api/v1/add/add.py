@@ -563,6 +563,8 @@ async def add(
         dataset_name=authorized_dataset.name,
         user=user,
         dataset_id=authorized_dataset.id,
+        # A table source under another node set is built whole (stored_table_manifest).
+        node_set=node_set,
         **dlt_options,
     )
 

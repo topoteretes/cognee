@@ -250,7 +250,11 @@ async def test_deleted_row_purged_from_per_dataset_stores_on_resync(clean_env):
     # 'b' must be gone from ALL three stores — including the per-dataset graph +
     # vector, which is exactly what the ledger-only / no-context path missed.
     dataset = await _get_dataset(user)
-    assert await _dlt_pks(dataset) == ["a"]  # relational (shared store)
+    # The relational record: its manifest shows what changed, here no row and one node to
+    # delete, and the record counts the rows the source has left.
+    assert await _dlt_pks(dataset) == []
+    (record,) = await get_dataset_data(dataset.id)
+    assert record.system_metadata["row_count"] == 1
     nodes_after, vec_after = await _store_counts(dataset)
     assert vec_after == 1, (
         f"per-dataset vector not purged: {vec_before} -> {vec_after} (expected 1)"

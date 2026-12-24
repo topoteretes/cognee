@@ -37,6 +37,7 @@ from .create_dlt_source import (
 )
 from .data_item import DataItem
 from .dlt_row_data import DltRowData, DltRows
+from .dlt_row_state import REBUILD_KEY, StoredManifest
 from .dlt_temporal import temporal_cells
 from .dlt_utils import (
     DLT_CLEANUP_COMPLETED,
@@ -294,6 +295,7 @@ async def resolve_dlt_sources(
     emptied_manifests: dict[UUID, str] = {}
     kept_empty_outcomes: list[str] = []
     for dlt_item in relational_items:
+        source_name = table_source_name(dlt_item, dataset_name)
         rows = await ingest_dlt_source(
             dlt_item,
             dataset_name,
@@ -301,12 +303,25 @@ async def resolve_dlt_sources(
             primary_key=primary_key,
             write_disposition=write_disposition,
             max_rows_per_table=max_rows_per_table,
+            stored_manifest=await stored_table_manifest(
+                source_name,
+                dataset_name,
+                dataset_id,
+                user,
+                primary_key=primary_key,
+                column_value_columns=column_value_columns,
+                temporal_columns=temporal_columns,
+                source_label=getattr(dlt_item, SOURCE_LABEL_ATTR, None),
+                node_set=kwargs.get("node_set"),
+            ),
         )
-        source_name = table_source_name(dlt_item, dataset_name)
-        if not rows and rows.emptied_tables:
+        # A source read through its row state that continues from what is applied names
+        # only what changed; any other load is the source, or the part of it that was read.
+        continuing = rows.changes is not None and rows.changes.base is not None
+        if not rows and rows.emptied_tables and not continuing:
             # Nothing arrived since cognee emptied the staged tables: the stored rows stand.
             continue
-        if not rows and rows.loaded_tables:
+        if source_is_empty(rows):
             if write_disposition != "append":
                 # A source the dataset holds no manifest for owes nothing.
                 stored = await _stored_manifest(source_name, dataset_name, user, dataset_id)
@@ -325,11 +340,12 @@ async def resolve_dlt_sources(
             column_value_columns=column_value_columns,
             temporal_columns=temporal_columns,
             source_label=getattr(dlt_item, SOURCE_LABEL_ATTR, None),
-            # Nothing is built from a load that staged no row, so nothing is kept for it.
+            # Nothing is built from a load that staged no row, so nothing is kept for it;
+            # and a manifest of changes names no row it leaves as it is.
             unread=await _kept_stored_rows(
                 source_name, dataset_name, user, dataset_id, rows, write_disposition
             )
-            if rows
+            if rows and not continuing
             else None,
         )
         if item is not None:
@@ -501,6 +517,16 @@ async def _kept_stored_rows(
     if stored_tables <= rows.loaded_tables and not partial:
         return None
     manifest = await load_dlt_manifest(stored.raw_data_location)
+    if "base" in manifest:
+        # A manifest of changes names the rows that changed, not the rows of the source.
+        raise InvalidDLTArgumentError(
+            message=(
+                f"This load reads part of DLT source '{source_name}' and has to be read "
+                "whole (its output settings or tables changed since its last sync), so the "
+                "rest of the source cannot be kept from what is stored. Load the whole "
+                "source with write_disposition='replace'."
+            )
+        )
     unread_tables = {
         name: table for name, table in manifest["tables"].items() if name not in rows.loaded_tables
     }
@@ -693,8 +719,14 @@ async def _build_source_manifest_item(
     ``dlt_column_value_columns`` ingestion config setting. ``temporal_columns``
     selects the date cells that become Timestamp edges the same way (default
     setting ``dlt_temporal_columns``: every date cell).
+
+    Rows read through their row state (``DltRows.changes``) make a manifest of the
+    whole source as any other rows do, or one of changes (version 2): the rows to
+    examine, which are the changed ones and the unchanged ones linked with them, and
+    the nodes to delete. Either is recorded with the row state as waiting for cognify.
+    A source with no change keeps the manifest it has.
     """
-    if not rows:
+    if not rows and getattr(getattr(rows, "changes", None), "base", None) is None:
         return None
 
     if column_value_columns is None:
@@ -702,7 +734,15 @@ async def _build_source_manifest_item(
     if temporal_columns is None:
         temporal_columns = get_ingestion_config().dlt_temporal_columns
 
-    dlt_db_name = rows[0].dlt_db_name
+    changes = getattr(rows, "changes", None)
+    if changes is not None and changes.base is not None:
+        if not rows and not changes.removed and not changes.replaced_node_ids:
+            return await _stored_manifest_item(changes.stored, source_name, dataset_name, user)
+        # The unchanged rows the changed ones are linked with resolve foreign keys with
+        # them, under the node ids applied for them.
+        rows = [*rows, *changes.kept_rows]
+
+    dlt_db_name = rows[0].dlt_db_name if rows else changes.staged.dlt_db_name
     unique_rows = _dedupe_rows(rows, source_name)
 
     # Stable per-row node ids via the shared identifier formula. FK lookup
@@ -716,6 +756,12 @@ async def _build_source_manifest_item(
             ),
         )
     )
+
+    if changes is not None:
+        for key, row in unique_rows.items():
+            applied_id = changes.node_ids.get((row.table_name, row.row_key))
+            if applied_id is not None:
+                node_ids[key] = UUID(applied_id)
 
     fk_lookup: dict[tuple[str, str], UUID] = {}
     shadowed: dict[str, int] = {}
@@ -734,6 +780,10 @@ async def _build_source_manifest_item(
     # The columns each table's rows are keyed on: an FK to those finds its target
     # row through fk_lookup; an FK to other columns through an index of their values.
     key_columns = {row.table_name: row.primary_key_columns for row in unique_rows.values()}
+    if changes is not None:
+        # Every staged table has a key, also one none of these rows belongs to.
+        for table_name, table in changes.tables.items():
+            key_columns.setdefault(table_name, table["primary_key"].split(", "))
     if unread is not None:
         # The stored rows this load does not replace are targets too. A row just read
         # comes first where an append load left both under one key.
@@ -771,30 +821,25 @@ async def _build_source_manifest_item(
                 "dlt_db_name": row.dlt_db_name,
             }
 
-        manifest_row = {
-            "node_id": str(node_ids[key]),
-            "table_name": row.table_name,
-            "primary_key_column": ", ".join(row.primary_key_columns),
-            "primary_key_value": row.primary_key_value,
-            "content_hash": row.content_hash,
-            "text": _build_schema_context_text(row),
-            "fk_references": _resolve_fk_references(
-                row, fk_lookup, missing_fk_targets, key_columns, column_lookup, ambiguous_fks
-            ),
-        }
-        timestamps = temporal_cells(row, temporal_columns)
-        if timestamps:
-            manifest_row["timestamps"] = timestamps
-        # A date cell that anchors to a Timestamp is already a shared node for
-        # its value, so it is not a ColumnValue as well: one node per cell.
-        column_values = {
-            column: value
-            for column, value in _selected_column_values(row, column_value_columns).items()
-            if column not in timestamps
-        }
-        if column_values:
-            manifest_row["column_values"] = column_values
-        manifest_rows.append(manifest_row)
+        # A row that is only pointed at has its own targets among the rows not read:
+        # they are not missing.
+        target_only = changes is not None and (row.table_name, row.row_key) in changes.target_only
+        manifest_rows.append(
+            manifest_row(
+                row,
+                node_ids[key],
+                _resolve_fk_references(
+                    row,
+                    fk_lookup,
+                    None if target_only else missing_fk_targets,
+                    key_columns,
+                    column_lookup,
+                    ambiguous_fks,
+                ),
+                column_value_columns=column_value_columns,
+                temporal_columns=temporal_columns,
+            )
+        )
 
     _report_missing_fk_targets(missing_fk_targets, set(key_columns))
     for src, col, ref, ref_col in sorted(ambiguous_fks):
@@ -826,9 +871,46 @@ async def _build_source_manifest_item(
         "tables": tables,
         "rows": manifest_rows,
     }
+    row_count = len(manifest_rows)
+    if changes is not None and changes.base is not None:
+        # A manifest of changes: the rows to examine, the nodes to delete, and what it
+        # no longer shows of the source, which is every table and its size.
+        emitted_ids = {row["node_id"] for row in manifest_rows}
+        manifest.update(
+            version=2,
+            base=changes.base,
+            tables=changes.tables,
+            removed=sorted(
+                (changes.replaced_node_ids | {row.node_id for row in changes.removed}) - emitted_ids
+            ),
+        )
+        row_count = sum(table["row_count"] for table in changes.tables.values())
     if source_label:
         manifest["source_label"] = source_label
     manifest_text = json.dumps(manifest, sort_keys=True, separators=(",", ":"), default=str)
+    # The tables the record says the source has: a manifest of changes shows the tables
+    # its load staged, which may be some of them, so the ones recorded before stay.
+    record_tables = set(manifest["tables"])
+    if changes is not None and changes.base is not None:
+        record_tables |= set((changes.stored.system_metadata or {}).get("tables", []))
+    record_tables = sorted(record_tables)
+    if changes is not None:
+        from cognee.modules.data.content_hash import compute_content_hash
+
+        kept = {(row.table_name, row.row_key) for row in changes.kept_rows}
+        await changes.record(
+            compute_content_hash(manifest_text),
+            [
+                {
+                    "table_name": row.table_name,
+                    "row_key": row.row_key,
+                    "detection_hash": row.detection_hash,
+                    "node_id": str(node_ids[key]),
+                }
+                for key, row in unique_rows.items()
+                if (row.table_name, row.row_key) not in kept
+            ],
+        )
 
     # The data_id is STABLE — seeded from (dataset, source name) with no
     # content hash — so a changed source updates its Data row in place instead
@@ -848,10 +930,108 @@ async def _build_source_manifest_item(
             "source": "dlt_source",
             "source_name": source_name,
             "dlt_db_name": dlt_db_name,
-            "tables": sorted(tables),
-            "row_count": len(manifest_rows),
+            "tables": record_tables,
+            "row_count": row_count,
         },
         data_id=data_id,
+    )
+
+
+def source_is_empty(rows) -> bool:
+    """Whether a load staged a table source that holds no row: a confirmed empty snapshot.
+
+    A run that staged no table is not one, and neither is a source read through its row
+    state that has no change to show.
+    """
+    if rows or not rows.loaded_tables:
+        return False
+    changes = getattr(rows, "changes", None)
+    if changes is None or changes.base is None:
+        return True
+    return not any(table["row_count"] for table in changes.tables.values())
+
+
+async def stored_table_manifest(
+    source_name: str,
+    dataset_name: str,
+    dataset_id: UUID,
+    user: User,
+    node_set: list[str] | None = None,
+    **settings,
+) -> StoredManifest | None:
+    """What cognee stores for a table source, for a sync that reads only what changed.
+
+    ``settings`` is whatever decides what is emitted for a row; unset ones take their
+    configured defaults, as building the manifest does. None when the graph keeps no
+    record of which row wrote what, so the rows of a source cannot be replaced one by
+    one: the source is then read and built whole, as before.
+
+    ``node_set`` is the one this add gives the source (None keeps the stored one). Every
+    row of a source belongs to its node sets, so under another one the source is built
+    whole: a manifest of changes would leave the rows it does not name in the old ones.
+    """
+    from cognee.infrastructure.databases.graph import get_graph_engine
+    from cognee.infrastructure.databases.provenance.markers import stores_provenance_in_graph
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.infrastructure.databases.unified import get_unified_engine
+    from cognee.modules.data.models import Data
+    from cognee.modules.engine.models.node_set import parse_node_set_names
+    from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
+    from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME
+
+    unified = await get_unified_engine()
+    graph = await get_graph_engine()
+    # An empty graph is marked as keeping ownership by its first write.
+    if not unified.supports_graph_provenance_delete() or not (
+        await stores_provenance_in_graph(graph) or await graph.is_empty()
+    ):
+        return None
+
+    config = get_ingestion_config()
+    defaults = {
+        "column_value_columns": config.dlt_column_value_columns,
+        "temporal_columns": config.dlt_temporal_columns,
+    }
+    settings = {
+        name: defaults.get(name) if value is None else value for name, value in settings.items()
+    }
+    data_id = await get_unique_data_id(dlt_manifest_identifier(dataset_name, source_name), user)
+    async with get_relational_engine().get_async_session() as session:
+        stored = await session.get(Data, data_id)
+    if stored is None:
+        return StoredManifest(source_name, None, False, settings)
+    other_node_set = node_set is not None and sorted(node_set) != sorted(
+        parse_node_set_names(stored.node_set)
+    )
+    if other_node_set or (stored.system_metadata or {}).get(REBUILD_KEY):
+        return StoredManifest(source_name, None, False, settings, exists=True)
+    # The hash of the manifest text, which is the record's content for a source that is
+    # added as a manifest and the text derived from the file for a CSV file.
+    return StoredManifest(
+        source_name,
+        stored.raw_content_hash,
+        is_item_stamped(stored, COGNIFY_PIPELINE_NAME, dataset_id),
+        settings,
+        raw_data_location=stored.raw_data_location,
+        system_metadata=stored.system_metadata,
+        exists=True,
+    )
+
+
+async def _stored_manifest_item(
+    stored: StoredManifest, source_name: str, dataset_name: str, user: User
+) -> DataItem:
+    """The manifest already stored for a source that has no change to show: the same
+    content under the same id, so the add keeps the record as it is."""
+    from cognee.infrastructure.files.utils.open_data_file import open_data_file
+
+    async with open_data_file(stored.raw_data_location, mode="r", encoding="utf-8") as file:
+        manifest_text = file.read()
+    return DataItem(
+        data=manifest_text,
+        label=f"dlt_source:{source_name}",
+        system_metadata=stored.system_metadata,
+        data_id=await get_unique_data_id(dlt_manifest_identifier(dataset_name, source_name), user),
     )
 
 
@@ -868,6 +1048,40 @@ async def _stored_manifest_differs(data_id: UUID, manifest_text: str) -> bool:
     async with get_relational_engine().get_async_session() as session:
         stored = await session.get(Data, data_id)
     return stored is not None and str(stored.content_hash) != compute_content_hash(manifest_text)
+
+
+def manifest_row(
+    row: DltRowData,
+    node_id: UUID | str,
+    fk_references: list,
+    *,
+    column_value_columns: dict | None,
+    temporal_columns: dict | None,
+) -> dict:
+    """One row as a source manifest records it: its node id, its text, the rows its foreign
+    keys resolve to and the cells that become value and time nodes."""
+    record = {
+        "node_id": str(node_id),
+        "table_name": row.table_name,
+        "primary_key_column": ", ".join(row.primary_key_columns),
+        "primary_key_value": row.primary_key_value,
+        "content_hash": row.content_hash,
+        "text": _build_schema_context_text(row),
+        "fk_references": fk_references,
+    }
+    timestamps = temporal_cells(row, temporal_columns)
+    if timestamps:
+        record["timestamps"] = timestamps
+    # A date cell that anchors to a Timestamp is already a shared node for
+    # its value, so it is not a ColumnValue as well: one node per cell.
+    column_values = {
+        column: value
+        for column, value in _selected_column_values(row, column_value_columns).items()
+        if column not in timestamps
+    }
+    if column_values:
+        record["column_values"] = column_values
+    return record
 
 
 # ---------------------------------------------------------------------------

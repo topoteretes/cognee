@@ -1,0 +1,439 @@
+"""SDK-2165: a sync of a table source reads only the rows that changed.
+
+A table source (a database, a CSV file) is staged whole on every sync, and every staged
+row was read, hashed and written into the manifest, whatever had changed. The rows cognee
+applied are now recorded next to the staged ones (``dlt_row_state``), the comparison runs
+in the staging database, and the manifest of a changed source shows the changed rows, the
+unchanged rows linked with them and the nodes to delete.
+
+Real add + cognify against local stores, on SQLite and on PostgreSQL staging. The DLT route
+is LLM-free, and the embedder is replaced by one that records what it is asked to embed.
+"""
+
+import importlib
+import json
+from uuid import UUID
+
+import pytest
+
+import cognee
+from cognee.tests.integration.tasks import test_dlt_row_level_apply as row_level
+from cognee.tests.integration.tasks.test_dlt_row_level_apply import (
+    DATASET,
+    Source,
+    _references,
+    _row_texts,
+    _rows,
+    _values,
+    bare,
+)
+
+embedded = row_level.embedded
+
+ingest_module = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
+
+
+async def _manifest() -> dict:
+    """The manifest stored for the dataset's one table source."""
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+    from cognee.tasks.ingestion.dlt_utils import load_dlt_manifest
+
+    async with get_relational_engine().get_async_session() as session:
+        stored = (await session.execute(select(Data))).scalars().one()
+    return await load_dlt_manifest(stored.raw_data_location)
+
+
+@pytest.fixture
+def rows_read(monkeypatch):
+    """The names (``table:key``) of every staged row a sync read into memory."""
+    read: list[str] = []
+    read_table = ingest_module._read_single_table
+
+    async def recording(**kwargs):
+        rows = await read_table(**kwargs)
+        read.extend(bare(f"{row.table_name}:{row.primary_key_value}") for row in rows)
+        return rows
+
+    monkeypatch.setattr(ingest_module, "_read_single_table", recording)
+    state_module = importlib.import_module("cognee.tasks.ingestion.dlt_row_state")
+    monkeypatch.setattr(state_module, "_read_single_table", recording)
+    return read
+
+
+@pytest.mark.asyncio
+async def test_a_changed_source_is_read_and_recorded_by_its_changes(embedded, tmp_path, rows_read):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    assert len(rows_read) == 5 and "base" not in await _manifest()
+    before = await _rows()
+    rows_read.clear()
+    embedded.clear()
+
+    source.run("UPDATE orders SET status = 'shipped' WHERE id = 11")
+    await source.sync()
+
+    assert sorted(rows_read) == ["customers:1", "orders:11"], (
+        "the changed row, and the row its foreign key points at"
+    )
+    manifest = await _manifest()
+    assert manifest["version"] == 2
+    assert sorted(row["primary_key_value"] for row in manifest["rows"]) == ["1", "11"]
+    assert manifest["removed"] == [before["orders:11"]]
+    assert {bare(name): table["row_count"] for name, table in manifest["tables"].items()} == {
+        "customers": 2,
+        "orders": 3,
+    }
+    after = await _rows()
+    assert {name: after[name] for name in after if name != "orders:11"} == {
+        name: before[name] for name in before if name != "orders:11"
+    }
+    assert after["orders:11"] != before["orders:11"]
+    assert len(_row_texts(embedded)) == 1
+    assert ("orders:11", "customers:1") in await _references()
+    assert "orders:status:shipped" in await _values()
+    assert "orders:status:closed" not in await _values()
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_source_reads_no_row_and_keeps_its_manifest(
+    embedded, tmp_path, rows_read
+):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    source.run("UPDATE orders SET status = 'shipped' WHERE id = 11")
+    await source.sync()
+    stored = await _manifest()
+    rows_read.clear()
+    embedded.clear()
+
+    await source.sync()
+    await source.sync()
+
+    assert rows_read == []
+    assert await _manifest() == stored
+    assert embedded == []
+    assert len(await _rows()) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_removed_and_an_added_row(embedded, tmp_path, rows_read):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    before = await _rows()
+    rows_read.clear()
+
+    source.run("DELETE FROM orders WHERE id = 12; INSERT INTO orders VALUES (13, 2, 'new')")
+    await source.sync()
+
+    assert sorted(rows_read) == ["customers:2", "orders:13"]
+    after = await _rows()
+    assert set(after) == (set(before) - {"orders:12"}) | {"orders:13"}
+    assert ("orders:13", "customers:2") in await _references()
+    assert (await _manifest())["removed"] == [before["orders:12"]]
+
+    rows_read.clear()
+    source.run("DELETE FROM orders WHERE id = 13")
+    await source.sync()
+    assert rows_read == [], "a sync that only removes rows reads none"
+    assert "orders:13" not in await _rows()
+
+
+@pytest.mark.asyncio
+async def test_a_changed_row_keeps_the_edges_of_the_rows_that_point_at_it(
+    embedded, tmp_path, rows_read
+):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    rows_read.clear()
+    embedded.clear()
+
+    source.run("UPDATE customers SET name = 'Ada L.' WHERE id = 1")
+    await source.sync()
+
+    assert set(rows_read) == {"customers:1", "orders:10", "orders:11"}, (
+        "the changed customer, and the orders whose edge to it is written again"
+    )
+    assert len(_row_texts(embedded)) == 1, "the orders are not embedded again"
+    assert await _references() == {
+        ("orders:10", "customers:1"),
+        ("orders:11", "customers:1"),
+        ("orders:12", "customers:2"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_changes_made_before_cognify_ran_are_carried_by_the_next_sync(
+    embedded, tmp_path, rows_read
+):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    before = await _rows()
+
+    source.run("UPDATE orders SET status = 'shipped' WHERE id = 11")
+    await cognee.add(f"sqlite:///{source.path}", dataset_name=DATASET)
+    source.run("UPDATE orders SET status = 'lost' WHERE id = 12")
+    rows_read.clear()
+    await cognee.add(f"sqlite:///{source.path}", dataset_name=DATASET)
+
+    assert {"orders:11", "orders:12"} <= set(rows_read), (
+        "the row the waiting manifest changed is read again with the newly changed one"
+    )
+    manifest = await _manifest()
+    assert {before["orders:11"], before["orders:12"]} <= set(manifest["removed"])
+
+    await cognee.cognify(datasets=[DATASET])
+    values = await _values()
+    assert {"orders:status:shipped", "orders:status:lost"} <= values
+    assert "orders:status:closed" not in values
+    assert len(await _rows()) == 5
+
+    rows_read.clear()
+    await source.sync()
+    assert rows_read == []
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_failed_midway_is_finished_by_the_next_sync(
+    embedded, tmp_path, monkeypatch
+):
+    edges_module = importlib.import_module("cognee.tasks.ingestion.extract_dlt_source_edges")
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+
+    async def unreachable(*_args, **_kwargs):
+        raise ConnectionError("the graph store is unreachable")
+
+    source.run("UPDATE orders SET status = 'shipped' WHERE id = 11")
+    with monkeypatch.context() as outage:
+        outage.setattr(edges_module, "emit_dlt_schema_graph", unreachable)
+        with pytest.raises(Exception, match="the graph store is unreachable"):
+            await source.sync()
+
+    source.run("UPDATE orders SET status = 'returned' WHERE id = 11")
+    await source.sync()
+
+    values = await _values()
+    assert "orders:status:returned" in values
+    assert not {"orders:status:shipped", "orders:status:closed"} & values
+    assert len(await _rows()) == 5
+    assert ("orders:11", "customers:1") in await _references()
+
+
+@pytest.mark.asyncio
+async def test_changed_output_settings_read_the_source_whole(embedded, tmp_path, rows_read):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    await source.sync()
+    rows_read.clear()
+    embedded.clear()
+
+    # PostgreSQL staging names a table with its dataset, and a selection names it as staged.
+    await source.sync(column_value_columns={"orders": [], f"{DATASET}.orders": [], "*": ["*"]})
+
+    assert len(rows_read) == 5, "what is emitted for a row changed, for every row"
+    assert "base" not in await _manifest()
+    assert len(_row_texts(embedded)) == 3, "and the rows whose output changed are written again"
+
+
+@pytest.mark.asyncio
+async def test_a_graph_that_lost_the_source_asks_for_it_whole(embedded, tmp_path, rows_read):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    await source.sync()
+
+    from cognee.infrastructure.databases.graph import get_graph_engine
+
+    await (await get_graph_engine()).delete_graph()
+    source.run("UPDATE orders SET status = 'shipped' WHERE id = 11")
+    with pytest.raises(Exception, match="Add the source again"):
+        await source.sync()
+
+    rows_read.clear()
+    await source.sync()
+
+    assert len(rows_read) == 5
+    assert len(await _rows()) == 5
+    assert "orders:status:shipped" in await _values()
+
+
+@pytest.mark.asyncio
+async def test_rows_that_share_a_key_leave_the_source_read_whole(embedded, tmp_path, rows_read):
+    source = Source(
+        tmp_path / "log.db",
+        "CREATE TABLE events (kind TEXT, note TEXT);"
+        "INSERT INTO events VALUES ('login', 'a'), ('login', 'b'), ('logout', 'c');",
+    )
+    await source.sync()
+    await source.sync()
+    rows_read.clear()
+
+    source.run("UPDATE events SET note = 'z' WHERE note = 'c'")
+    await source.sync()
+
+    assert len(rows_read) == 3
+    assert "base" not in await _manifest()
+
+
+@pytest.mark.asyncio
+async def test_a_row_limit_leaves_the_source_read_as_it_is(embedded, tmp_path, rows_read):
+    source = Source(tmp_path / "shop.db")
+    await source.sync(max_rows_per_table=2)
+    rows_read.clear()
+
+    await source.sync(max_rows_per_table=2)
+
+    assert len(rows_read) == 4
+    assert "base" not in await _manifest()
+
+
+@pytest.mark.asyncio
+async def test_composite_keys_empty_cells_and_a_key_to_a_unique_column(
+    embedded, tmp_path, rows_read
+):
+    source = Source(
+        tmp_path / "stock.db",
+        """
+        CREATE TABLE products (sku TEXT UNIQUE, id INTEGER PRIMARY KEY, photo BLOB, note TEXT);
+        CREATE TABLE stock (
+            warehouse TEXT, shelf INTEGER, sku TEXT REFERENCES products (sku), amount REAL,
+            PRIMARY KEY (warehouse, shelf)
+        );
+        INSERT INTO products VALUES ('a-1', 1, x'00ff10', NULL), ('b-2', 2, NULL, '');
+        INSERT INTO stock VALUES ('north', 1, 'a-1', 2.5), ('north', 2, 'b-2', NULL),
+            ('south', 1, 'a-1', 0);
+        """,
+    )
+    await source.sync()
+    await source.sync()
+    before = await _rows()
+    rows_read.clear()
+
+    await source.sync()
+    assert rows_read == [], "an empty cell, a blob and a number compare equal to themselves"
+
+    source.run("UPDATE stock SET amount = 3 WHERE warehouse = 'north' AND shelf = 2")
+    await source.sync()
+
+    assert set(rows_read) == {"stock:north:2", "products:2"}
+    after = await _rows()
+    changed = {name for name in after if after[name] != before.get(name)}
+    assert changed == {"stock:north:2"}
+
+    rows_read.clear()
+    source.run("UPDATE products SET note = NULL WHERE id = 2")
+    await source.sync()
+
+    assert set(rows_read) == {"products:2", "stock:north:2"}, (
+        "an empty text is not an absent one, and the row that points at it is linked again"
+    )
+    nodes, edges = await row_level._graph()
+    names = {str(node_id): bare(props.get("name")) for node_id, props in nodes}
+    assert {
+        (names[str(start)], names[str(end)])
+        for start, end, relationship, _ in edges
+        if relationship == "sku_references_products"
+    } == {
+        ("stock:north:1", "products:1"),
+        ("stock:north:2", "products:2"),
+        ("stock:south:1", "products:1"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_updated_csv_file_is_read_by_its_changes(embedded, tmp_path, rows_read):
+    """add() refuses a changed file; update() keeps the memory of a table source, so its
+    re-add compares the file with the rows cognee applied and cognify replaces one row."""
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+
+    path = tmp_path / "people.csv"
+    path.write_text("id,name,city\n1,Ada,Berlin\n2,Ben,Paris\n3,Cyd,Rome\n")
+    await cognee.add(str(path), dataset_name=DATASET)
+    await cognee.cognify(datasets=[DATASET])
+    await cognee.add(str(path), dataset_name=DATASET)
+    assert len(rows_read) == 3, "the same file again is not read: its add is skipped"
+    async with get_relational_engine().get_async_session() as session:
+        stored = (await session.execute(select(Data))).scalars().one()
+    kept = await _rows()
+    rows_read.clear()
+    embedded.clear()
+
+    path.write_text("id,name,city\n1,Ada,Berlin\n2,Ben,Madrid\n3,Cyd,Rome\n")
+    result = await cognee.update(
+        data_id=stored.id, data=str(path), dataset_id=stored_dataset_id(stored)
+    )
+
+    assert result["status"] == "full_rebuild"
+    assert rows_read == ["people:2"]
+    manifest = await _manifest()
+    assert manifest["base"] and len(manifest["rows"]) == 1
+    rows = await _rows()
+    assert len(rows) == 3
+    assert {key for key in rows if rows[key] == kept.get(key)} == {"people:1", "people:3"}
+    values = await _values()
+    assert "people:city:Madrid" in values and "people:city:Paris" not in values
+    assert len(_row_texts(embedded)) == 1 and "Madrid" in _row_texts(embedded)[0]
+
+
+@pytest.mark.asyncio
+async def test_a_table_source_replaced_by_a_document_loses_its_rows(embedded, tmp_path):
+    """update() keeps a table source's memory for the comparison only: content of another
+    kind under the same id leaves none of the source's rows in the graph."""
+    from sqlalchemy import select
+
+    from cognee.api.v1.update.update import replace_document_content
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+    from cognee.modules.users.methods import get_default_user
+
+    path = tmp_path / "people.csv"
+    path.write_text("id,name,city\n1,Ada,Berlin\n2,Ben,Paris\n")
+    await cognee.add(str(path), dataset_name=DATASET)
+    await cognee.cognify(datasets=[DATASET])
+    assert len(await _rows()) == 2
+    async with get_relational_engine().get_async_session() as session:
+        stored = (await session.execute(select(Data))).scalars().one()
+
+    await replace_document_content(
+        stored.id, "Ada moved to Madrid.", stored_dataset_id(stored), await get_default_user()
+    )
+
+    async with get_relational_engine().get_async_session() as session:
+        replaced = (await session.execute(select(Data))).scalars().one()
+    assert replaced.id == stored.id and not replaced.system_metadata
+    assert await _rows() == {} and await _values() == set()
+
+
+@pytest.mark.asyncio
+async def test_an_updated_dlt_resource_is_read_by_its_changes(embedded, rows_read):
+    import dlt
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+
+    people = [{"id": 1, "name": "Ada"}, {"id": 2, "name": "Ben"}]
+    await cognee.add(dlt.resource(people, name="people", primary_key="id"), DATASET)
+    await cognee.cognify(datasets=[DATASET])
+    async with get_relational_engine().get_async_session() as session:
+        stored = (await session.execute(select(Data))).scalars().one()
+    rows_read.clear()
+
+    people = [{"id": 1, "name": "Ada"}, {"id": 2, "name": "Bea"}, {"id": 3, "name": "Cyd"}]
+    await cognee.update(
+        data_id=stored.id,
+        data=dlt.resource(people, name="people", primary_key="id"),
+        dataset_id=stored_dataset_id(stored),
+    )
+
+    assert sorted(rows_read) == ["people:2", "people:3"]
+    assert sorted(await _rows()) == ["people:1", "people:2", "people:3"]
+
+
+def stored_dataset_id(stored):
+    return UUID(next(iter(stored.pipeline_status["add_pipeline"])))

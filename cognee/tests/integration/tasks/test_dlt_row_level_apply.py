@@ -13,8 +13,10 @@ replaced by one that records what it is asked to embed.
 
 import importlib
 import logging
+import os
 import pathlib
 import sqlite3
+import uuid
 from unittest.mock import patch
 
 import pytest
@@ -41,11 +43,40 @@ INSERT INTO orders VALUES (10, 1, 'open'), (11, 1, 'closed'), (12, 2, 'open');
 """
 
 
-@pytest_asyncio.fixture
-async def embedded(tmp_path, monkeypatch):
-    """A clean environment; yields every text the embedder was asked to embed."""
+@pytest_asyncio.fixture(params=["sqlite", "postgres"])
+async def embedded(request, tmp_path, monkeypatch):
+    """A clean environment, staging on SQLite and on PostgreSQL; yields every text the
+    embedder was asked to embed."""
     pytest.importorskip("dlt")
     pytest.importorskip("ladybug")
+    from cognee.infrastructure.databases.relational import get_relational_config
+    from cognee.tests.integration.tasks.connectors.test_dlt_forget_residue import (
+        PG,
+        _pg_admin,
+        _pg_staging_databases,
+    )
+
+    # Put back afterwards: a later test would otherwise connect to the dropped database.
+    relational_config = get_relational_config()
+    configured = {
+        key: getattr(relational_config, key)
+        for key in ("db_provider", "db_host", "db_port", "db_username", "db_password", "db_name")
+    }
+    database = None
+    if request.param == "postgres":
+        # CI sets TEST_POSTGRES_HOST: a missing driver there must fail, not skip the half.
+        if os.environ.get("TEST_POSTGRES_HOST"):
+            import asyncpg
+        else:
+            asyncpg = pytest.importorskip("asyncpg")
+        database = f"sdk2165_{uuid.uuid4().hex[:8]}"
+        try:
+            await _pg_admin(f'create database "{database}"')
+        except (OSError, asyncpg.PostgresError) as error:
+            if os.environ.get("TEST_POSTGRES_HOST"):
+                raise
+            pytest.skip(f"no Postgres on localhost:5432 ({type(error).__name__})")
+        staging_before = await _pg_staging_databases()
 
     monkeypatch.setenv("COGNEE_SKIP_CONNECTION_TEST", "true")
     monkeypatch.setenv("ENABLE_BACKEND_ACCESS_CONTROL", "false")
@@ -64,7 +95,19 @@ async def embedded(tmp_path, monkeypatch):
     graph_db_config.set(None)
     vector_db_config.set(None)
 
-    cognee.config.set_relational_db_config({"db_provider": "sqlite"})
+    if database:
+        cognee.config.set_relational_db_config(
+            {
+                "db_provider": "postgres",
+                "db_host": PG["host"],
+                "db_port": str(PG["port"]),
+                "db_username": PG["user"],
+                "db_password": PG["password"],
+                "db_name": database,
+            }
+        )
+    else:
+        cognee.config.set_relational_db_config({"db_provider": "sqlite"})
     cognee.config.system_root_directory(str(root / "system"))
     cognee.config.data_root_directory(str(root / "data"))
     cognee.config.set_vector_db_url(str(root / "system" / "databases" / "cognee.lancedb"))
@@ -87,6 +130,12 @@ async def embedded(tmp_path, monkeypatch):
         await cognee.prune.prune_system(metadata=True)
     except Exception:
         logger.debug("Ignoring exception in embedded", exc_info=True)
+    if database:
+        await _pg_admin(f'drop database if exists "{database}" with (force)')
+        # Staging databases are named after dataset ids, which the prune just deleted.
+        for staging_db in await _pg_staging_databases() - staging_before:
+            await _pg_admin(f'drop database if exists "{staging_db}" with (force)')
+    cognee.config.set_relational_db_config(configured)
 
 
 class Source:
@@ -113,23 +162,30 @@ async def _graph():
     return await (await get_graph_engine()).get_graph_data()
 
 
+def bare(name: str | None) -> str | None:
+    """A name without the dataset PostgreSQL staging puts in front of its tables."""
+    return name.removeprefix(f"{DATASET}.") if name else name
+
+
 async def _rows() -> dict[str, str]:
     """Row name (``table:key``) -> node id, of every row in the graph."""
     nodes, _ = await _graph()
     return {
-        props["name"]: str(node_id) for node_id, props in nodes if props.get("type") == "DltRow"
+        bare(props["name"]): str(node_id)
+        for node_id, props in nodes
+        if props.get("type") == "DltRow"
     }
 
 
 async def _values() -> set[str]:
     nodes, _ = await _graph()
-    return {props["name"] for _, props in nodes if props.get("type") == "DltColumn"}
+    return {bare(props["name"]) for _, props in nodes if props.get("type") == "DltColumn"}
 
 
 async def _references() -> set[tuple[str, str]]:
     """(order, customer) of every foreign-key edge between rows."""
     nodes, edges = await _graph()
-    names = {str(node_id): props.get("name") for node_id, props in nodes}
+    names = {str(node_id): bare(props.get("name")) for node_id, props in nodes}
     return {
         (names[str(source)], names[str(target)])
         for source, target, relationship, _ in edges
@@ -138,7 +194,11 @@ async def _references() -> set[tuple[str, str]]:
 
 
 def _row_texts(texts: list[str]) -> list[str]:
-    return [text for text in texts if text.startswith("Table: ")]
+    return [
+        text.replace(f"Table: {DATASET}.", "Table: ", 1)
+        for text in texts
+        if text.startswith("Table: ")
+    ]
 
 
 @pytest.mark.asyncio
@@ -239,7 +299,8 @@ async def test_another_selection_of_cells_replaces_the_rows_it_changes(embedded,
     embedded.clear()
 
     # No cell of an order is a value node any more; a customer's are as they were.
-    await source.sync(column_value_columns={"orders": [], "*": ["*"]})
+    # PostgreSQL staging names a table with its dataset, and a selection names it as staged.
+    await source.sync(column_value_columns={"orders": [], f"{DATASET}.orders": [], "*": ["*"]})
 
     assert await _rows() == before
     assert sorted(_row_texts(embedded)) == [
@@ -299,14 +360,20 @@ async def test_a_source_built_before_rows_owned_their_output_is_built_whole_once
 ):
     chunk_ownership = importlib.import_module("cognee.tasks.storage.chunk_ownership")
     schema_graph = importlib.import_module("cognee.tasks.ingestion.dlt_schema_graph")
+    resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
     source = Source(tmp_path / "shop.db")
 
     async def owned_by_the_source(graph_engine, edges, _row_ids, provenance_kwargs):
         await graph_engine.add_edges(edges, **provenance_kwargs)
 
+    async def no_row_state(*_args, **_kwargs):
+        return None
+
     with monkeypatch.context() as earlier_release:
         earlier_release.setattr(chunk_ownership, "_CHUNK_TYPE_NAMES", frozenset({"DocumentChunk"}))
         earlier_release.setattr(schema_graph, "_add_edges_with_their_owners", owned_by_the_source)
+        # Nor did that release record which rows it applied.
+        earlier_release.setattr(resolve, "stored_table_manifest", no_row_state)
         await source.sync()
     embedded.clear()
 

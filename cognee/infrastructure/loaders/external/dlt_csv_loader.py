@@ -55,6 +55,7 @@ class DltCsvLoader(LoaderInterface):
         max_rows_per_table: int | None = None,
         column_value_columns: dict | None = None,
         temporal_columns: dict | None = None,
+        node_set: list[str] | None = None,
         **kwargs: Any,
     ) -> LoaderResult:
         # Task-layer imports are lazy: the loaders package must not depend on
@@ -67,6 +68,7 @@ class DltCsvLoader(LoaderInterface):
         from cognee.tasks.ingestion.resolve_dlt_sources import (
             _build_source_manifest_item,
             _kept_stored_rows,
+            stored_table_manifest,
         )
 
         if dataset_name is None or dataset_id is None or user is None:
@@ -89,13 +91,25 @@ class DltCsvLoader(LoaderInterface):
             primary_key=primary_key,
             write_disposition=write_disposition,
             max_rows_per_table=max_rows_per_table,
+            stored_manifest=await stored_table_manifest(
+                source_name,
+                dataset_name,
+                dataset_id,
+                user,
+                primary_key=primary_key,
+                column_value_columns=column_value_columns,
+                temporal_columns=temporal_columns,
+                source_label=None,
+                node_set=node_set,
+            ),
         )
 
         # A merge or append load of a file whose staged table cognee emptied after an
         # earlier replace load staged what arrived since, not the file: the stored rows
         # it does not replace are kept.
         kept = None
-        if rows.emptied_tables:
+        continuing = rows.changes is not None and rows.changes.base is not None
+        if rows.emptied_tables and not continuing:
             kept = await _kept_stored_rows(
                 source_name, dataset_name, user, dataset_id, rows, write_disposition
             )
