@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 from uuid import UUID, uuid4, uuid5
 
 from sqlalchemy import select
@@ -145,7 +146,7 @@ def _normalize_location(location: str | None) -> str | None:
         return None
     parsed = urlparse(location)
     if parsed.scheme == "file":
-        return Path(unquote(parsed.path)).resolve().as_uri()
+        return Path(url2pathname(parsed.path)).resolve().as_uri()
     if parsed.scheme == "":
         candidate = Path(location)
         try:
@@ -807,7 +808,7 @@ async def create_source(
 def _resolve_root_input(root: str) -> Path:
     parsed = urlparse(root)
     if parsed.scheme == "file":
-        return Path(unquote(parsed.path)).resolve()
+        return Path(url2pathname(parsed.path)).resolve()
     return Path(root).resolve()
 
 
@@ -2120,7 +2121,7 @@ async def detect_mappings(user) -> list[DetectedMapping]:
         normalized = _normalize_location(location)
         if normalized is None:
             continue
-        file_path = Path(unquote(urlparse(normalized).path))
+        file_path = Path(url2pathname(urlparse(normalized).path))
         # cognee's own stored copies are not ingestion roots.
         if any(_is_within(file_path, root) for root in internal_roots):
             continue

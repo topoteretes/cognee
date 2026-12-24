@@ -139,7 +139,8 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
     uploads and literal text contribute their bytes. Anything unrecognised
     contributes nothing — the loaders downstream remain the authority on it.
     """
-    from urllib.parse import unquote, urlparse
+    from urllib.parse import urlparse
+    from urllib.request import url2pathname
 
     inputs: list[tuple[Path | None, bytes | None, str, str]] = []
 
@@ -165,7 +166,7 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
             parsed = urlparse(item)
             candidate = None
             if parsed.scheme == "file":
-                candidate = Path(unquote(parsed.path))
+                candidate = Path(url2pathname(parsed.path))
             elif parsed.scheme == "":
                 candidate = Path(item)
             if candidate is not None:

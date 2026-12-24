@@ -265,7 +265,7 @@ def test_documents_pin_still_refuses_code_by_path(monkeypatch, strict_sources_en
     code_file.write_text("print('x')", encoding="utf-8")
     probe = {
         "plain": str(code_file),
-        "file-url": f"file://{code_file}",
+        "file-url": code_file.as_uri(),
         "missing": "/missing/dir/tool.py",
     }[form]
 
@@ -274,7 +274,14 @@ def test_documents_pin_still_refuses_code_by_path(monkeypatch, strict_sources_en
     assert exc.value.status_code == 400
 
 
+def _url_path(path: Path) -> str:
+    """The path part of a file URL: "/tmp/x", or "/C:/tmp/x" on Windows."""
+    return path.as_uri().removeprefix("file://")
+
+
+# "file://{stem}.py" is the ordinary form: file:///tmp/tool.py, or file:///C:/tmp/tool.py.
 FILE_URL_FORMS = [
+    "file://{stem}.py",
     "file://{stem}%2Epy",
     "FILE://{stem}.py",
     "file:{stem}.py",
@@ -296,7 +303,7 @@ async def test_documents_pin_refuses_code_by_any_file_url(
     monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
     code_file = strict_sources_env / "1" / "tool.py"
     code_file.write_text("print('x')", encoding="utf-8")
-    url = form.format(stem=code_file.with_suffix(""))
+    url = form.format(stem=_url_path(code_file.with_suffix("")))
 
     with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
         preflight_strict_ingest(url)
@@ -313,11 +320,13 @@ async def test_documents_pin_refuses_a_file_url_that_decodes_to_another_one(
     monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
     code_file = strict_sources_env / "1" / "tool.py"
     code_file.write_text("print('x')", encoding="utf-8")
-    url = f"file:file%3A//{code_file.with_suffix('')}%252Epy"
+    url = f"file:file%3A//{_url_path(code_file.with_suffix(''))}%252Epy"
+    # Windows drops the inner "file:" on the first decode, so the URL names a missing file there.
+    refusal = "outside|does not exist" if os.name == "nt" else "COGNEE_DOCUMENTS_ONLY"
 
-    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+    with pytest.raises(IngestionError, match=refusal):
         preflight_strict_ingest(url)
-    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+    with pytest.raises(IngestionError, match=refusal):
         await save_data_item_to_storage(url)
 
 
@@ -351,7 +360,7 @@ async def test_documents_pin_judges_the_s3_object_the_reader_opens(monkeypatch, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("form", ["{link}", "file://{link}"])
+@pytest.mark.parametrize("form", ["path", "file-url"])
 async def test_documents_pin_judges_the_file_a_symlink_points_at(
     monkeypatch, strict_sources_env, form
 ):
@@ -362,11 +371,12 @@ async def test_documents_pin_judges_the_file_a_symlink_points_at(
     (folder / "real.md").write_text("notes", encoding="utf-8")
     link = folder / "notes.md"
     link.symlink_to(folder / "tool.py")
+    item = link.as_uri() if form == "file-url" else str(link)
 
     with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
-        preflight_strict_ingest(form.format(link=link))
+        preflight_strict_ingest(item)
     with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
-        await save_data_item_to_storage(form.format(link=link))
+        await save_data_item_to_storage(item)
     # A folder skips it, so one link does not fail the whole folder.
     listed = list_local_directory_files(folder)
     assert [Path(path).name for path in listed] == ["real.md"]

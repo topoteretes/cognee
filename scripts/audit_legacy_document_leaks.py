@@ -39,9 +39,10 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import ModuleType
 from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 # Mirrors cognee.tasks.ingestion.resolve_data_directories.DOCUMENT_EXTENSIONS;
 # a unit test keeps the two equal.
@@ -115,22 +116,30 @@ class HostPaths:
         if not location:
             return None
         text = location
+        path = Path(location)
         if text.startswith("file://"):
-            text = unquote(urlparse(text).path)
+            url_path = urlparse(text).path
+            text = unquote(url_path)
+            path = Path(url2pathname(url_path))
         elif "://" in text:
             return None  # s3://, http(s):// and other remote originals
-        path = Path(text)
-        if not path.is_absolute():
-            return None
-        parts = path.parts
-        if len(parts) >= 3 and parts[1] == "sources" and parts[2] in TEAM_SLOTS:
+        # Container locations are POSIX paths, also when this host is Windows.
+        container_path = PurePosixPath(text)
+        parts = container_path.parts
+        if (
+            container_path.is_absolute()
+            and len(parts) >= 3
+            and parts[1] == "sources"
+            and parts[2] in TEAM_SLOTS
+        ):
             host = self.slots.get(parts[2])
             return host.joinpath(*parts[3:]) if host is not None else None
         if text == CONTAINER_STORAGE_ROOT or text.startswith(f"{CONTAINER_STORAGE_ROOT}/"):
             if self.storage_root is None:
                 return None
             return self.storage_root.joinpath(*parts[2:])
-        return path  # a host path already (a local, non-team install)
+        # A host path already (a local, non-team install).
+        return path if path.is_absolute() else None
 
 
 @dataclass
