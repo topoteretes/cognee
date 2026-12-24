@@ -892,7 +892,7 @@ async def _cognify_and_improve(result, dataset, user, kwargs: dict) -> None:
     cognify_kwargs = {
         key: value
         for key, value in kwargs.items()
-        if key not in _ADD_ONLY and key != "self_improvement"
+        if key not in _ADD_ONLY and key not in ("self_improvement", "distillation_mode")
     }
     cognify_run = await cognify(
         datasets=[dataset.id], user=user, run_in_background=False, **cognify_kwargs
@@ -904,4 +904,6 @@ async def _cognify_and_improve(result, dataset, user, kwargs: dict) -> None:
         self_improvement, user, dataset.id
     )
     if auto_improve:
-        await _run_auto_improve(result, dataset.id, user)
+        await _run_auto_improve(
+            result, dataset.id, user, distillation_mode=kwargs.get("distillation_mode")
+        )

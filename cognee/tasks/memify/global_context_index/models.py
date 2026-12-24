@@ -83,11 +83,12 @@ class DatasetContent:
     document_names: dict[str, str]  # document id -> name, for documents that have one
     document_by_chunk: dict[str, str]  # chunk id -> document id
     entities: dict[str, DatasetEntity]  # only entities some chunk mentions
-    relations: dict[tuple[str, str], tuple[str, ...]]  # (source id, target id) -> edge texts
+    # (source id, target id) -> edge texts, for two entities that one document mentions.
+    relations: dict[tuple[str, str], tuple[str, ...]]
     existing_summary_texts: dict[str, str]  # index node id -> text; only the write reads it
 
     def document_name(self, document_id: str) -> str:
-        """A document with no name on its chunks renders as its id."""
+        """A document with no published display name renders as its id."""
         return self.document_names.get(document_id, document_id)
 
 

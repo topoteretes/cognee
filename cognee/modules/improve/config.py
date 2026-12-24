@@ -17,6 +17,8 @@ Environment variables (prefix ``IMPROVE_``)::
     IMPROVE_REVIEW_EVIDENCE_ROWS_PER_BATCH=1000  # evidence rows one conflict review batch reads
     IMPROVE_REVIEW_CONCURRENT_BATCHES=1  # conflict review batches whose LLM calls wait together
     IMPROVE_GLOBAL_CONTEXT_INDEX=true  # build the global context index (dataset routing reads it)
+    IMPROVE_INDEX_DOCUMENTS_PER_PAGE=50  # documents one read of the index build covers
+    IMPROVE_INDEX_ROWS_PER_WRITE=100   # index nodes or routing rows one write of it holds
     IMPROVE_EFFECTIVE_DATE_KEY=effective_date  # document metadata source-date key
     IMPROVE_TRACE_WINDOW_STEPS=0       # agent trace steps per persisted document; 0 = all pending
     IMPROVE_TRACE_WINDOWS_PER_RUN=0    # max agent trace documents per run; 0 = drain
@@ -39,6 +41,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from typing_extensions import TypedDict
 
+from cognee.shared.distillation import DistillationMode, validate_distillation_mode
 from cognee.shared.logging_utils import get_logger
 
 from .constants import DEFAULT_FEEDBACK_ALPHA
@@ -101,6 +104,11 @@ class ImproveConfig(BaseSettings):
     # unindexed dataset is searched only when the routed ones retrieve
     # nothing (or when no dataset is indexed at all).
     global_context_index: bool = True
+    # The index build reads and writes in steps. These are the defaults of
+    # improve(global_context_index_config=...), described on GlobalContextIndexConfig.
+    # The root written again after a document deletion uses them too.
+    index_documents_per_page: int = Field(default=50, ge=1)
+    index_rows_per_write: int = Field(default=100, ge=1)
     effective_date_key: str = "effective_date"
     # Conflict review reads, reviews and writes its entities in batches. These are the
     # defaults of improve(review_conflicts_config=...), described on
@@ -215,15 +223,12 @@ class ImproveConfig(BaseSettings):
         return value
 
 
-def coding_distillation_enabled() -> bool:
-    """True when ``DISTILLATION_MODE=coding`` is set.
-
-    Read from the cached config, the one an improve run's stages get as
-    ``inputs.config``: the stage gate, the distillation and the per-trace hook then
-    agree on the mode for the life of the process, and a trace write builds nothing.
-    Code that changes the env afterwards clears ``get_improve_config``'s cache.
-    """
-    return get_improve_config().coding_distillation
+def coding_distillation_enabled(distillation_mode: DistillationMode | None = None) -> bool:
+    """Use the caller's mode when supplied, otherwise the cached process default."""
+    if distillation_mode is None:
+        return get_improve_config().coding_distillation
+    validate_distillation_mode(distillation_mode)
+    return distillation_mode == "coding"
 
 
 @lru_cache
@@ -247,3 +252,31 @@ def get_improve_config() -> ImproveConfig:
     if removed:
         logger.warning("IMPROVE_STAGES_DISABLED names removed stage(s) %s; ignoring them", removed)
     return config
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class GlobalContextIndexConfig(TypedDict, total=False):
+    """How much one step of the index build holds, as ``improve(global_context_index_config=...)``.
+
+    A key left out takes its ``IMPROVE_INDEX_*`` setting. Both trade memory for speed and
+    neither changes the index that is stored.
+    """
+
+    # Documents one read covers: their chunks, the entities those mention and the edges
+    # between them are in memory together. A document is never split, so one very large
+    # document is still one page. Larger pages make fewer graph reads.
+    documents_per_page: Annotated[int, Field(ge=1)]
+    # Index nodes one write embeds and stores, and routing rows one step compares or
+    # copies. A write holds the vector of every row it was given. Larger writes make
+    # fewer store commits.
+    rows_per_write: Annotated[int, Field(ge=1)]
+
+
+_GLOBAL_CONTEXT_INDEX_CONFIG = TypeAdapter(GlobalContextIndexConfig)
+
+
+def validate_global_context_index_config(
+    config: GlobalContextIndexConfig | None,
+) -> GlobalContextIndexConfig:
+    """The call's own options; an unknown key or a value that is not an int >= 1 raises."""
+    return _GLOBAL_CONTEXT_INDEX_CONFIG.validate_python({} if config is None else config)

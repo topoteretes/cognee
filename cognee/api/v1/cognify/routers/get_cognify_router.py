@@ -71,7 +71,9 @@ class CognifyPayloadDTO(InDTO):
         description=(
             "Options for the code files and repositories this run builds: 'index_vectors' "
             "(also embed the code facts; default false, since code search reads the graph) "
-            "and 'batch_size' (nodes per graph write, default 2000). The keys the add route "
+            "and 'batch_size' (nodes per graph write, default 2000). 'extract_first_lessons' "
+            "(default false) uses the server's LLM to write lessons from local repository "
+            "guidance files after indexing. The keys the add route "
             "reads are accepted and ignored. An unknown key or a mistyped value is a 400."
         ),
     )
@@ -181,7 +183,9 @@ def get_cognify_router() -> APIRouter:
         - **data_per_batch** (Optional[int]): Maximum number of data items to process concurrently within a dataset. Defaults to 20.
         - **codegraphConfig** (Optional[dict]): Options for the code files and repositories this run
           builds: 'index_vectors' (also embed the code facts; default false, since code search reads
-          the graph) and 'batch_size' (nodes per graph write, default 2000). The keys the add route
+          the graph) and 'batch_size' (nodes per graph write, default 2000). Set
+          `extract_first_lessons` to true to write lessons from local repository guidance files
+          in the background with the server's LLM (default false). The keys the add route
           reads are accepted and ignored. An unknown key or a mistyped value is a 400.
         - **dataIds** (Optional[List[UUID]]): Build only these data items in exactly one dataset. An
           empty selection, or an id that is not a data item of that dataset, is rejected with HTTP
