@@ -206,10 +206,9 @@ async def add_data_points(
         # the graph-provenance path; backends without provenance support raise on
         # set_graph_metadata, so this stays False and the ledger path runs.
         #
-        # On the non-hybrid path the provenance source refs are folded into the
-        # graph write below (atomic — no window where an artifact exists without
-        # its provenance). Hybrid backends still attach in a second pass and keep
-        # that window; if the attach raises, the run is marked failed.
+        # Non-hybrid writes pass source refs to the graph backend. Whether row
+        # and ref writes are atomic depends on the backend; Ladybug attaches refs
+        # after checkpointing rows. Hybrid writes attach refs in a separate pass.
         with timed_step("provenance_probe"):
             stores_provenance = await mark_graph_provenance_if_empty(graph_engine)
 
@@ -249,15 +248,14 @@ async def add_data_points(
                         )
                     await session.commit()
 
-    # Graph provenance is folded INTO the graph write so a node/edge is
-    # created and stamped in one atomic statement (no write-then-attach window,
-    # no concurrent lost update — COG-5522 #4/#8). Only the non-hybrid path can
-    # fold today; hybrid backends still stamp via a separate attach pass below.
-    # source_ref_key stays None for non-graph-provenance writes (no provenance).
+    # Backends that support per-row refs fold the first source-ref owner into
+    # the graph write. Ladybug is write-then-attach: node/edge rows are written
+    # and checkpointed before source-ref rows are attached. source_ref_key stays
+    # None for non-graph-provenance writes (no provenance).
     #
     # CHUNK-SCOPED OWNERSHIP (source_ref:v2): when the batch contains
     # DocumentChunks, every node/edge produced by a chunk is stamped with that
-    # chunk's v2 ref — written in its FIRST owner's batch (fold stays atomic),
+    # chunk's v2 ref — written in its FIRST owner's batch,
     # remaining owners attached after. Output no chunk produced (the document
     # node, NodeSet tags) keeps the document-scoped v1 ref. Deletion can then
     # operate at chunk scope while shared output survives to its last owner.
@@ -445,8 +443,8 @@ async def add_data_points(
         # Hybrid backends write nodes/edges and their vectors in one call that
         # cannot yet fold provenance, so stamp the source refs in a separate
         # attach pass (chunk-scoped where ownership exists, document-scoped
-        # otherwise). This keeps a write-then-attach window for hybrid graphs
-        # only; the non-hybrid path above is already atomic.
+        # otherwise). Non-hybrid backends may also have a write-then-attach
+        # window, as Ladybug does.
         run_arg = str(pipeline_run_id) if pipeline_run_id else None
 
         attach_nodes: dict = {}

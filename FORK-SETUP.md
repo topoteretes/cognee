@@ -22,6 +22,10 @@ UI starts with the stack by default (`up --no-ui` skips it) and is not needed to
    `docker exec cognee-team python -c "import unstructured, docx, pptx, openpyxl"`.
 7. Connect MCP clients (guide step 7).
 
+From a git worktree, give the stack its own name (`--env-name`); see
+[Run a second stack](docs/guides-this-custom-fork/cognee-team-local-deployment.md#run-a-second-stack-from-a-git-worktree).
+Keep clones out of folders that iCloud, OneDrive or Dropbox syncs.
+
 Rebuild both images after every upstream sync, always keeping `--build-arg COGNEE_EXTRAS=docs`.
 Legacy `.doc/.ppt`, Outlook `.msg` and Visio files are not supported by this image; see
 [Document formats](docs/guides-this-custom-fork/cognee-team-local-deployment.md#document-formats-and-the-docs-extra).

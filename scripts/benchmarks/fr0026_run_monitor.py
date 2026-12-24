@@ -159,10 +159,13 @@ def window_logs(name: str, since_iso: str) -> list[str]:
     return [ANSI.sub("", line) for line in result.stdout.splitlines()]
 
 
-def lance_versions(db_root: str, dataset_id: str) -> int:
-    pattern = os.path.join(db_root, "*", f"{dataset_id}.lance.db", "*.lance", "_versions")
-    counts = [len(os.listdir(path)) for path in glob.glob(pattern) if os.path.isdir(path)]
-    return max(counts, default=0)
+def lance_versions(container: str, db_root: str, dataset_id: str) -> int:
+    """The highest version count of the dataset's tables, read in the container (FR-0036)."""
+    script = (
+        'for d in "$1"/*/"$2".lance.db/*.lance/_versions; do [ -d "$d" ] && ls "$d" | wc -l; done'
+    )
+    counts = docker("exec", container, "sh", "-c", script, "sh", db_root, dataset_id).split()
+    return max(map(int, counts), default=0)
 
 
 def parse_iso(value: str | None) -> datetime | None:
@@ -233,7 +236,9 @@ def main() -> int:
         help="Maximum LanceDB versions allowed before the run is BROKEN.",
     )
     parser.add_argument(
-        "--db-root", default=os.path.expanduser("~/.cognee/team-local/system/databases")
+        "--db-root",
+        default="/cognee-storage/system/databases",
+        help="Database folder inside the container.",
     )
     parser.add_argument("--log", help="Append one JSON record per check to this file.")
     parser.add_argument("--once", action="store_true", help="Check once and exit (dry run).")
@@ -397,7 +402,7 @@ def main() -> int:
                 f"store step mean above {args.slow_ms:.0f} ms for {slow_streak} checks in a row"
             )
 
-        versions = lance_versions(args.db_root, ds)
+        versions = lance_versions(args.container, args.db_root, ds)
         record["lance_versions_max"] = versions
         version_reason = lance_version_gate_reason(versions, args.versions_gate)
         if version_reason:

@@ -4,10 +4,16 @@ from uuid import UUID
 from cognee.base_config import get_base_config
 from cognee.context_global_variables import backend_access_control_enabled
 from cognee.infrastructure.databases.exceptions import DatasetStorageMissingError
-from cognee.infrastructure.databases.graph.config import get_graph_config
-from cognee.infrastructure.databases.graph.get_graph_engine import is_corrupt_graph_store_open_error
+from cognee.infrastructure.databases.graph.config import get_graph_context_config
+from cognee.infrastructure.databases.graph.get_graph_engine import (
+    get_graph_engine,
+    is_corrupt_graph_store_open_error,
+)
 from cognee.infrastructure.databases.provenance.markers import stores_provenance_in_graph
 from cognee.infrastructure.databases.unified import get_unified_engine
+from cognee.infrastructure.databases.unified.unified_store_engine import (
+    GraphProvenanceReadCorruptionError,
+)
 from cognee.infrastructure.databases.utils.get_or_create_dataset_database import (
     _existing_dataset_database,
 )
@@ -49,80 +55,107 @@ async def delete_dataset_nodes_and_edges(
     dataset = await get_authorized_dataset(user, dataset_id, "delete")
     dataset_id = dataset.id
 
-    try:
-        storage_missing = False
-        if allow_missing_storage and backend_access_control_enabled():
-            row = await _existing_dataset_database(dataset_id)
-            if row is not None:
-                try:
-                    await ensure_dataset_storage_exists(row, use_cache=False)
-                except DatasetStorageMissingError:
-                    storage_missing = True
+    storage_missing = False
+    if allow_missing_storage and backend_access_control_enabled():
+        row = await _existing_dataset_database(dataset_id)
+        if row is not None:
+            try:
+                await ensure_dataset_storage_exists(row, use_cache=False)
+            except DatasetStorageMissingError:
+                storage_missing = True
 
-        if not storage_missing:
-            # Graph-provenance graphs carry provenance in the graph (no relational ledger
-            # rows). Route them through the unified boundary, which removes the
-            # dataset's source refs and hard-deletes any artifact left unowned.
+    if not storage_missing:
+        provider = get_graph_context_config()["graph_database_provider"].lower()
+        corruption_error = None
+        graph_provenance = False
+        if provider in ("ladybug", "kuzu"):
+            try:
+                await get_graph_engine()
+            except Exception as error:
+                if not is_corrupt_graph_store_open_error(error):
+                    raise
+                corruption_error = error
+
+        if corruption_error is None:
             unified = await get_unified_engine()
             if unified.supports_graph_provenance_delete():
                 graph_engine = unified.graph
-                if await stores_provenance_in_graph(graph_engine):
-                    await unified.delete_by_dataset_id(str(dataset_id))
-                    return DeletedGraphElements()
+                try:
+                    graph_provenance = await stores_provenance_in_graph(graph_engine)
+                except Exception as error:
+                    if provider not in ("ladybug", "kuzu") or not is_corrupt_graph_store_open_error(
+                        error
+                    ):
+                        raise
+                    corruption_error = error
 
-        if backend_access_control_enabled():
-            affected_nodes = await get_dataset_related_nodes(dataset_id)
-            affected_edges = await get_dataset_related_edges(dataset_id) if affected_nodes else []
-        else:
-            affected_nodes = await get_global_dataset_related_nodes(dataset_id)
-            affected_edges = (
-                await get_global_dataset_related_edges(dataset_id) if affected_nodes else []
+        if graph_provenance:
+            try:
+                await unified.delete_by_dataset_id(str(dataset_id))
+            except GraphProvenanceReadCorruptionError as error:
+                if provider not in ("ladybug", "kuzu"):
+                    raise
+                corruption_error = error
+            else:
+                return DeletedGraphElements()
+
+        if corruption_error is not None:
+            if not allow_missing_storage or not backend_access_control_enabled():
+                raise corruption_error
+            graph_database_name = (
+                f"{dataset_id}.pkl" if provider == "kuzu" else f"{dataset_id}.lbug"
+            )
+            owner_id = getattr(dataset, "owner_id", getattr(user, "id", "unknown"))
+            graph_database_path = os.path.join(
+                get_base_config().system_root_directory,
+                "databases",
+                str(owner_id),
+                graph_database_name,
             )
 
-        if affected_nodes and not storage_missing:
-            is_legacy_node = await has_nodes_in_legacy_ledger(affected_nodes)
-            is_legacy_edge = await has_edges_in_legacy_ledger(affected_edges)
-
-            await delete_from_graph_and_vector(
-                affected_nodes, affected_edges, is_legacy_node, is_legacy_edge
+            logger.warning(
+                "Corrupt or unreadable graph store detected during dataset deletion; "
+                "skipping graph traversal and continuing store cleanup: "
+                "dataset_id=%s owner_id=%s provider=%s graph_database_name=%s "
+                "graph_database_path=%s original_error=%s",
+                dataset_id,
+                owner_id,
+                provider,
+                graph_database_name,
+                graph_database_path,
+                corruption_error,
+                exc_info=(
+                    type(corruption_error),
+                    corruption_error,
+                    corruption_error.__traceback__,
+                ),
             )
 
-        # Always clean up relational ownership records, even when no unique
-        # graph/vector nodes needed deletion (e.g. shared nodes across datasets).
-        await delete_dataset_related_nodes(dataset_id)
-        await delete_dataset_related_edges(dataset_id)
-        return DeletedGraphElements.from_ledger_rows(
-            affected_nodes or [], affected_edges or [], owned=bool(affected_nodes)
-        )
-    except Exception as error:
-        if not is_corrupt_graph_store_open_error(error):
-            raise
+            await delete_dataset_related_nodes(dataset_id)
+            await delete_dataset_related_edges(dataset_id)
+            return DeletedGraphElements()
 
-        graph_config = get_graph_config()
-        provider = graph_config.graph_database_provider
-        graph_database_name = f"{dataset_id}.pkl" if provider == "kuzu" else f"{dataset_id}.lbug"
-        owner_id = getattr(dataset, "owner_id", getattr(user, "id", "unknown"))
-        graph_database_path = os.path.join(
-            get_base_config().system_root_directory,
-            "databases",
-            str(owner_id),
-            graph_database_name,
+    if backend_access_control_enabled():
+        affected_nodes = await get_dataset_related_nodes(dataset_id)
+        affected_edges = await get_dataset_related_edges(dataset_id) if affected_nodes else []
+    else:
+        affected_nodes = await get_global_dataset_related_nodes(dataset_id)
+        affected_edges = (
+            await get_global_dataset_related_edges(dataset_id) if affected_nodes else []
         )
 
-        logger.warning(
-            "Corrupt or unreadable graph store detected during dataset deletion; "
-            "skipping graph traversal and continuing store cleanup: "
-            "dataset_id=%s owner_id=%s provider=%s graph_database_name=%s "
-            "graph_database_path=%s original_error=%s",
-            dataset_id,
-            owner_id,
-            provider,
-            graph_database_name,
-            graph_database_path,
-            error,
-            exc_info=True,
+    if affected_nodes and not storage_missing:
+        is_legacy_node = await has_nodes_in_legacy_ledger(affected_nodes)
+        is_legacy_edge = await has_edges_in_legacy_ledger(affected_edges)
+
+        await delete_from_graph_and_vector(
+            affected_nodes, affected_edges, is_legacy_node, is_legacy_edge
         )
 
-        await delete_dataset_related_nodes(dataset_id)
-        await delete_dataset_related_edges(dataset_id)
-        return DeletedGraphElements()
+    # Always clean up relational ownership records, even when no unique
+    # graph/vector nodes needed deletion (e.g. shared nodes across datasets).
+    await delete_dataset_related_nodes(dataset_id)
+    await delete_dataset_related_edges(dataset_id)
+    return DeletedGraphElements.from_ledger_rows(
+        affected_nodes or [], affected_edges or [], owned=bool(affected_nodes)
+    )

@@ -22,13 +22,41 @@ logger = get_logger("GraphEngine")
 
 
 def is_corrupt_graph_store_open_error(error: Exception) -> bool:
-    """Return whether an exception proves that a graph database file cannot be opened because it is corrupt.
+    """Return whether an exception proves that a Ladybug/Kuzu graph store is corrupt.
 
-    This deliberately requires a corruption/invalid-file signature. Filesystem
-    permission failures, network failures, and generic "unable to open"
-    exceptions remain retryable errors and must not trigger deletion fallback.
+    This deliberately requires a corruption/invalid-file signature at open or
+    read time. Filesystem permission failures, lock errors, network failures,
+    and generic I/O exceptions must propagate and must not trigger deletion
+    fallback.
     """
+    if isinstance(error, OSError):
+        return False
     message = str(error).lower()
+    non_corruption_markers = (
+        "permission denied",
+        "access denied",
+        "operation not permitted",
+        "input/output error",
+        "i/o error",
+        "no such file",
+        "read-only file system",
+        "resource temporarily unavailable",
+        "database is locked",
+        "database is busy",
+        "failed to acquire lock",
+        "no space left",
+        "too many open files",
+        "connection refused",
+        "network is unreachable",
+        "timed out",
+        "timeout",
+    )
+    if any(marker in message for marker in non_corruption_markers):
+        return False
+    # Ladybug ends every failed page or DiskArray sanity check with this sentence.
+    if "database file may be corrupted" in message:
+        return True
+
     unable_to_open = "unable to open database" in message
     invalid_file_markers = (
         "not a valid lbug database file",

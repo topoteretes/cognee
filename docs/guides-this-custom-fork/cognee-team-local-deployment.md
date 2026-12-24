@@ -59,13 +59,13 @@ and other office files; see [Document formats and the `docs` extra](#document-fo
 
 1. `--image <tag-or-digest>`
 2. the `COGNEE_IMAGE` environment variable
-3. the `COGNEE_IMAGE` value saved in `distributed/deploy/team/.env` by an earlier `up`
+3. the `COGNEE_IMAGE` value saved in `~/.cognee/team/compose.env` by an earlier `up`
 4. otherwise it stops with an error that explains how to build and pass an image
 
-`up` resolves the image before it creates state folders, rewrites `.env`, or calls Docker, so a
-missing image never reaches a registry. The resolved value is written to `.env`
-(`COGNEE_IMAGE=...`, never a secret), so later `up` runs and raw `docker compose` commands run
-from the same directory reuse it. A value that contains whitespace is rejected.
+`up` resolves the image before it creates state folders, writes settings, or calls Docker, so a
+missing image never reaches a registry. The resolved value is saved with the stack's other
+settings (never a secret), so later `up` runs reuse it. A value that contains whitespace is
+rejected.
 
 `down` and `check` never start or pull the service. If no image resolves, they pass the stand-in
 `cognee-team:teardown-placeholder` to Compose so the required-image rule does not block teardown.
@@ -109,8 +109,8 @@ ingest them by path with `scripts/cognee_ingest.py`.
 ### Keyring items
 
 All credentials live in the OS keyring (macOS Keychain, Windows Credential Manager) under the
-service name `cognee-team`. They are injected into Compose at runtime and are never written to
-`.env`.
+service name `cognee-team` (`cognee-<name>` for a stack started with `--env-name <name>`). They
+are injected into Compose at runtime and are never written to a file.
 
 | Item                                                                                                                     | Purpose                                                                   | Created by                                                                           |
 | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
@@ -139,25 +139,24 @@ Each `--source` mounts one host directory read-only. The order of the flags sets
   `/sources/<n>`.
 - Mounting a parent directory exposes all of its children to the container (read-only). Mount the
   narrowest directory that covers what you plan to ingest.
-- Data already ingested is stored in the state folder (`~/.cognee/team-local/` on macOS,
-  `$HOME\.cognee\team-local\` on Windows), not in the source window, so remounting does not
-  remove it.
+- Data already ingested is stored in Docker volumes (see [Where the Data Lives](#where-the-data-lives)),
+  not in the source window, so remounting does not remove it.
 
 ### Settings that are not saved
 
-`up` rewrites `.env` from a fixed key list every time. The image is on that list. These settings
+`up` rewrites the saved settings from a fixed key list every time. The image is on that list. These settings
 are not, so set them in the shell for each `up`:
 
 | Variable                                         | Purpose                                                                                                                          |
 | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
 | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY` | LLM extraction. Unset means keyless mode.                                                                                        |
 | `COGNEE_UI_TAG`                                | UI image tag. Default `fork`, built from `cognee-frontend` by `up` when missing. Any other tag must already exist locally. |
-| `COGNIFY_PROCESSING_MODE`, `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH`, `KUZU_BUFFER_POOL_SIZE` | Approved `up` settings (see below). Set them in the shell for each `up`; they are not saved to `.env`. |
+| `COGNIFY_PROCESSING_MODE`, `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH`, `KUZU_BUFFER_POOL_SIZE` | Approved `up` settings (see below). Set them in the shell for each `up`; they are not saved. |
 
 Every macOS `up` in this guide uses the approved command below: unset the five
 per-run compaction overrides so the Compose defaults apply, take `COGNEE_API_KEY`
 from the macOS Keychain, run sequential cognify with 16 chunks per batch, pin the
-4 GiB Kuzu buffer pool, and pass `--env-name team-local`, `--image cognee-team:dev`
+4 GiB Kuzu buffer pool, and pass `--image cognee-team:dev`
 and `--timeout-seconds 600` with all three approved sources. The only additions
 ever made are context-specific: `--skip-check` on the first run (before the first
 key is minted), `COGNEE_STEP_TIMING=true`, or `LLM_PROVIDER`/`LLM_MODEL`/`LLM_API_KEY`
@@ -245,7 +244,6 @@ COGNIFY_PROCESSING_MODE=sequential \
 COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
 KUZU_BUFFER_POOL_SIZE=4294967296 \
 uv run --with keyring distributed/deploy/team/cognee_team.py up \
-  --env-name team-local \
   --image cognee-team:dev \
   --timeout-seconds 600 \
   --skip-check \
@@ -258,14 +256,15 @@ uv run --with keyring distributed/deploy/team/cognee_team.py up \
 an API key, and you mint the first key in the next step (until then the `COGNEE_API_KEY` lookup
 above returns empty). What `up` does:
 
-- Resolves the image (see "The team image") and saves it in `.env`.
-- Creates state folders under `~/.cognee/team-local/`.
-- Writes `distributed/deploy/team/.env` with only non-secret runtime values. Do not commit it.
+- Resolves the image (see "The team image").
+- Creates the stack's state folder `~/.cognee/team/` and saves its non-secret settings in
+  `compose.env` there. Nothing is written into the checkout.
+- Creates the database volumes `cognee-team_system` and `cognee-team_data` on the first run.
 - Starts `distributed/deploy/team/docker-compose.yml`.
 - Waits for `/health` (and, without `--skip-check`, runs `check`).
 
-Other `up` options: `--http-port`, `--debug-port`, `--env-name` (state folder name under
-`~/.cognee/`), `--timeout-seconds`.
+Other `up` options: `--http-port`, `--debug-port`, `--timeout-seconds`, and `--env-name` (see
+[Run a second stack from a git worktree](#run-a-second-stack-from-a-git-worktree)).
 
 Every `up` also starts the web UI on `http://127.0.0.1:3000` (use `--no-ui` to skip it).
 
@@ -275,8 +274,8 @@ After a code change or an upstream sync, rebuild only the image(s) your change
 touches and restart accordingly — see
 [Restarting and rebuilding: pick your scenario](#restarting-and-rebuilding-pick-your-scenario)
 below (backend-only, frontend-only, both, and plain restart after a laptop or
-Docker Desktop restart each have their own steps). Your datasets stay in
-`~/.cognee/team-local/`. `up` re-creates the containers, so run it when no
+Docker Desktop restart each have their own steps). Your datasets stay in the
+stack's Docker volumes. `up` re-creates the containers, so run it when no
 ingestion is running. Environment variables set in the shell reach the API
 container, for example per-step timing for a long run:
 
@@ -295,7 +294,6 @@ COGNIFY_PROCESSING_MODE=sequential \
 COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
 KUZU_BUFFER_POOL_SIZE=4294967296 \
 uv run --with keyring distributed/deploy/team/cognee_team.py up \
-  --env-name team-local \
   --image cognee-team:dev \
   --timeout-seconds 600 \
   --source ~/Documents/Documents/atos-documents \
@@ -327,7 +325,6 @@ COGNIFY_PROCESSING_MODE=sequential \
 COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
 KUZU_BUFFER_POOL_SIZE=4294967296 \
 uv run --with keyring distributed/deploy/team/cognee_team.py up \
-  --env-name team-local \
   --image cognee-team:dev \
   --timeout-seconds 600 \
   --source ~/Documents/Documents/atos-documents \
@@ -351,7 +348,7 @@ import urllib.request
 
 import keyring
 
-SERVICE = "cognee-team"
+SERVICE = os.environ.get("COGNEE_KEYRING_SERVICE", "cognee-team")
 BASE = f"http://127.0.0.1:{os.environ.get('COGNEE_HTTP_PORT', '8000')}"
 EMAIL = os.environ.get("DEFAULT_USER_EMAIL", "default_user@example.com")
 
@@ -441,7 +438,6 @@ COGNIFY_PROCESSING_MODE=sequential \
 COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
 KUZU_BUFFER_POOL_SIZE=4294967296 \
 uv run --with keyring distributed/deploy/team/cognee_team.py up \
-  --env-name team-local \
   --image cognee-team:dev \
   --timeout-seconds 600 \
   --source ~/Documents/Documents/atos-documents \
@@ -490,8 +486,9 @@ the **API image** (`cognee-team:dev`, from the repository root) and the
 **fork UI image** (`cognee/cognee-ui:fork`, from `cognee-frontend`). The
 compose file recreates the frontend whenever the API container is recreated
 (the frontend shares the API's network namespace), so restart them in the
-order below. Datasets and state under `~/.cognee/team-local/` survive every
-scenario here — never prune those volumes/folders.
+order below. Datasets survive every scenario here. They live in the Docker
+volumes `cognee-team_system` and `cognee-team_data`: never remove those, and do not run
+`docker volume prune --all` while the stack is down.
 
 | What changed | Rebuild | Restart |
 |---|---|---|
@@ -535,7 +532,6 @@ No code changed, so nothing to rebuild:
    COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
    KUZU_BUFFER_POOL_SIZE=4294967296 \
    uv run --with keyring distributed/deploy/team/cognee_team.py up \
-     --env-name team-local \
      --image cognee-team:dev \
      --timeout-seconds 600 \
      --source ~/Documents/Documents/atos-documents \
@@ -570,7 +566,6 @@ No code changed, so nothing to rebuild:
    COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
    KUZU_BUFFER_POOL_SIZE=4294967296 \
    uv run --with keyring distributed/deploy/team/cognee_team.py up \
-     --env-name team-local \
      --image cognee-team:dev \
      --timeout-seconds 600 \
      --source ~/Documents/Documents/atos-documents \
@@ -593,12 +588,8 @@ The wrapper's `up` will **not** refresh an existing UI image, so:
    docker build -t cognee/cognee-ui:fork cognee-frontend
    ```
 
-2. Recreate only the frontend container; leave the API container untouched:
-
-   ```bash
-   cd distributed/deploy/team
-   docker compose up -d --force-recreate frontend
-   ```
+2. Run the approved `up` command again (scenario B.4). It always recreates the frontend, and
+   leaves the API container alone when its image and settings did not change.
 
 3. Hard-refresh the browser (Cmd+Shift+R) and confirm the new screen/button.
 
@@ -622,7 +613,6 @@ The wrapper's `up` will **not** refresh an existing UI image, so:
    COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
    KUZU_BUFFER_POOL_SIZE=4294967296 \
    uv run --with keyring distributed/deploy/team/cognee_team.py up \
-     --env-name team-local \
      --image cognee-team:dev \
      --timeout-seconds 600 \
      --source ~/Documents/Documents/atos-documents \
@@ -637,7 +627,7 @@ The wrapper's `up` will **not** refresh an existing UI image, so:
 
 > **Documented, unverified.** No Windows host has run the service steps or the MCP launcher in
 > this section. Treat every command as untested and record what you see. Open questions for the
-> first real run: whether Docker accepts the drive-letter paths that `up` writes into `.env` for
+> first real run: whether Docker accepts the drive-letter paths that `up` saves for
 > the state and source folders, whether the source-overlap guard handles differently spelled
 > Windows paths, and whether `cognee-mcp` exits with its client or leaves an orphan.
 
@@ -694,7 +684,6 @@ $env:COGNIFY_PROCESSING_MODE = "sequential"
 $env:COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH = "16"
 $env:KUZU_BUFFER_POOL_SIZE = "4294967296"
 uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
-  --env-name team-local `
   --image cognee-team:dev `
   --timeout-seconds 600 `
   --skip-check `
@@ -703,9 +692,8 @@ uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
 ```
 
 `--skip-check` is needed on the first run only: `check` needs an API key, and you mint the first
-key in the next step. `up` resolves and saves the image, creates state folders under
-`$HOME\.cognee\team-local\`, writes `distributed\deploy\team\.env` (do not commit it), starts
-Compose, and waits for `/health`. The other `up` options are listed in the macOS section.
+key in the next step. `up` resolves the image, saves its settings in `$HOME\.cognee\team\`,
+creates the database volumes, starts Compose, and waits for `/health`. The other `up` options are listed in the macOS section.
 
 To pass LLM credentials, set them in the same PowerShell session before `up`:
 
@@ -721,7 +709,6 @@ $env:COGNIFY_PROCESSING_MODE = "sequential"
 $env:COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH = "16"
 $env:KUZU_BUFFER_POOL_SIZE = "4294967296"
 uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
-  --env-name team-local `
   --image cognee-team:dev `
   --timeout-seconds 600 `
   --source "$HOME\Documents\team-docs"
@@ -745,7 +732,7 @@ import urllib.request
 
 import keyring
 
-SERVICE = "cognee-team"
+SERVICE = os.environ.get("COGNEE_KEYRING_SERVICE", "cognee-team")
 BASE = f"http://127.0.0.1:{os.environ.get('COGNEE_HTTP_PORT', '8000')}"
 EMAIL = os.environ.get("DEFAULT_USER_EMAIL", "default_user@example.com")
 
@@ -842,7 +829,6 @@ $env:COGNIFY_PROCESSING_MODE = "sequential"
 $env:COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH = "16"
 $env:KUZU_BUFFER_POOL_SIZE = "4294967296"
 uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
-  --env-name team-local `
   --image cognee-team:dev `
   --timeout-seconds 600 `
   --source "$HOME\Documents\team-docs"
@@ -927,7 +913,7 @@ Session lifetime is pinned to 15 minutes:
 The API signs sessions with three stable secrets: `FASTAPI_USERS_JWT_SECRET`,
 `FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET` and `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET`.
 `up` generates each into the keyring (item name equals the variable name) when absent and passes
-it to Compose at runtime. The values are never printed and never written to `.env`, so sessions
+it to Compose at runtime. The values are never printed and never written to a file, so sessions
 survive a restart. Rotate one with:
 
 ```bash
@@ -948,8 +934,23 @@ browser talk to `127.0.0.1` under another name. The team compose file pins it to
 
 ## Where the Data Lives
 
-The Docker service owns its own stores under `~/.cognee/team-local/` (`$HOME\.cognee\team-local\`
-on Windows). `cognee-cli` run without `--api-url` uses a separate embedded database (inside the
+Each stack keeps its databases in two Docker volumes and its settings in one host folder. For the
+default stack, `team`:
+
+| Where | Content |
+| --- | --- |
+| Volume `cognee-team_system` | Relational, graph and vector databases |
+| Volume `cognee-team_data` | Stored copies of the ingested documents |
+| `~/.cognee/team/` (`$HOME\.cognee\team\` on Windows) | `compose.env` (settings, no secrets), `home/` (logs), `gitleaks.ignore` |
+| `~/.cognee/model-cache/` | Downloaded models, shared by every stack on this computer |
+| OS keyring, service `cognee-team` | Passwords, signing secrets and API keys |
+
+The databases must stay on volumes. Docker Desktop shares host folders with containers over
+virtiofs, and cognify fails there with `Checkpoint failed` (FR-0036,
+[ADR-0005](../adr/0005-adr-team-databases-on-docker-volumes.md)). `check` fails if either folder
+is not on a volume.
+
+`cognee-cli` run without `--api-url` uses a separate embedded database (inside the
 tool install, or the repository's `.cognee_system` when run from a checkout), so its datasets do
 not appear in the service and the service's datasets do not appear there. Pass
 `--api-url http://127.0.0.1:8000` and the API key to read the service, and set `COGNEE_ENV_FILE`
@@ -1023,7 +1024,8 @@ Arguments:
 | ---------------- | -------- | -------------------------------------- | ------------------------------------------------------------------- |
 | `path`         | yes      |                                        | Directory under `/sources/<1\|2\|3>/`, as seen inside the container |
 | `--dataset`    | yes      |                                        | Dataset to create or extend                                         |
-| `--http-port`  | no       | `HTTP_PORT` from `.env`, else 8000 | API port                                                            |
+| `--http-port`  | no       | port saved by `up`                     | API port                                                            |
+| `--env-name`   | no       | `team`                                 | Stack to ingest into                                                |
 | `--timeout`    | no       | 1800                                   | Seconds to wait for the API                                         |
 | `--background` | no       | off                                    | Return once files are stored; cognify continues on the server       |
 
@@ -1063,16 +1065,11 @@ Preflight behavior:
 
 ### Review a Gitleaks finding
 
-The state root is the parent of `COGNEE_HOME_DIR` in `distributed/deploy/team/.env`; it is
+The state root is `~/.cognee/<env-name>`, `~/.cognee/team` for the default stack. It is
 outside every configured source slot:
 
 ```bash
-STATE_ROOT="$(
-  dirname "$(
-    awk -F= '$1=="COGNEE_HOME_DIR" {print substr($0,index($0,"=")+1)}' \
-      distributed/deploy/team/.env
-  )"
-)"
+STATE_ROOT="$HOME/.cognee/team"
 REPORT="$STATE_ROOT/gitleaks-report.json"
 IGNORE="$STATE_ROOT/gitleaks.ignore"
 ```
@@ -1173,9 +1170,9 @@ a linked checkout by its `.git` file pointing into the primary repository's
 change the result. A normal primary checkout remains eligible; linked worktrees are skipped as
 redundant duplicate checkouts.
 
-After the call, the script prints the files the server skipped. The API response has no skip
-list, so the script reads the new lines the server wrote to `~/.cognee/team-local/home/logs/`
-(`$HOME\.cognee\team-local\home\logs\` on Windows).
+The server logs the files it skipped. The API response has no skip
+list, so look for the skip lines in the log the server writes to `~/.cognee/team/home/logs/`
+(`$HOME\.cognee\team\home\logs\` on Windows).
 
 ### Verify an ingest
 
@@ -1239,7 +1236,7 @@ than merging it with the prior one.
 ##### 1. Record the current source mounts and processing state
 
 ```bash
-grep -E '^COGNEE_SOURCE_[0-9]+=' distributed/deploy/team/.env
+grep -E '^COGNEE_SOURCE_[0-9]+=' ~/.cognee/team/compose.env
 docker ps --format 'table {{.Names}}\t{{.Status}}'
 ```
 
@@ -1254,8 +1251,7 @@ is left for abandoned-run recovery.
 uv run --with keyring distributed/deploy/team/cognee_team.py down
 ```
 
-This stops `cognee-team` and `cognee-team-frontend` without deleting
-`~/.cognee/team-local/`. Do not use `docker kill`: `down` gives Docker and the Python processes
+This stops `cognee-team` and `cognee-team-frontend` without deleting their volumes. Do not use `docker kill`: `down` gives Docker and the Python processes
 a normal shutdown first.
 
 ##### 3. Rebuild the API and fork UI images
@@ -1267,9 +1263,6 @@ want a fully reproducible rebuild.
 ```bash
 docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .
 docker build -t cognee/cognee-ui:fork cognee-frontend
-# Or the following if not restarting with cognee up
-cd distributed/deploy/team
-docker compose up -d --force-recreate frontend
 ```
 
 Keep `--build-arg COGNEE_EXTRAS=docs` on every rebuild: an image built without it loses office
@@ -1293,7 +1286,6 @@ COGNIFY_PROCESSING_MODE=sequential \
 COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
 KUZU_BUFFER_POOL_SIZE=4294967296 \
 uv run --with keyring distributed/deploy/team/cognee_team.py up \
-  --env-name team-local \
   --image cognee-team:dev \
   --timeout-seconds 600 \
   --source ~/Documents/Documents/atos-documents \
@@ -1308,7 +1300,7 @@ These settings are recommended for a memory-starved 16 GB macOS host:
 | `COGNIFY_PROCESSING_MODE`             | `sequential` | One data item and one GLiNER runtime batch at a time.                                                                                 |
 | `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH` | `16`         | Preferred throughput/memory balance from FR-0026. Do not lower it for Ladybug buffer-manager failures.                                |
 | `KUZU_BUFFER_POOL_SIZE`               | `4294967296` | FR-0031 stopgap for `git-repository-prose` on this 16 GB host. The pool must exceed the Ladybug graph file size; 2x is recommended. |
-| `COGNEE_API_KEY`                      | Keychain     | Read from the `cognee-team` keyring item, never typed or saved to `.env`. No `COGNEE_UI_TAG` is set: its default is `fork`, the repository's UI image. |
+| `COGNEE_API_KEY`                      | Keychain     | Read from the `cognee-team` keyring item, never typed or saved to a file. No `COGNEE_UI_TAG` is set: its default is `fork`, the repository's UI image. |
 
 The five compaction controls cleared above then use these Compose defaults:
 
@@ -1551,9 +1543,8 @@ This benchmark covers a 50-document run only. The Kuzu buffer pool is the remain
 | ------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | `KUZU_BUFFER_POOL_SIZE` | 34359738368 (32 GiB) | Graph buffer pool in bytes; an integer, never empty. Size it from the Ladybug graph file, not a static host value. |
 
-FR-0031 sizing rule: for a Ladybug database directory, set
-`KUZU_BUFFER_POOL_SIZE` above the directory's current byte size and prefer at
-least 2x for future growth. Do not lower `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH`
+FR-0031 sizing rule: set `KUZU_BUFFER_POOL_SIZE` above the current byte size of the
+largest Ladybug graph file (`*.lbug`) and prefer at least 2x for future growth. Do not lower `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH`
 to address `Unable to allocate memory`; that changes extraction batching but
 not the Ladybug working-set failure. Run `cognee_team.py check` to report graph
 size and pool mismatches. The 4 GiB value above is the measured stopgap for the
@@ -1567,7 +1558,7 @@ buffer pool (run B) saved only about 0.7 GiB and did not change speed, so the de
 `COGNEE_STEP_TIMING=true` logs where each store call spends its time (upstream now overlaps node
 vectors with edge writes, so those step times can add up to more than the wall time). Set
 `KUZU_BUFFER_POOL_SIZE` in the shell that runs `cognee_team.py up` (the compose file passes it
-through; `up` rewrites `.env` from a fixed key list, so a value written there does not last). A
+through, and `up` does not save it). A
 smaller value is untested as a team default.
 
 **Memory and time.** Docker Desktop's VM memory, not the Mac's, is the container's ceiling (about
@@ -1578,26 +1569,106 @@ one measurement, not a promise.
 
 ## Backup and Restore
 
-Back up state from the state folder (`~/.cognee/team-local/` on macOS, `$HOME\.cognee\team-local\`
-on Windows):
+Stop the stack first, so no database is copied while it is being written. These commands copy both
+volumes into one archive, using the team image that is already on the computer:
 
-- `system`
-- `data`
-- `home`
+```bash
+uv run --with keyring distributed/deploy/team/cognee_team.py down
+docker run --rm --user root --entrypoint tar \
+  -v cognee-team_system:/backup/system:ro -v cognee-team_data:/backup/data:ro \
+  -v "$HOME/.cognee/team":/out cognee-team:dev -czf /out/databases.tgz -C /backup system data
+```
 
-Restore by stopping the stack, replacing these directories, then starting the stack again.
+Keep `~/.cognee/team/gitleaks.ignore` and the keyring items of the service `cognee-team` with the
+archive. Without `COGNEE_API_KEY_HASH_SALT` and `INTEGRATION_CREDENTIALS_KEY` the restored API
+keys and integration credentials do not work.
 
-The `cache` folder holds the downloaded models and is not state. Do not back it up; delete it to
-force a fresh download.
+To restore, run `up --skip-check` once so the volumes exist, then `down`, then replace their
+content. **This deletes what the volumes hold now:**
+
+```bash
+docker run --rm --user root --entrypoint sh \
+  -v cognee-team_system:/backup/system -v cognee-team_data:/backup/data \
+  -v "$HOME/.cognee/team":/out:ro cognee-team:dev \
+  -c 'find /backup/system /backup/data -mindepth 1 -delete && tar -xzf /out/databases.tgz -C /backup'
+```
+
+Start the stack again and run `check`.
+
+## Delete a Stack
+
+`reset` stops a stack and permanently deletes its volumes and its two API keys. It needs `--yes`
+and touches only the stack you name:
+
+```bash
+uv run --with keyring distributed/deploy/team/cognee_team.py reset --yes
+```
+
+It keeps `gitleaks.ignore` (your review decisions), the logs, the passwords and signing secrets in
+the keyring, and the shared model cache. The next `up` starts empty, so mint a new API key (step 5).
+
+## Run a Second Stack from a Git Worktree
+
+Every stack has a name. The name decides its containers, volumes, keyring service and state
+folder, so two stacks on one computer share only the model cache. The default name is `team`. A
+checkout that is a git worktree may not start `team`, because a feature branch would then change
+the databases you use every day.
+
+From the worktree, build an image under its own tag and pick free ports:
+
+```bash
+docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:fr0040 .
+uv run --with keyring distributed/deploy/team/cognee_team.py up \
+  --env-name fr0040 --image cognee-team:fr0040 \
+  --http-port 8100 --debug-port 5700 --no-ui --skip-check \
+  --source ~/Documents/some-test-folder
+```
+
+- Use `--no-ui`: the UI port (3000) is fixed, so one stack at a time can have the UI.
+- Mint its API key with the step 5 script after
+  `export COGNEE_HTTP_PORT=8100 COGNEE_KEYRING_SERVICE=cognee-fr0040`.
+- Pass `--env-name fr0040` to `check`, `down`, `reset` and `scripts/cognee_ingest.py` too. For the
+  subcommands of the ingest script it follows the group:
+  `cognee_ingest.py source --env-name fr0040 list`.
+- An MCP client reaches it with the same two variables in its `env`.
+- Two stacks need memory for two API processes. On a 16 GB computer stop the one you do not need.
+
+Delete it before you remove the worktree:
+
+```bash
+uv run --with keyring distributed/deploy/team/cognee_team.py reset --env-name fr0040 --yes
+docker image rm cognee-team:fr0040
+rm -r ~/.cognee/fr0040
+```
+
+## Set Up on Another Computer
+
+A clone holds no databases, settings or secrets, so a second laptop starts from the first-run
+steps for its OS. Nothing is shared between computers. Keep the clone and its worktrees out of a
+folder that iCloud, OneDrive or Dropbox syncs (on macOS that is often `~/Documents`): the sync
+client creates duplicate files such as `config 2.py` inside the repository.
+
+## Replace a Stack from Before FR-0036
+
+Older versions kept the databases in `~/.cognee/team-local/`. They are not imported. `up` stops
+while they exist, so nobody starts an empty stack by accident. To switch:
+
+1. Stop the old containers, which belong to the Compose project `team`:
+   `docker compose -p team down`.
+2. **Delete the old databases, or move them if you need them:** the folders `system` and `data` in
+   `~/.cognee/team-local/`.
+3. Copy `~/.cognee/team-local/gitleaks.ignore` to `~/.cognee/team/` if you reviewed findings.
+4. Remove `distributed/deploy/team/.env` from the checkout. It is no longer read.
+5. Run `up --skip-check`, mint a new API key (step 5), and ingest again. The keyring service is
+   still `cognee-team`, so your password does not change.
 
 ## Model Cache
 
 In keyless mode the first `cognify` downloads the GLiNER model (about 750 MB). Every mode
 downloads the embedding model (about 64 MB). Allow several minutes. The models are stored in the
-`cache` folder of the state folder, which is mounted at `/app/.cache`, so re-creating the
-container (`down` then `up`) does not download them again. If `COGNEE_CACHE_DIR` is missing from
-`.env`, Compose falls back to a named volume (`cognee_cache`), which also survives a re-create;
-running `cognee_team.py up` writes the variable.
+folder `~/.cognee/model-cache/`, which every stack mounts at `/app/.cache`, so re-creating a
+container or starting another stack does not download them again. Delete the folder to force a
+fresh download.
 
 ## Approved Clients Policy
 
@@ -1642,7 +1713,6 @@ COGNIFY_PROCESSING_MODE=sequential \
 COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
 KUZU_BUFFER_POOL_SIZE=4294967296 \
 uv run --with keyring distributed/deploy/team/cognee_team.py up \
-  --env-name team-local \
   --image cognee-team:dev \
   --timeout-seconds 600 \
   --source ~/Documents/Documents/atos-documents \
@@ -1661,7 +1731,6 @@ $env:COGNIFY_PROCESSING_MODE = "sequential"
 $env:COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH = "16"
 $env:KUZU_BUFFER_POOL_SIZE = "4294967296"
 uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
-  --env-name team-local `
   --image cognee-team:dev `
   --timeout-seconds 600 `
   --source "$HOME\Documents\team-docs"
@@ -1710,12 +1779,18 @@ leaves the variable unset in the UI container, so the UI always uses your own lo
 ## Troubleshooting
 
 - `up` stops with "No team image is set": no `--image`, no `COGNEE_IMAGE` variable and no saved
-  `.env` value. Build the image (`docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .`) and pass
-  `--image cognee-team:dev`. Nothing was pulled and `.env` was not changed.
-- Raw `docker compose` stops with "Set COGNEE_IMAGE to a built image tag or pinned digest": the
-  Compose file requires the variable and there is no `distributed/deploy/team/.env` with it. Run
-  `up --image ...` once, or set `COGNEE_IMAGE` in the shell. `cognee_team.py down` and `check`
-  do not need this; they use the stand-in image when none resolves.
+  value. Build the image (`docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .`) and pass
+  `--image cognee-team:dev`. Nothing was pulled or saved.
+- Raw `docker compose` stops with "Start the stack with cognee_team.py": the stack's name, image
+  and secrets come from `cognee_team.py`. Use it for `up`, `down`, `reset` and `check`, and plain
+  `docker logs`, `docker restart` or `docker exec` for a running container.
+- `up` stops with "Found databases from an older deployment": see
+  [Replace a Stack from Before FR-0036](#replace-a-stack-from-before-fr-0036).
+- `up` stops with "This checkout is a git worktree": see
+  [Run a Second Stack from a Git Worktree](#run-a-second-stack-from-a-git-worktree).
+- Cognify fails with `Checkpoint failed`, `Cannot read from file: ... .lbug.shadow` or
+  `numBytesRead: 0`: the databases are on a host folder. Run `check`; it names the folder. Move the
+  stack to volumes, delete the dataset and ingest it again.
 - `up` fails with `error from registry: denied` or `pull access denied`: the image you named is
   not built locally and is not in a registry you can reach. Check `docker image ls cognee-team`.
 - `up` fails starting the frontend with `joining network namespace of container: No such
@@ -1746,9 +1821,8 @@ leaves the variable unset in the UI container, so the UI always uses your own lo
 - `check` fails with missing API key: run the first-run bootstrap for your OS (step 5), which
   stores `COGNEE_API_KEY`. `check` reads `COGNEE_API_KEY`, not `COGNEE_WRITE_API_KEY`.
 - Login in the bootstrap returns `LOGIN_BAD_CREDENTIALS` (HTTP 400): the keyring password does
-  not match the default user's stored password. The service only sets that password once, so a
-  state folder from an earlier run keeps its old one. Use the earlier password, or start from a
-  new `--env-name`.
+  not match the default user's stored password. The service only sets that password once, so
+  existing volumes keep the old one. Use the earlier password, or `reset` the stack.
 - `gitleaks unavailable`: install gitleaks and rerun ingest.
 - `invalid suppression file`, or `source-controlled suppression present`: follow the review
   workflow above. Do not move the report or review file back into the repository.
@@ -1758,7 +1832,7 @@ leaves the variable unset in the UI container, so the UI always uses your own lo
 - Service not healthy: inspect container logs with:
 
 ```bash
-docker compose -f distributed/deploy/team/docker-compose.yml logs --tail=200
+docker logs --tail=200 cognee-team
 ```
 
 - A desktop app reports `cognee-mcp is not installed or not on PATH`: set `env.PATH` in the
@@ -1771,7 +1845,8 @@ docker compose -f distributed/deploy/team/docker-compose.yml logs --tail=200
   `cognee_team.py`): Docker dropped the connection before the API listened. The container is
   usually fine. Confirm with `docker ps --filter name=cognee-team`, then run `check` by hand.
 - Ingest refuses with `Target must be an existing directory`: the path does not exist inside that
-  slot. Check which host directory the slot maps to (`COGNEE_SOURCE_<n>` in `.env`) and remount
+  slot. Check which host directory the slot maps to (`COGNEE_SOURCE_<n>` in
+  `~/.cognee/team/compose.env`) and remount
   if needed.
 - Ingest times out: the server keeps working. Check `cognify_status` or the server log, or rerun
   with `--background` or a larger `--timeout`.
@@ -1789,11 +1864,11 @@ docker compose -f distributed/deploy/team/docker-compose.yml logs --tail=200
   `--background`. Files stored before the drop stay in the dataset.
 - A dataset delete reports that a Ladybug/Lbug graph file is invalid or unreadable:
   use the normal UI delete action, `DELETE /api/v1/datasets/{dataset_id}`, or
-  `cognee-cli --api-url ... datasets delete <id>`. Dataset deletion recognizes known
-  invalid/corrupt Ladybug open failures and removes the dataset row, data rows and files,
-  vector data, graph-store files, search history and tombstone/audit state even though the
-  corrupt graph cannot be traversed. Unrelated open failures and filesystem or relational
-  errors remain deletion failures and can be retried after repair.
+  `cognee-cli --api-url ... datasets delete <id>`. The deletion fallback recognizes specific
+  invalid-file and `DiskArray` corruption signatures from Ladybug/Kuzu graph opens and
+  provenance reads, only for a full dataset delete with isolated per-dataset stores. A checkpoint
+  shadow-file short read or WAL panic alone does not establish corruption and does not trigger
+  the fallback. Permission, lock and unrelated I/O failures propagate, and the dataset stays.
 - Do not remove a corrupt dataset by editing relational tables or deleting partial `.lbug`,
   `.lock`, `.wal`, `.lance.db` or routing files by hand. Those actions can leave inconsistent
   ownership, history and routing state. Manual filesystem surgery is a last resort only after

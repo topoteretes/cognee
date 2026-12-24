@@ -10,6 +10,7 @@ import secrets
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
@@ -18,7 +19,6 @@ from urllib.request import Request, urlopen
 import keyring
 from keyring import errors as keyring_errors
 
-KEYRING_SERVICE = "cognee-team"
 KEY_API_KEY = "COGNEE_API_KEY"
 KEY_INTEGRATION_CREDENTIALS_KEY = "INTEGRATION_CREDENTIALS_KEY"
 KEY_WRITE_API_KEY = "COGNEE_WRITE_API_KEY"
@@ -27,7 +27,7 @@ KEY_API_KEY_HASH_SALT = "COGNEE_API_KEY_HASH_SALT"
 
 # Stable auth-signing secrets. Generated into the keyring if absent and passed
 # to Compose at runtime, so sessions survive a restart without the values ever
-# being written to .env or printed.
+# being written to a file or printed.
 AUTH_SIGNING_SECRETS = (
     "FASTAPI_USERS_JWT_SECRET",
     "FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET",
@@ -39,7 +39,8 @@ PUBLIC_DEFAULT_SECRETS = {"", "cognee-api-key-v1", "default_password"}
 
 TEAM_DIR = Path(__file__).resolve().parent
 COMPOSE_FILE = TEAM_DIR / "docker-compose.yml"
-ENV_FILE = TEAM_DIR / ".env"
+REPO_ROOT = TEAM_DIR.parents[2]
+GLOBAL_IGNORE_FILE = TEAM_DIR / "global.cogneeignore"
 
 IMAGE_ENV_KEY = "COGNEE_IMAGE"
 
@@ -49,16 +50,91 @@ IMAGE_ENV_KEY = "COGNEE_IMAGE"
 UI_TAG_ENV_KEY = "COGNEE_UI_TAG"
 DEFAULT_UI_TAG = "fork"
 UI_IMAGE_REPOSITORY = "cognee/cognee-ui"
-FRONTEND_DIR = TEAM_DIR.parents[2] / "cognee-frontend"
+FRONTEND_DIR = REPO_ROOT / "cognee-frontend"
 
 # Compose interpolates the whole file for every subcommand, so the required-image expression
 # also fires for `down` and `exec`. Those commands never pull or start the service, so they get
 # this clearly named stand-in when no real image resolves. `up` never uses it.
 TEARDOWN_PLACEHOLDER_IMAGE = "cognee-team:teardown-placeholder"
 
+# `down` ignores a service whose profile is not active, which would leave the UI container behind.
+DOWN = ("--profile", "ui", "down")
+
+DEFAULT_ENV_NAME = "team"
+# The default name before FR-0036, when the databases were folders on the host.
+LEGACY_DEFAULT_ENV_NAME = "team-local"
+ENV_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+# The databases need the container's own filesystem. Docker Desktop shares host folders over
+# these, and a read there can return nothing for bytes the file holds, which Ladybug reports
+# as a failed checkpoint (FR-0036, ADR-0005).
+STORAGE_MOUNTS = ("/cognee-storage/system", "/cognee-storage/data")
+SHARED_FILESYSTEMS = ("virtiofs", "fuse", "9p", "osxfs", "nfs", "cifs")
+
+GRAPH_SIZES_SCRIPT = (
+    "import json, pathlib; "
+    "print(json.dumps({str(p): p.stat().st_size "
+    "for p in pathlib.Path('/cognee-storage/system').rglob('*.lbug') if p.is_file()}))"
+)
+
 
 class TeamDeployError(RuntimeError):
     """Raised when the team deployment workflow cannot continue safely."""
+
+
+@dataclass(frozen=True)
+class Stack:
+    """One team stack. Everything it owns is derived from its name, so stacks never share state."""
+
+    name: str
+
+    def __post_init__(self) -> None:
+        if not ENV_NAME_RE.fullmatch(self.name):
+            raise TeamDeployError(
+                f"Invalid --env-name {self.name!r}: use lowercase letters, digits and hyphens."
+            )
+
+    @property
+    def instance(self) -> str:
+        """The Compose project, the API container name and the keyring service."""
+        return f"cognee-{self.name}"
+
+    @property
+    def state_root(self) -> Path:
+        return (Path.home() / ".cognee" / self.name).resolve()
+
+    @property
+    def env_file(self) -> Path:
+        return self.state_root / "compose.env"
+
+
+def is_linked_worktree(checkout: Path) -> bool:
+    """A linked git worktree has a ``.git`` file that points into ``.git/worktrees/``."""
+    git_file = checkout / ".git"
+    return git_file.is_file() and "/worktrees/" in git_file.read_text(encoding="utf-8")
+
+
+def assert_worktree_uses_its_own_stack(stack: Stack) -> None:
+    if stack.name == DEFAULT_ENV_NAME and is_linked_worktree(REPO_ROOT):
+        raise TeamDeployError(
+            f"This checkout is a git worktree, so it may not start the {DEFAULT_ENV_NAME!r} stack. "
+            "Give it its own: up --env-name <name> --http-port <port> --debug-port <port> --no-ui"
+        )
+
+
+def assert_no_host_databases(stack: Stack) -> None:
+    """Stop when this stack's databases are still host folders, so nobody starts an empty one."""
+    roots = [stack.state_root]
+    if stack.name == DEFAULT_ENV_NAME:
+        roots.append(Path.home() / ".cognee" / LEGACY_DEFAULT_ENV_NAME)
+    for root in roots:
+        databases = root / "system" / "databases"
+        if databases.is_dir() and any(databases.iterdir()):
+            raise TeamDeployError(
+                f"Found databases from an older deployment in {databases}. The stack now keeps its "
+                "databases in Docker volumes and does not import these. Move or delete "
+                f"{root / 'system'} and {root / 'data'}, then run up again."
+            )
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -82,8 +158,6 @@ def write_env_file(path: Path, values: dict[str, str]) -> None:
         "HTTP_PORT",
         "DEBUG",
         "DEBUG_PORT",
-        "COGNEE_SYSTEM_DIR",
-        "COGNEE_DATA_DIR",
         "COGNEE_HOME_DIR",
         "COGNEE_CACHE_DIR",
         "COGNEE_SOURCE_1",
@@ -144,24 +218,35 @@ def prompt_sources() -> list[str]:
     return sources
 
 
-def get_or_create_keyring_value(key_name: str, num_bytes: int = 24) -> str:
+def get_or_create_keyring_value(stack: Stack, key_name: str, num_bytes: int = 24) -> str:
     try:
-        current = keyring.get_password(KEYRING_SERVICE, key_name)
+        current = keyring.get_password(stack.instance, key_name)
         if current:
             return current
 
         generated = secrets.token_urlsafe(num_bytes)
-        keyring.set_password(KEYRING_SERVICE, key_name, generated)
+        keyring.set_password(stack.instance, key_name, generated)
         return generated
     except keyring_errors.KeyringError as exc:  # pragma: no cover - backend-specific failures
         raise TeamDeployError(f"Keyring operation failed for {key_name}: {exc}") from exc
 
 
-def get_keyring_value(key_name: str) -> str | None:
+def get_keyring_value(stack: Stack, key_name: str) -> str | None:
     try:
-        return keyring.get_password(KEYRING_SERVICE, key_name)
+        return keyring.get_password(stack.instance, key_name)
     except keyring_errors.KeyringError as exc:  # pragma: no cover - backend-specific failures
         raise TeamDeployError(f"Keyring read failed for {key_name}: {exc}") from exc
+
+
+def delete_api_keys(stack: Stack) -> None:
+    """Drop the stored API keys: they were rows in the database that ``reset`` removed."""
+    for key_name in (KEY_WRITE_API_KEY, KEY_API_KEY):
+        if get_keyring_value(stack, key_name) is None:
+            continue
+        try:
+            keyring.delete_password(stack.instance, key_name)
+        except keyring_errors.KeyringError as exc:  # pragma: no cover - backend-specific failures
+            raise TeamDeployError(f"Keyring delete failed for {key_name}: {exc}") from exc
 
 
 def _decodes_to_32_bytes(value: str) -> bool:
@@ -173,7 +258,7 @@ def _decodes_to_32_bytes(value: str) -> bool:
         return False
 
 
-def _ensure_integration_credentials_key() -> str:
+def _ensure_integration_credentials_key(stack: Stack) -> str:
     """The AES-256-GCM key for stored integration credentials, generated once.
 
     Must be standard base64 of exactly 32 bytes (the crypto keyring refuses
@@ -184,55 +269,53 @@ def _ensure_integration_credentials_key() -> str:
     """
     import base64
 
-    existing = get_or_create_keyring_value(KEY_INTEGRATION_CREDENTIALS_KEY, num_bytes=32)
+    existing = get_or_create_keyring_value(stack, KEY_INTEGRATION_CREDENTIALS_KEY, num_bytes=32)
     if _decodes_to_32_bytes(existing):
         return existing
     # Absent (get_or_create just minted a urlsafe token) or undecodable: such
     # a value never satisfied the crypto keyring, so replace it properly.
     generated = base64.b64encode(secrets.token_bytes(32)).decode()
     with contextlib.suppress(Exception):  # stubbed keyrings in tests do not persist
-        keyring.set_password(KEYRING_SERVICE, KEY_INTEGRATION_CREDENTIALS_KEY, generated)
+        keyring.set_password(stack.instance, KEY_INTEGRATION_CREDENTIALS_KEY, generated)
     return generated
 
 
-def compose_runtime_env() -> dict[str, str]:
+def compose_runtime_env(stack: Stack) -> dict[str, str]:
     runtime_env = os.environ.copy()
 
-    # Secrets stay in the keyring and are injected into Compose at runtime only.
-    runtime_env["DEFAULT_USER_PASSWORD"] = get_or_create_keyring_value(KEY_DEFAULT_USER_PASSWORD)
-    runtime_env["API_KEY_HASH_SALT"] = get_or_create_keyring_value(KEY_API_KEY_HASH_SALT)
-    runtime_env["INTEGRATION_CREDENTIALS_KEY"] = _ensure_integration_credentials_key()
-    for secret_name in AUTH_SIGNING_SECRETS:
-        runtime_env[secret_name] = get_or_create_keyring_value(secret_name, num_bytes=64)
+    # The settings `up` saved describe this stack, so they beat a value left in the caller's
+    # shell. The image is resolved separately (resolve_image).
+    saved_env = parse_env_file(stack.env_file)
+    saved_env.pop(IMAGE_ENV_KEY, None)
+    runtime_env.update(saved_env)
+    runtime_env["COGNEE_INSTANCE"] = stack.instance
+    runtime_env["COGNEE_STATE_DIR"] = str(stack.state_root)
 
-    # FR-0032 interpolation inputs live in the generated .env, not the caller's
-    # shell: without these, every compose invocation (up, down, check, exec)
-    # interpolates `:/state:ro` and fails spec validation.
-    saved_env = parse_env_file(ENV_FILE)
-    for key in (
-        "COGNEE_STATE_DIR",
-        "COGNEE_SOURCE_1_HOST",
-        "COGNEE_SOURCE_2_HOST",
-        "COGNEE_SOURCE_3_HOST",
-    ):
-        runtime_env.setdefault(key, saved_env.get(key, ""))
+    # Secrets stay in the keyring and are injected into Compose at runtime only.
+    runtime_env["DEFAULT_USER_PASSWORD"] = get_or_create_keyring_value(
+        stack, KEY_DEFAULT_USER_PASSWORD
+    )
+    runtime_env["API_KEY_HASH_SALT"] = get_or_create_keyring_value(stack, KEY_API_KEY_HASH_SALT)
+    runtime_env["INTEGRATION_CREDENTIALS_KEY"] = _ensure_integration_credentials_key(stack)
+    for secret_name in AUTH_SIGNING_SECRETS:
+        runtime_env[secret_name] = get_or_create_keyring_value(stack, secret_name, num_bytes=64)
 
     return runtime_env
 
 
 def validate_image(image: str, source: str) -> str:
-    """Reject values that would corrupt the generated .env or the Compose image reference."""
+    """Reject values that would corrupt the saved settings or the Compose image reference."""
     if any(char.isspace() or ord(char) < 32 for char in image):
         raise TeamDeployError(f"Invalid {IMAGE_ENV_KEY} from {source}: whitespace is not allowed.")
     return image
 
 
-def resolve_image(cli_image: str | None = None) -> str | None:
-    """Return the team image: --image, then COGNEE_IMAGE, then the generated .env, else None."""
+def resolve_image(stack: Stack, cli_image: str | None = None) -> str | None:
+    """Return the team image: --image, then COGNEE_IMAGE, then the saved settings, else None."""
     sources = (
         ("--image", cli_image),
         (f"the {IMAGE_ENV_KEY} environment variable", os.environ.get(IMAGE_ENV_KEY)),
-        (str(ENV_FILE), parse_env_file(ENV_FILE).get(IMAGE_ENV_KEY)),
+        (str(stack.env_file), parse_env_file(stack.env_file).get(IMAGE_ENV_KEY)),
     )
     for source, value in sources:
         if value is not None and value.strip():
@@ -240,8 +323,8 @@ def resolve_image(cli_image: str | None = None) -> str | None:
     return None
 
 
-def require_image(cli_image: str | None = None) -> str:
-    image = resolve_image(cli_image)
+def require_image(stack: Stack, cli_image: str | None = None) -> str:
+    image = resolve_image(stack, cli_image)
     if image is None:
         raise TeamDeployError(
             f"No team image is set. Build one (docker build -t cognee-team:dev .) and pass it "
@@ -251,16 +334,19 @@ def require_image(cli_image: str | None = None) -> str:
     return image
 
 
-def image_or_placeholder(runtime_env: dict[str, str]) -> dict[str, str]:
+def image_or_placeholder(stack: Stack, runtime_env: dict[str, str]) -> dict[str, str]:
     """For commands that never pull or start the service (down, exec)."""
-    runtime_env[IMAGE_ENV_KEY] = resolve_image() or TEARDOWN_PLACEHOLDER_IMAGE
+    runtime_env[IMAGE_ENV_KEY] = resolve_image(stack) or TEARDOWN_PLACEHOLDER_IMAGE
     return runtime_env
 
 
 def run_compose(
     args: list[str], env: dict[str, str], capture_output: bool = False
 ) -> subprocess.CompletedProcess[str]:
-    cmd = ["docker", "compose", "-f", str(COMPOSE_FILE), *args]
+    # The explicit --env-file also stops Compose from loading a .env left in this checkout.
+    cmd = ["docker", "compose", "-p", env["COGNEE_INSTANCE"]]
+    cmd += ["--env-file", str(Path(env["COGNEE_STATE_DIR"]) / "compose.env")]
+    cmd += ["-f", str(COMPOSE_FILE), *args]
     return subprocess.run(
         cmd,
         cwd=str(TEAM_DIR),
@@ -477,43 +563,41 @@ def collect_llm_provider_mismatches(
     return [f"LLM provider {provider!r} is not approved for key-bearing operation."]
 
 
-def ladybug_directory_size(path: Path) -> int:
-    if path.is_file():
-        return path.stat().st_size
-    if not path.is_dir():
-        return 0
-    return sum(
-        entry.stat().st_size
-        for entry in path.rglob("*")
-        if entry.is_file() and not entry.is_symlink()
-    )
-
-
 def collect_ladybug_capacity_mismatches(
-    system_root: Path,
-    configured_pool: int,
+    graph_sizes: dict[str, int], configured_pool: int
 ) -> list[str]:
-    """Report Ladybug datasets whose graph file size exceeds the configured pool."""
+    """Report Ladybug graph files that are larger than the configured buffer pool."""
+    return [
+        f"Ladybug graph {path} is {size} bytes; "
+        f"KUZU_BUFFER_POOL_SIZE is {configured_pool} bytes. "
+        "Set KUZU_BUFFER_POOL_SIZE above the graph file size (2x is recommended)."
+        for path, size in sorted(graph_sizes.items())
+        if configured_pool < size
+    ]
+
+
+def collect_storage_mismatches(proc_mounts: str) -> list[str]:
+    """Each database folder must be its own mount, and not one shared from the host (FR-0036)."""
+    filesystems: dict[str, str] = {}
+    for line in proc_mounts.splitlines():
+        fields = line.split()
+        if len(fields) >= 3:
+            filesystems[fields[1]] = fields[2]
+
     mismatches: list[str] = []
-    if not system_root.is_dir():
-        return mismatches
-    for graph_dir in sorted(
-        path
-        for path in system_root.rglob("*")
-        if path.is_dir() and path.suffix in (".lbug", ".kuzu")
-    ):
-        graph_size = ladybug_directory_size(graph_dir)
-        if graph_size and configured_pool < graph_size:
+    for mount in STORAGE_MOUNTS:
+        filesystem = filesystems.get(mount)
+        if filesystem is None:
+            mismatches.append(f"{mount} is not on a volume, so its data is lost with the container")
+        elif filesystem.startswith(SHARED_FILESYSTEMS):
             mismatches.append(
-                f"Ladybug graph {graph_dir} is {graph_size} bytes; "
-                f"KUZU_BUFFER_POOL_SIZE is {configured_pool} bytes. "
-                "Set KUZU_BUFFER_POOL_SIZE above the graph file size "
-                "(2x is recommended)."
+                f"{mount} is on {filesystem}, a folder shared from the host. Databases there fail "
+                "during cognify; mount a Docker volume."
             )
     return mismatches
 
 
-def check_api_key() -> str | None:
+def check_api_key(stack: Stack) -> str | None:
     """The key `check` sends to the superuser-only settings endpoint.
 
     COGNEE_API_KEY may hold the reader key minted for MCP clients (see the
@@ -521,38 +605,36 @@ def check_api_key() -> str | None:
     there; the owner/write key is the one check must send. Falls back to
     COGNEE_API_KEY for first runs where only one key exists.
     """
-    return get_keyring_value(KEY_WRITE_API_KEY) or get_keyring_value(KEY_API_KEY)
+    return get_keyring_value(stack, KEY_WRITE_API_KEY) or get_keyring_value(stack, KEY_API_KEY)
 
 
-def run_checks(http_port: int) -> None:
-    api_key = check_api_key()
+def run_container_python(
+    code: str, runtime_env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    return run_compose(
+        ["exec", "-T", "cognee", "python", "-c", code], env=runtime_env, capture_output=True
+    )
+
+
+def run_checks(stack: Stack, http_port: int) -> None:
+    api_key = check_api_key(stack)
     if not api_key:
         raise TeamDeployError(
             "Missing COGNEE_WRITE_API_KEY/COGNEE_API_KEY in keyring. Mint a key first, then retry check."
         )
 
-    runtime_env = image_or_placeholder(compose_runtime_env())
+    runtime_env = image_or_placeholder(stack, compose_runtime_env(stack))
     settings_payload = check_settings_endpoint(http_port=http_port, api_key=api_key)
     container_env = collect_container_env(runtime_env)
 
     mismatches = collect_pin_mismatches(container_env)
     mismatches.extend(collect_llm_provider_mismatches(settings_payload, container_env))
-    mismatches.extend(collect_source_host_mismatches(container_env, parse_env_file(ENV_FILE)))
-    ps_result = run_compose(
-        [
-            "exec",
-            "-T",
-            "cognee",
-            "python",
-            "-c",
-            (
-                "import glob; "
-                "print('\\n'.join(open(p, 'rb').read().replace(b'\\0', b' ').decode(errors='replace') "
-                "for p in glob.glob('/proc/[0-9]*/cmdline')))"
-            ),
-        ],
-        env=runtime_env,
-        capture_output=True,
+    mismatches.extend(collect_source_host_mismatches(container_env, parse_env_file(stack.env_file)))
+    ps_result = run_container_python(
+        "import glob; "
+        "print('\\n'.join(open(p, 'rb').read().replace(b'\\0', b' ').decode(errors='replace') "
+        "for p in glob.glob('/proc/[0-9]*/cmdline')))",
+        runtime_env,
     )
     if ps_result.returncode == 0:
         mismatches.extend(collect_worker_mismatches(ps_result.stdout))
@@ -560,20 +642,10 @@ def run_checks(http_port: int) -> None:
         mismatches.append("could not read the container process list for the worker check")
     # FR-0034: the baked GLiNER runtime must import DeBERTa-v2 (torch>=2.16
     # removed torch.jit.script, which transformers uses at import time).
-    gliner_result = run_compose(
-        [
-            "exec",
-            "-T",
-            "cognee",
-            "python",
-            "-c",
-            (
-                "import torch; assert hasattr(torch.jit, 'script'); "
-                "from transformers.models.deberta_v2.modeling_deberta_v2 import DebertaV2Model"
-            ),
-        ],
-        env=runtime_env,
-        capture_output=True,
+    gliner_result = run_container_python(
+        "import torch; assert hasattr(torch.jit, 'script'); "
+        "from transformers.models.deberta_v2.modeling_deberta_v2 import DebertaV2Model",
+        runtime_env,
     )
     if gliner_result.returncode != 0:
         mismatches.append(
@@ -581,41 +653,52 @@ def run_checks(http_port: int) -> None:
             "extraction will fail): rebuild the API image "
             "(docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .)"
         )
+    mounts_result = run_container_python("print(open('/proc/mounts').read())", runtime_env)
+    if mounts_result.returncode == 0:
+        mismatches.extend(collect_storage_mismatches(mounts_result.stdout))
+    else:
+        mismatches.append("could not read the container mounts for the storage check")
     pool_raw = container_env.get("KUZU_BUFFER_POOL_SIZE", "")
     if pool_raw:
-        try:
-            configured_pool = int(pool_raw)
-            env_values = parse_env_file(ENV_FILE)
-            host_system_dir = env_values.get("COGNEE_SYSTEM_DIR")
-            if host_system_dir:
-                mismatches.extend(
-                    collect_ladybug_capacity_mismatches(
-                        Path(host_system_dir),
-                        configured_pool,
-                    )
-                )
-        except ValueError:
+        sizes_result = run_container_python(GRAPH_SIZES_SCRIPT, runtime_env)
+        if not pool_raw.isdigit():
             mismatches.append(f"KUZU_BUFFER_POOL_SIZE must be an integer, got {pool_raw!r}")
+        elif sizes_result.returncode != 0:
+            mismatches.append("could not read the graph file sizes for the buffer pool check")
+        else:
+            mismatches.extend(
+                collect_ladybug_capacity_mismatches(json.loads(sizes_result.stdout), int(pool_raw))
+            )
 
     if mismatches:
         raise TeamDeployError("Configuration check failed:\n- " + "\n- ".join(mismatches))
 
 
-def detect_http_port(cli_port: int | None) -> int:
+def detect_http_port(stack: Stack, cli_port: int | None) -> int:
     if cli_port is not None:
         return cli_port
 
-    env_values = parse_env_file(ENV_FILE)
-    value = env_values.get("HTTP_PORT", "8000")
+    value = parse_env_file(stack.env_file).get("HTTP_PORT", "8000")
     try:
         return int(value)
     except ValueError as exc:
-        raise TeamDeployError(f"Invalid HTTP_PORT in {ENV_FILE}: {value!r}") from exc
+        raise TeamDeployError(f"Invalid HTTP_PORT in {stack.env_file}: {value!r}") from exc
+
+
+def require_known_stack(stack: Stack) -> None:
+    if not stack.env_file.is_file():
+        raise TeamDeployError(
+            f"No stack named {stack.name!r}: {stack.env_file} does not exist. Run up first, or "
+            "pass the --env-name it was started with."
+        )
 
 
 def command_up(args: argparse.Namespace) -> None:
-    # Resolve before any state is created or .env is rewritten: a missing image is a usage error.
-    image = require_image(args.image)
+    stack = Stack(args.env_name)
+    assert_worktree_uses_its_own_stack(stack)
+    assert_no_host_databases(stack)
+    # Resolved before any state is written: a missing image is a usage error.
+    image = require_image(stack, args.image)
 
     sources = args.sources or prompt_sources()
     if len(sources) > 3:
@@ -623,15 +706,11 @@ def command_up(args: argparse.Namespace) -> None:
 
     source_paths = resolve_source_paths(sources)
 
-    env_name = args.env_name
-    state_root = (Path.home() / ".cognee" / env_name).resolve()
-    system_dir = state_root / "system"
-    data_dir = state_root / "data"
+    state_root = stack.state_root
     home_dir = state_root / "home"
-    cache_dir = state_root / "cache"
+    # Downloaded models only (about 800 MB), so every stack on this host shares one copy.
+    cache_dir = (Path.home() / ".cognee" / "model-cache").resolve()
 
-    system_dir.mkdir(parents=True, exist_ok=True)
-    data_dir.mkdir(parents=True, exist_ok=True)
     home_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -647,8 +726,6 @@ def command_up(args: argparse.Namespace) -> None:
         "HTTP_PORT": str(args.http_port),
         "DEBUG": "false",
         "DEBUG_PORT": str(args.debug_port),
-        "COGNEE_SYSTEM_DIR": str(system_dir),
-        "COGNEE_DATA_DIR": str(data_dir),
         "COGNEE_HOME_DIR": str(home_dir),
         "COGNEE_CACHE_DIR": str(cache_dir),
         "COGNEE_SOURCE_1": source_values[0],
@@ -668,21 +745,22 @@ def command_up(args: argparse.Namespace) -> None:
     if not gitleaks_ignore.exists():
         fd = os.open(gitleaks_ignore, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         os.close(fd)
-    write_env_file(ENV_FILE, env_values)
-
-    # Ensure required keyring entries exist before the stack starts.
-    get_or_create_keyring_value(KEY_DEFAULT_USER_PASSWORD)
-    get_or_create_keyring_value(KEY_API_KEY_HASH_SALT)
-    for secret_name in AUTH_SIGNING_SECRETS:
-        get_or_create_keyring_value(secret_name, num_bytes=64)
+    # Mounted from the state folder, so the stack keeps running after its checkout is removed.
+    (state_root / GLOBAL_IGNORE_FILE.name).write_bytes(GLOBAL_IGNORE_FILE.read_bytes())
+    write_env_file(stack.env_file, env_values)
 
     ensure_docker_running()
 
-    runtime_env = compose_runtime_env()
-    # The shell value beats a stale .env for Compose interpolation, so pin the resolved image.
+    # Creates any missing keyring entry before the stack starts.
+    runtime_env = compose_runtime_env(stack)
+    # The shell value beats the saved one for Compose interpolation, so pin the resolved image.
     runtime_env[IMAGE_ENV_KEY] = image
 
-    if not args.no_ui:
+    if args.no_ui:
+        # Empty publishes the unused UI port on a free host port, so 3000 stays available to
+        # the one stack that runs the UI.
+        runtime_env["COGNEE_UI_HOST_PORT"] = ""
+    else:
         ensure_ui_image(runtime_env)
 
     # Two-phase up: the frontend shares the API container's network namespace
@@ -708,35 +786,68 @@ def command_up(args: argparse.Namespace) -> None:
             )
 
     if not args.skip_check:
-        run_checks(http_port=args.http_port)
+        run_checks(stack, http_port=args.http_port)
 
 
-def command_down(_: argparse.Namespace) -> None:
+def command_down(args: argparse.Namespace) -> None:
+    stack = Stack(args.env_name)
+    require_known_stack(stack)
     ensure_docker_running()
-    runtime_env = image_or_placeholder(compose_runtime_env())
-    down_result = run_compose(["down", "--remove-orphans"], env=runtime_env, capture_output=True)
+    runtime_env = image_or_placeholder(stack, compose_runtime_env(stack))
+    down_result = run_compose([*DOWN, "--remove-orphans"], env=runtime_env, capture_output=True)
     if down_result.returncode != 0:
         raise TeamDeployError("docker compose down failed:\n" + down_result.stderr.strip())
 
 
-def command_check(args: argparse.Namespace) -> None:
+def command_reset(args: argparse.Namespace) -> None:
+    """Remove one stack's containers, databases and API keys.
+
+    Keeps ``gitleaks.ignore`` (human review decisions), the logs and the shared model cache.
+    """
+    stack = Stack(args.env_name)
+    require_known_stack(stack)
+    if not args.yes:
+        raise TeamDeployError(
+            f"reset permanently deletes every dataset in the {stack.name!r} stack. "
+            "Repeat with --yes to confirm."
+        )
     ensure_docker_running()
-    http_port = detect_http_port(args.http_port)
-    run_checks(http_port=http_port)
+    runtime_env = image_or_placeholder(stack, compose_runtime_env(stack))
+    # Compose scopes --volumes to this project, so another stack's data cannot be removed.
+    result = run_compose(
+        [*DOWN, "--volumes", "--remove-orphans"], env=runtime_env, capture_output=True
+    )
+    if result.returncode != 0:
+        raise TeamDeployError("docker compose down --volumes failed:\n" + result.stderr.strip())
+    delete_api_keys(stack)
+
+
+def command_check(args: argparse.Namespace) -> None:
+    stack = Stack(args.env_name)
+    require_known_stack(stack)
+    ensure_docker_running()
+    run_checks(stack, http_port=detect_http_port(stack, args.http_port))
+
+
+def add_env_name_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--env-name",
+        default=DEFAULT_ENV_NAME,
+        help=(
+            "Name of the stack (default: %(default)s). It names the containers and volumes "
+            "(cognee-<name>), the keyring service and the state folder ~/.cognee/<name>."
+        ),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Manage the team-local cognee deployment.",
+        description="Manage local cognee team stacks.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     up_parser = subparsers.add_parser("up", help="Start the team stack and run checks.")
-    up_parser.add_argument(
-        "--env-name",
-        default="team-local",
-        help="Namespace under ~/.cognee used for state folders.",
-    )
+    add_env_name_argument(up_parser)
     up_parser.add_argument(
         "--http-port",
         type=int,
@@ -760,7 +871,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Team API image tag or pinned digest (for example cognee-team:dev). Beats the "
-            "COGNEE_IMAGE environment variable, which beats the value saved in .env."
+            "COGNEE_IMAGE environment variable, which beats the value saved by an earlier up."
         ),
     )
     up_parser.add_argument(
@@ -790,14 +901,23 @@ def build_parser() -> argparse.ArgumentParser:
     up_parser.set_defaults(func=command_up)
 
     down_parser = subparsers.add_parser("down", help="Stop the team stack.")
+    add_env_name_argument(down_parser)
     down_parser.set_defaults(func=command_down)
 
+    reset_parser = subparsers.add_parser(
+        "reset", help="Stop a stack and permanently delete its databases."
+    )
+    add_env_name_argument(reset_parser)
+    reset_parser.add_argument("--yes", action="store_true", help="Confirm the deletion.")
+    reset_parser.set_defaults(func=command_reset)
+
     check_parser = subparsers.add_parser("check", help="Validate runtime policy pins.")
+    add_env_name_argument(check_parser)
     check_parser.add_argument(
         "--http-port",
         type=int,
         default=None,
-        help="API port to check (defaults to the generated .env value).",
+        help="API port to check (defaults to the saved value).",
     )
     check_parser.set_defaults(func=command_check)
 
