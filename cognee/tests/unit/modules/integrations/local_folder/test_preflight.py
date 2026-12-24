@@ -2,6 +2,8 @@
 
 import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +17,7 @@ from cognee.modules.integrations.local_folder.preflight import (
     collect_preflight_inputs,
     load_preflight_hook_from_env,
     preflight_ingest_data,
+    preflight_staged_inputs,
     register_preflight_hook,
 )
 from cognee.tasks.ingestion.data_item import DataItem
@@ -247,3 +250,34 @@ def test_gitleaks_version_gate(monkeypatch):
     monkeypatch.setenv("COGNEE_GITLEAKS_EXPECTED_VERSION", "8.30.1")
     with pytest.raises(RuntimeError):
         gitleaks_preflight.validate_gitleaks_installation()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="needs the gitleaks binary")
+@pytest.mark.parametrize(
+    ("global_rules", "temp_folder"),
+    [("tmp/\n", "tmp"), ("", ".idea")],
+    ids=["global-rule", "built-in-rule"],
+)
+async def test_folder_rules_never_match_above_the_scan_folder(
+    tmp_path, monkeypatch, global_rules, temp_folder
+):
+    # The scan folder is created in the system temp folder. A rule naming a folder on the way
+    # there ("tmp/" for /tmp/...) must not allowlist everything that is staged.
+    (tmp_path / ".cognee").mkdir()
+    (tmp_path / ".cognee" / ".cogneeignore").write_text(global_rules, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("COGNEE_GITLEAKS_REPORT_DIR", str(tmp_path / "reports"))
+    monkeypatch.delenv("COGNEE_GITLEAKS_IGNORE_FILE", raising=False)
+    (tmp_path / temp_folder).mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / temp_folder))
+    monkeypatch.setattr(gitleaks_preflight, "validate_gitleaks_installation", lambda: None)
+    register_preflight_hook(gitleaks_preflight.gitleaks_hook)
+    token = "ghp_" + "aZ3kP9qL2mX7vB4nR8" + "tY1cW6dF5hJ0sGuE2i"  # not a real one
+
+    result = await preflight_staged_inputs(
+        [(None, f"token = {token}\n".encode(), "upload:notes.md", "notes.md")]
+    )
+
+    assert result.status == "blocked"

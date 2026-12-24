@@ -404,6 +404,14 @@ def test_a_reincluded_directory_is_not_allowlisted(tmp_path: Path) -> None:
     assert _matches(regexes, f"{tmp_path}/x/dist/a.md")
 
 
+def test_folder_rules_match_only_inside_the_scan_folder() -> None:
+    regexes = ingest.directory_allowlist_regexes(["tmp/", "scan/"], Path("/tmp/scan"))
+
+    assert not _matches(regexes, "/tmp/scan/0-notes.md")
+    assert _matches(regexes, "/tmp/scan/tmp/notes.md")
+    assert _matches(regexes, "/tmp/scan/docs/scan/notes.md")
+
+
 def test_built_in_rules_are_case_insensitive_like_the_server(tmp_path: Path) -> None:
     regexes = ingest.directory_allowlist_regexes(["node_modules/"], tmp_path, ignore_case=True)
 
