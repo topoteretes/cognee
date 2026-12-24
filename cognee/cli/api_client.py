@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import urljoin
 
 from cognee.modules.data.constants import DEFAULT_DATASET_NAME
+from cognee.shared.distillation import DistillationMode
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger()
@@ -360,6 +361,7 @@ class CogneeApiClient:
         build_truth_subspace: bool = False,
         review_conflicts: bool | None = None,
         feedback_alpha: float | None = None,
+        distillation_mode: DistillationMode | None = None,
     ) -> dict:
         payload: dict[str, Any] = {"run_in_background": run_in_background}
         if dataset_name:
@@ -376,6 +378,8 @@ class CogneeApiClient:
             payload["review_conflicts"] = review_conflicts
         if feedback_alpha is not None:
             payload["feedback_alpha"] = feedback_alpha
+        if distillation_mode is not None:
+            payload["distillation_mode"] = distillation_mode
         r = self._get_client().post(self._url("/api/v1/improve"), json=payload)
         self._raise_for_status(r)
         return r.json()
