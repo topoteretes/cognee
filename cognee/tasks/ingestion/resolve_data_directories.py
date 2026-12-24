@@ -4,6 +4,7 @@ from typing import BinaryIO
 from urllib.parse import urlparse
 
 from cognee.infrastructure.files.storage.s3_config import get_s3_config
+from cognee.infrastructure.files.utils.get_data_file_path import get_data_file_path
 from cognee.infrastructure.files.utils.local_path_safety import (
     is_path_shaped_ingest_input,
     is_strict_ingest_paths_enabled,
@@ -86,6 +87,16 @@ def enforce_documents_only_filename(filename: object) -> None:
             message=f"Non-document input is refused by {DOCUMENTS_ONLY_ENV}=true.",
             status_code=400,
         )
+
+
+def enforce_documents_only_s3_url(url: str) -> None:
+    """Refuse (400) an S3 object outside the document ceiling when the pin is on.
+
+    ``?`` and ``#`` are ordinary characters in an S3 key, but the reader drops what
+    follows them, so both the key as written and the key that is opened are judged.
+    """
+    enforce_documents_only_filename(url)
+    enforce_documents_only_filename(get_data_file_path(url))
 
 
 def is_listed_document(filename: str) -> bool:
@@ -238,7 +249,8 @@ def list_local_directory_files(
     if ingesting and (summary := ignore.summary()) is not None:
         logger.info(summary)
     if is_documents_only_enabled():
-        document_files = [path for path in files if is_listed_document(Path(path).name)]
+        # The saver stores the file a symlink points at, so that name decides.
+        document_files = [path for path in files if is_listed_document(os.path.realpath(path))]
         skipped_count = len(files) - len(document_files)
         if skipped_count:
             logger.info(
@@ -339,7 +351,9 @@ def _filter_s3_files(
         if key != root and root in key.parents:
             if ignore.should_skip(key)[0]:
                 continue
-            if is_documents_only_enabled() and not is_listed_document(key.name):
+            if is_documents_only_enabled() and not (
+                is_listed_document(file_url) and is_listed_document(get_data_file_path(file_url))
+            ):
                 skipped_non_documents += 1
                 continue
         kept.append(file_url)

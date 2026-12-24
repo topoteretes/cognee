@@ -3,12 +3,16 @@ from pathlib import Path
 
 import pytest
 
+from cognee.infrastructure.files.utils.get_data_file_path import get_data_file_path
 from cognee.infrastructure.files.utils.local_path_safety import (
     ALLOWED_LOCAL_FILE_ROOTS_ENV,
     STRICT_INGEST_PATHS_ENV,
 )
 from cognee.modules.ingestion.exceptions import IngestionError
-from cognee.tasks.ingestion.resolve_data_directories import resolve_data_directories
+from cognee.tasks.ingestion.resolve_data_directories import (
+    list_local_directory_files,
+    resolve_data_directories,
+)
 from cognee.tasks.ingestion.save_data_item_to_storage import save_data_item_to_storage
 
 
@@ -301,6 +305,23 @@ async def test_documents_pin_refuses_code_by_any_file_url(
 
 
 @pytest.mark.asyncio
+async def test_documents_pin_refuses_a_file_url_that_decodes_to_another_one(
+    monkeypatch, strict_sources_env
+):
+    # Strict mode's path resolver decodes the inner URL again, which ends at tool.py.
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    code_file = strict_sources_env / "1" / "tool.py"
+    code_file.write_text("print('x')", encoding="utf-8")
+    url = f"file:file%3A//{code_file.with_suffix('')}%252Epy"
+
+    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+        preflight_strict_ingest(url)
+    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+        await save_data_item_to_storage(url)
+
+
+@pytest.mark.asyncio
 async def test_documents_pin_saver_refuses_code_and_keeps_documents(
     monkeypatch, strict_sources_env
 ):
@@ -315,6 +336,42 @@ async def test_documents_pin_saver_refuses_code_and_keeps_documents(
     assert await save_data_item_to_storage(str(strict_sources_env / "1" / "notes.md"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["s3://bucket/tool.py?a.md", "s3://bucket/tool.py#a.md"])
+async def test_documents_pin_judges_the_s3_object_the_reader_opens(monkeypatch, url):
+    # The reader drops everything after "?" or "#", so both of these open tool.py.
+    assert get_data_file_path(url) == "s3://bucket/tool.py"
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+
+    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+        preflight_strict_ingest(url)
+    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+        await save_data_item_to_storage(url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["{link}", "file://{link}"])
+async def test_documents_pin_judges_the_file_a_symlink_points_at(
+    monkeypatch, strict_sources_env, form
+):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    folder = strict_sources_env / "1"
+    (folder / "tool.py").write_text("print('x')", encoding="utf-8")
+    (folder / "real.md").write_text("notes", encoding="utf-8")
+    link = folder / "notes.md"
+    link.symlink_to(folder / "tool.py")
+
+    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+        preflight_strict_ingest(form.format(link=link))
+    with pytest.raises(IngestionError, match="COGNEE_DOCUMENTS_ONLY"):
+        await save_data_item_to_storage(form.format(link=link))
+    # A folder skips it, so one link does not fail the whole folder.
+    listed = list_local_directory_files(folder)
+    assert [Path(path).name for path in listed] == ["real.md"]
+
+
 def test_documents_pin_filters_files_found_under_an_s3_folder(monkeypatch):
     from cognee.tasks.ingestion.resolve_data_directories import _filter_s3_files
 
@@ -322,7 +379,7 @@ def test_documents_pin_filters_files_found_under_an_s3_folder(monkeypatch):
         def cat_file(self, _key):
             raise FileNotFoundError
 
-    names = ["notes.md", "report.pdf", "tool.py", "Makefile"]
+    names = ["notes.md", "report.pdf", "tool.py", "Makefile", "tool.py#a.md"]
     files = [f"s3://bucket/docs/{name}" for name in names]
 
     monkeypatch.delenv("COGNEE_DOCUMENTS_ONLY", raising=False)

@@ -37,6 +37,7 @@ from cognee.tasks.ingestion.ignore import (
 from cognee.tasks.ingestion.resolve_data_directories import (
     _resolve_existing_local_path,
     enforce_documents_only_filename,
+    enforce_documents_only_s3_url,
     is_documents_only_enabled,
     refuse_denied_named_file,
 )
@@ -66,15 +67,14 @@ def _preflight_string(item: str, strict: bool) -> None:
         return  # multi-line text is never a path
     parsed = urlparse(item)
     if parsed.scheme in _NOT_LOCAL_SCHEMES:
-        # An S3 key names a file, and "?" or "#" in it are ordinary characters. A web
-        # address does not name a file: it is fetched and stored as an HTML page, and
-        # pages are often named like files ("/wiki/Node.js").
+        # An S3 key names a file. A web address does not: it is fetched and stored as an
+        # HTML page, and pages are often named like files ("/wiki/Node.js").
         if parsed.scheme == "s3":
-            enforce_documents_only_filename(item)
+            enforce_documents_only_s3_url(item)
         return  # web pages, git URLs and S3 keys are not local paths
     if parsed.scheme == "file":
         # Judge the path the saver will open, not the spelling of the URL.
-        enforce_documents_only_filename(url2pathname(parsed.path))
+        item = url2pathname(parsed.path)
     # Only a path carries an extension. Plain one-line text ("Version 1.2 shipped",
     # "Dr. Smith approved") is stored as text, so the documents-only ceiling must
     # not read its last dot as a suffix.
