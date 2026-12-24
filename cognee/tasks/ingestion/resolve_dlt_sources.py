@@ -913,7 +913,11 @@ async def _build_source_manifest_item(
     if changes is not None and changes.base is not None:
         record_tables |= set((changes.stored.system_metadata or {}).get("tables", []))
     record_tables = sorted(record_tables)
-    if changes is not None:
+    # A manifest that keeps stored rows (``unread``) leaves rows applied that the row
+    # records, which were started over for it, do not name. Recorded, they would pass for
+    # the source and a later sync would take the kept rows for new; left empty, the next
+    # sync reads the source whole.
+    if changes is not None and unread is None:
         from cognee.modules.data.content_hash import compute_content_hash
 
         await changes.record(
@@ -956,17 +960,21 @@ async def _build_source_manifest_item(
 
 
 def source_is_empty(rows) -> bool:
-    """Whether a load staged a table source that holds no row: a confirmed empty snapshot.
+    """Whether a load staged tables of a table source that hold no row: a confirmed empty
+    read of them.
 
     A run that staged no table is not one, and neither is a source read through its row
-    state that has no change to show.
+    state that has no change to show. The tables counted are the ones this load staged:
+    the manifest of a source read by its changes also lists the tables it did not stage.
     """
     if rows or not rows.loaded_tables:
         return False
     changes = getattr(rows, "changes", None)
     if changes is None or changes.base is None:
         return True
-    return not any(table["row_count"] for table in changes.tables.values())
+    return not any(
+        table["row_count"] for name, table in changes.tables.items() if name in rows.loaded_tables
+    )
 
 
 async def stored_table_manifest(
