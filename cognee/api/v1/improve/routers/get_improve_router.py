@@ -9,6 +9,7 @@ from cognee import __version__ as cognee_version
 from cognee.api.DTO import InDTO
 from cognee.exceptions import CogneeApiError
 from cognee.modules.improve import ImproveResult
+from cognee.modules.improve.config import GlobalContextIndexConfig
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
 from cognee.shared.distillation import DistillationMode
@@ -35,6 +36,11 @@ class ImprovePayloadDTO(InDTO):
     run_in_background: bool | None = Field(default=False)
     # None follows the server's IMPROVE_GLOBAL_CONTEXT_INDEX (default true).
     build_global_context_index: bool | None = Field(default=None)
+    # How much one step of the index build reads and writes. A key left out, or
+    # the whole object, means the server's IMPROVE_INDEX_* setting applies.
+    global_context_index_config: GlobalContextIndexConfig | None = Field(
+        default=None, examples=[{"documents_per_page": 50, "rows_per_write": 100}]
+    )
     build_truth_subspace: bool | None = Field(default=False)
     review_conflicts: bool | None = None
     distillation_mode: DistillationMode | None = None
@@ -87,6 +93,13 @@ def get_improve_router() -> APIRouter:
         - **build_global_context_index** (Optional[bool]): Build the global context index.
           Omitted or null follows the server's `IMPROVE_GLOBAL_CONTEXT_INDEX` (default: true);
           false skips the stage for this call.
+        - **global_context_index_config** (Optional[object]): How much one step of the
+          index build holds, each an integer of at least 1. `documents_per_page`:
+          documents one graph read covers (`IMPROVE_INDEX_DOCUMENTS_PER_PAGE`, default
+          50). `rows_per_write`: index nodes one write holds and routing rows one step
+          copies (`IMPROVE_INDEX_ROWS_PER_WRITE`, default 100). Larger values use more
+          memory and make fewer reads and writes; the index stored is the same. A key
+          left out takes the server's setting.
         - **review_conflicts** (Optional[bool]): Review conflicts using source documents and
           dates. Omitted or null follows `IMPROVE_REVIEW_CONFLICTS` (default true); skipped
           without an LLM.
@@ -168,6 +181,7 @@ def get_improve_router() -> APIRouter:
                 dataset=payload.dataset_id if payload.dataset_id else payload.dataset_name,
                 session_ids=payload.session_ids,
                 build_global_context_index=payload.build_global_context_index,
+                global_context_index_config=payload.global_context_index_config or {},
                 build_truth_subspace=bool(payload.build_truth_subspace),
                 review_conflicts=payload.review_conflicts,
                 checkout=payload.checkout,

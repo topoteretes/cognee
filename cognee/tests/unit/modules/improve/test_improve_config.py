@@ -93,6 +93,8 @@ def test_config_declares_no_shared_knobs():
         "feedback_alpha",
         "review_conflicts",
         "global_context_index",
+        "index_documents_per_page",
+        "index_rows_per_write",
         "effective_date_key",
         "trace_window_steps",
         "trace_windows_per_run",

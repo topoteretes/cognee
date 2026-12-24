@@ -126,3 +126,14 @@ async def test_improve_refuses_options_that_cannot_cross_the_wire():
     with pytest.raises(ValueError, match="node_type"):
         await client.improve("docs", node_type=object())
     assert posts == []
+
+
+@pytest.mark.asyncio
+async def test_improve_sends_the_index_config_only_when_given():
+    client, posts = _client_with_recorder()
+
+    await client.improve("docs", global_context_index_config={"documents_per_page": 10})
+    await client.improve("docs")
+
+    assert posts[0][1]["global_context_index_config"] == {"documents_per_page": 10}
+    assert "global_context_index_config" not in posts[1][1]

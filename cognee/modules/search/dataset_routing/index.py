@@ -48,6 +48,14 @@ def backend_access_control_enabled() -> bool:
     return backend_access_control_enabled()
 
 
+def _index_rows_per_write() -> int:
+    # Imported at call time, like the id functions below: the improve package
+    # imports the stages, whose pipelines lead back to this module.
+    from cognee.modules.improve.config import get_improve_config
+
+    return get_improve_config().index_rows_per_write
+
+
 def dataset_route_ids(dataset_id: UUID | str, document_ids: list[UUID | str]) -> list[str]:
     """The routing row ids a dataset can have: its root, then one bucket per document."""
     # The id functions live with the index that writes the nodes; imported here
@@ -65,7 +73,10 @@ def dataset_route_ids(dataset_id: UUID | str, document_ids: list[UUID | str]) ->
 
 
 async def sync_dataset_routes(
-    dataset_id: str, desired: list[GlobalContextSummary], index_engine
+    dataset_id: str,
+    desired: list[GlobalContextSummary],
+    index_engine,
+    rows_per_step: int | None = None,
 ) -> int:
     """Make the dataset's routing rows equal to ``desired``; returns how many rows changed.
 
@@ -85,11 +96,17 @@ async def sync_dataset_routes(
     makes the copy correct, and it is the assumption routing rests on anyway
     (the width check above is its guard).
 
+    The rows are compared and copied ``rows_per_step`` at a time, never all at
+    once: a row is copied with its vector. Left out, ``rows_per_step`` is
+    ``IMPROVE_INDEX_ROWS_PER_WRITE``, the size of the index's own writes.
+
     A sync that writes or deletes rows compacts the routing collection
     afterwards. A compaction failure is logged and does not fail the sync.
     """
     if not backend_access_control_enabled():
         return 0
+    if rows_per_step is None:
+        rows_per_step = _index_rows_per_write()
 
     engine = await get_dataset_route_engine()
     if not await routing_width_matches(engine):
@@ -99,18 +116,27 @@ async def sync_dataset_routes(
     addressable = set(dataset_route_ids(dataset_id, documents.get(UUID(dataset_id), [])))
     wanted = {str(summary.id): summary for summary in desired if str(summary.id) in addressable}
 
-    existing = {
-        str(row.id): (row.payload or {}).get("text")
-        for row in await engine.retrieve(DATASET_ROUTE_COLLECTION, list(addressable))
-    }
-    stale = [UUID(row_id) for row_id in existing if row_id not in wanted]
-    changed = [
-        summary for row_id, summary in wanted.items() if existing.get(row_id) != summary.text
-    ]
+    stale: list[UUID] = []
+    unchanged: set[str] = set()
+    row_ids = sorted(addressable)
+    for start in range(0, len(row_ids), rows_per_step):
+        page = row_ids[start : start + rows_per_step]
+        existing = {
+            str(row.id): (row.payload or {}).get("text")
+            for row in await engine.retrieve(DATASET_ROUTE_COLLECTION, page)
+        }
+        stale.extend(UUID(row_id) for row_id in existing if row_id not in wanted)
+        unchanged.update(
+            row_id
+            for row_id, text in existing.items()
+            if row_id in wanted and text == wanted[row_id].text
+        )
+    changed = [summary for row_id, summary in wanted.items() if row_id not in unchanged]
     if stale:
         await engine.delete_data_points(DATASET_ROUTE_COLLECTION, stale)
-    if changed:
-        rows = await _index_rows(index_engine, dataset_id, changed)
+    for start in range(0, len(changed), rows_per_step):
+        batch = changed[start : start + rows_per_step]
+        rows = await _index_rows(index_engine, dataset_id, batch)
         try:
             await engine.upsert_raw_vectors(
                 DATASET_ROUTE_COLLECTION,
@@ -124,7 +150,7 @@ async def sync_dataset_routes(
                             if key != "vector"
                         },
                     }
-                    for summary in changed
+                    for summary in batch
                 ],
             )
         except NotImplementedError:

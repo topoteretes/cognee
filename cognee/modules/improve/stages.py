@@ -770,6 +770,7 @@ class GlobalContextIndexStage(BaseStage):
                 user=inputs.user,
                 dataset=inputs.dataset_id,
                 run_in_background=False,
+                config=inputs.global_context_index_config,
             )
             logger.info("improve: global context index updated")
             result = StageResult.from_pipeline_run(self.name, run_result)

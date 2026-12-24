@@ -342,3 +342,27 @@ def test_fatal_stage_stopped_on_the_budget_returns_402_with_the_partial_result(c
     stages = body["improve_result"]["stages"]
     assert [stage["status"] for stage in stages] == ["completed", "errored", "skipped"]
     assert stages[2]["reason"] == "budget_exhausted"
+
+
+def test_index_config_reaches_improve_and_a_bad_one_is_a_422(client, improve_stub):
+    resp = client.post(
+        "/improve",
+        json={"datasetName": "docs", "globalContextIndexConfig": {"documents_per_page": 200}},
+    )
+
+    assert resp.status_code == 200
+    kwargs = improve_stub.call_args.kwargs
+    assert kwargs["global_context_index_config"] == {"documents_per_page": 200}
+
+    improve_stub.reset_mock()
+    assert client.post("/improve", json={"datasetName": "docs"}).status_code == 200
+    # No key given: every one is left to the server's IMPROVE_INDEX_* settings.
+    assert improve_stub.call_args.kwargs["global_context_index_config"] == {}
+
+    improve_stub.reset_mock()
+    resp = client.post(
+        "/improve",
+        json={"datasetName": "docs", "globalContextIndexConfig": {"documents_per_page": 0}},
+    )
+    assert resp.status_code == 422
+    improve_stub.assert_not_called()

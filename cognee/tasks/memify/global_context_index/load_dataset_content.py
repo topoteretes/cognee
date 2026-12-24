@@ -1,7 +1,16 @@
-"""Task 1 of the ``from_entities`` method: read what a dataset contains, in one graph call."""
+"""Task 1 of the ``from_entities`` method: read what a dataset contains, a page of documents at a time.
+
+The dataset is never read in one graph call. ``_read_document_pages`` reads a page of
+documents at a time and yields only what the index names of it: ids, names, which chunk
+mentions which entity, and the text of the relations between the entities one document
+mentions. The rows a read returned, chunk text and entity descriptions included, are let
+go before the next read starts, so the read's memory follows one read of one page, not
+the dataset.
+"""
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -10,9 +19,10 @@ from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.graph.graph_db_interface import EdgeData, Node
 from cognee.infrastructure.engine import is_internal_node
 from cognee.modules.data.methods import get_dataset_data
+from cognee.modules.improve.config import get_improve_config
 from cognee.modules.pipelines.models import PipelineContext
 
-from .constants import DEFAULT_ENTITY_TYPE_NAME, DOCUMENT_INDEX_NODE_TYPES, ENTITY_NAME_MAX_CHARS
+from .constants import DEFAULT_ENTITY_TYPE_NAME, ENTITY_NAME_MAX_CHARS
 from .ids import dataset_id_from_context
 from .models import DatasetContent, DatasetEntity
 
@@ -20,8 +30,15 @@ from .models import DatasetContent, DatasetEntity
 async def load_dataset_content(
     data: Any = None,
     ctx: PipelineContext | None = None,
+    documents_per_page: int | None = None,
 ) -> DatasetContent:
-    """Memify extraction task: read everything the index needs in one graph call.
+    """Memify extraction task: read everything the index needs, one page of documents at a time.
+
+    ``documents_per_page`` is how many documents one page holds: their chunks and
+    entities are in memory together. Left out, it is ``IMPROVE_INDEX_DOCUMENTS_PER_PAGE``.
+    It sets how much raw graph data is held at once and leaves nothing out: every
+    document is in one page, and none is split, because a bucket ranks the relations
+    between the entities its own chunks mention.
 
     The rows go straight into ``DatasetContent``. Building a ``CogneeGraph`` over
     them first would cost a pydantic model and a numpy array per node, an id hash
@@ -40,46 +57,130 @@ async def load_dataset_content(
 
     # Usually the graph holds this dataset alone. When datasets share one database
     # (backend access control off), its documents are the ones it has records for.
+    if documents_per_page is None:
+        documents_per_page = get_improve_config().index_documents_per_page
     document_ids = {str(data_item.id) for data_item in await get_dataset_data(UUID(dataset_id))}
     graph_engine = await get_graph_engine()
-    nodes, edges = await graph_engine.get_filtered_graph_data(
-        attribute_filters=[{"type": DOCUMENT_INDEX_NODE_TYPES}]
+
+    document_names: dict[str, str] = {}
+    document_by_chunk: dict[str, str] = {}
+    entity_names: dict[str, str] = {}
+    chunks_by_entity: dict[str, set[str]] = {}
+    type_by_entity: dict[str, str] = {}
+    relations: dict[tuple[str, str], dict[str, str]] = {}
+    async for page_nodes, page_edges in _read_document_pages(
+        graph_engine, dataset_id, document_ids, documents_per_page
+    ):
+        for document_id, name in page_nodes.document_names.items():
+            document_names.setdefault(document_id, name)
+        document_by_chunk.update(page_nodes.document_by_chunk)
+        entity_names.update(page_nodes.entity_names)
+        for entity_id, chunk_ids in page_edges.chunks_by_entity.items():
+            chunks_by_entity.setdefault(entity_id, set()).update(chunk_ids)
+        for entity_id, type_name in page_edges.type_by_entity.items():
+            # Several types: the one that sorts first, whichever page named it.
+            current_type_name = type_by_entity.get(entity_id)
+            if current_type_name is None or type_name < current_type_name:
+                type_by_entity[entity_id] = type_name
+        # Two documents that both mention a pair of entities are read with the same
+        # edge between them, so an edge is kept once, by its relationship name.
+        for pair, edge_texts in page_edges.relations.items():
+            relations.setdefault(pair, {}).update(edge_texts)
+
+    summary_nodes, _ = await graph_engine.get_filtered_graph_data(
+        [{"type": ["GlobalContextSummary"]}], include_edges=False
     )
-    return _dataset_content_from_rows(nodes, edges, dataset_id, document_ids)
-
-
-def _dataset_content_from_rows(
-    nodes: list[Node],
-    edges: list[EdgeData],
-    dataset_id: str,
-    document_ids: set[str],
-) -> DatasetContent:
-    """Reshape raw adapter rows -- ``(id, properties)`` and
-    ``(source, target, relationship_name, properties)`` on every adapter."""
-    graph_nodes = _parse_nodes(nodes, dataset_id, document_ids)
-    graph_edges = _parse_edges(edges, graph_nodes)
     # Only entities a chunk mentions: entity ids derive from names, so in a
     # shared database one entity node serves every dataset that names it.
-    mentioned = graph_edges.chunks_by_entity
     return DatasetContent(
         dataset_id=dataset_id,
-        document_names=graph_nodes.document_names,
-        document_by_chunk=graph_nodes.document_by_chunk,
+        document_names=document_names,
+        document_by_chunk=document_by_chunk,
         entities={
             entity_id: DatasetEntity(
-                name=graph_nodes.entity_names[entity_id],
-                type_name=graph_edges.type_by_entity.get(entity_id, DEFAULT_ENTITY_TYPE_NAME),
+                name=entity_names[entity_id],
+                type_name=type_by_entity.get(entity_id, DEFAULT_ENTITY_TYPE_NAME),
                 chunk_ids=frozenset(chunk_ids),
             )
-            for entity_id, chunk_ids in mentioned.items()
+            for entity_id, chunk_ids in chunks_by_entity.items()
         },
         relations={
-            (source_id, target_id): tuple(edge_texts)
-            for (source_id, target_id), edge_texts in graph_edges.relations.items()
-            if source_id in mentioned and target_id in mentioned
+            (source_id, target_id): tuple(edge_texts.values())
+            for (source_id, target_id), edge_texts in relations.items()
+            if source_id in chunks_by_entity and target_id in chunks_by_entity
         },
-        existing_summary_texts=graph_nodes.existing_summary_texts,
+        existing_summary_texts=_parse_nodes(
+            summary_nodes, dataset_id, document_ids
+        ).existing_summary_texts,
     )
+
+
+async def _read_document_pages(
+    graph_engine, dataset_id: str, document_ids: set[str], documents_per_page: int
+) -> AsyncIterator[tuple[_GraphNodes, _GraphEdges]]:
+    """Yield what the index names of ``documents_per_page`` documents at a time.
+
+    A page covers its documents' chunks, the entities those chunks mention, every edge
+    between two of them, and the types of the entities no earlier page has typed. An
+    entity's types are read with the first page that reaches it, so an entity many
+    documents mention is typed once.
+
+    The three reads are neighbourhood reads from ids, so none of them scans the graph:
+    the documents' chunks, the chunks' entities, the entities' types. Each returns every
+    edge among the nodes it reached, whatever the edge types that led to them.
+
+    No raw row is held here or handed on. Each read's rows stay inside the call that made
+    it, so the first read's chunks are gone before the second loads them again, and a
+    page's rows are gone before the next page is read.
+    """
+    ordered_document_ids = sorted(document_ids)
+    typed_entity_ids: set[str] = set()
+    for start in range(0, len(ordered_document_ids), documents_per_page):
+        chunk_ids = await _read_chunk_ids(
+            graph_engine, ordered_document_ids[start : start + documents_per_page]
+        )
+        if chunk_ids:
+            yield await _read_page(
+                graph_engine, chunk_ids, typed_entity_ids, dataset_id, document_ids
+            )
+
+
+async def _read_chunk_ids(graph_engine, document_ids: list[str]) -> list[str]:
+    """The ids of the documents' chunks.
+
+    The read returns whole chunk nodes, text included, and the same chunks are read again
+    with their entities. Only the ids leave this call, so the two copies never coexist.
+    """
+    nodes, _ = await graph_engine.get_neighborhood(document_ids, depth=1, edge_types=["is_part_of"])
+    return _ids_of_type(nodes, "DocumentChunk")
+
+
+async def _read_page(
+    graph_engine,
+    chunk_ids: list[str],
+    typed_entity_ids: set[str],
+    dataset_id: str,
+    document_ids: set[str],
+) -> tuple[_GraphNodes, _GraphEdges]:
+    """The chunks of one page with their entities, reduced to what the index names.
+
+    Adds the entities it types to ``typed_entity_ids``. The rows are parsed before this
+    call returns, so nothing of them outlives it.
+    """
+    nodes, edges = await graph_engine.get_neighborhood(chunk_ids, depth=1, edge_types=["contains"])
+    untyped = sorted(set(_ids_of_type(nodes, "Entity")) - typed_entity_ids)
+    if untyped:
+        type_nodes, type_edges = await graph_engine.get_neighborhood(
+            untyped, depth=1, edge_types=["is_a"]
+        )
+        typed_entity_ids.update(untyped)
+        nodes, edges = [*nodes, *type_nodes], [*edges, *type_edges]
+    graph_nodes = _parse_nodes(nodes, dataset_id, document_ids)
+    return graph_nodes, _parse_edges(edges, graph_nodes)
+
+
+def _ids_of_type(nodes: list[Node], node_type: str) -> list[str]:
+    return [str(node_id) for node_id, attributes in nodes if attributes.get("type") == node_type]
 
 
 @dataclass(frozen=True)
@@ -146,7 +247,8 @@ class _GraphEdges:
 
     chunks_by_entity: dict[str, set[str]]  # which chunks mention an entity
     type_by_entity: dict[str, str]  # what an entity is
-    relations: dict[tuple[str, str], list[str]]  # what holds between two of them
+    # What holds between two of them: the text of each edge, by its relationship name.
+    relations: dict[tuple[str, str], dict[str, str]]
 
 
 def _parse_edges(edges: list[EdgeData], graph_nodes: _GraphNodes) -> _GraphEdges:
@@ -156,7 +258,7 @@ def _parse_edges(edges: list[EdgeData], graph_nodes: _GraphNodes) -> _GraphEdges
     entity_type_names = graph_nodes.entity_type_names
     chunks_by_entity: dict[str, set[str]] = {}
     type_by_entity: dict[str, str] = {}
-    relations: dict[tuple[str, str], list[str]] = {}
+    relations: dict[tuple[str, str], dict[str, str]] = {}
 
     for source_id, target_id, edge_relationship_name, attributes in edges:
         source_id = str(source_id)
@@ -174,7 +276,7 @@ def _parse_edges(edges: list[EdgeData], graph_nodes: _GraphNodes) -> _GraphEdges
         elif source_id in entity_names and target_id in entity_names:
             edge_text = _normalized_text(attributes.get("edge_text"))
             if edge_text:
-                relations.setdefault((source_id, target_id), []).append(edge_text)
+                relations.setdefault((source_id, target_id), {})[name] = edge_text
 
     return _GraphEdges(
         chunks_by_entity=chunks_by_entity,
