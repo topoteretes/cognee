@@ -16,6 +16,7 @@ import os
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
@@ -28,12 +29,15 @@ from cognee.modules.data.models import Data, Dataset
 from cognee.shared.logging_utils import get_logger
 
 from .data_item import DataItem
+from .dlt_utils import BLANK_STAGED_KEY
 from .ingest_dlt_source import (
+    DOCUMENT_ID_COLUMN,
     DocumentRead,
     StagedSource,
     _extract_dlt_schema,
     _pg_staging_exists,
     _to_safe_ident,
+    blank_staged_documents,
     dlt_staging_db_name,
     read_staged_documents,
     staged_document_keys,
@@ -69,6 +73,9 @@ class PendingRevision:
     data_id: UUID
     item: DataItem | None
     node_set_changed: bool = False
+    # For a document of a source that blanks its staged text: the staged row the item was
+    # built from, as (table, row id), to blank once the revision is built.
+    staged_row: tuple[str, Any] | None = None
 
 
 async def pending_document_revisions(
@@ -99,10 +106,11 @@ async def pending_document_revisions(
     rows = await _staged_rows(staged, pending)
     revisions = []
     for data_id, meta in pending.items():
-        items = [
-            _build_document_data_item(row, data_id, meta["source"])
-            for row in rows.get((meta.get("table_name"), meta.get("external_id")), [])
-        ]
+        staged = rows.get((meta.get("table_name"), meta.get("external_id")), [])
+        items = [_build_document_data_item(row, data_id, meta["source"]) for row in staged]
+        row_ids = {
+            id(item): row.row_data.get(DOCUMENT_ID_COLUMN) for item, row in zip(items, staged)
+        }
         item = _item_of(items, meta)
         node_set_changed = False
         if item is not None:
@@ -110,8 +118,24 @@ async def pending_document_revisions(
             item.system_metadata[REVISION_KEY] = document_revision(item)
             item.system_metadata[ROW_NODE_SET_KEY] = row_node_set(item)
             node_set_changed = meta.get(ROW_NODE_SET_KEY) != row_node_set(item)
-        revisions.append(PendingRevision(data_id, item, node_set_changed))
+        staged_row = None
+        if item is not None and meta.get(BLANK_STAGED_KEY):
+            staged_row = (meta["table_name"], row_ids[id(item)])
+        revisions.append(
+            PendingRevision(data_id, item, node_set_changed=node_set_changed, staged_row=staged_row)
+        )
     return revisions
+
+
+async def blank_built_revision(dataset: Dataset, revision: PendingRevision) -> None:
+    """Blank the staged text of a revision that was built and published, for a source that
+    asked for it (``BLANK_STAGED_CONTENT_ATTR``)."""
+    if revision.staged_row is None:
+        return
+    staged = await _staging_of(dataset)
+    if staged is not None:
+        table_name, row_id = revision.staged_row
+        await blank_staged_documents(staged, {table_name: [row_id]})
 
 
 async def publish_document_revision(data_id: UUID, dataset_id: UUID, item: DataItem) -> None:

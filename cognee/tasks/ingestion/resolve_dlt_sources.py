@@ -40,6 +40,8 @@ from .dlt_row_data import DltRowData, DltRows
 from .dlt_row_state import REBUILD_KEY, StoredManifest
 from .dlt_temporal import temporal_cells
 from .dlt_utils import (
+    BLANK_STAGED_KEY,
+    BLANKED_CONTENT,
     DLT_CLEANUP_COMPLETED,
     DLT_CLEANUP_INCOMPLETE,
     DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ,
@@ -48,6 +50,7 @@ from .dlt_utils import (
     NODE_SET_COLUMN,
     SOURCE_LABEL_ATTR,
     STRUCTURE_COLUMN,
+    blanks_staged_content,
     column_selected,
     document_source_tag,
     document_write_disposition,
@@ -57,8 +60,10 @@ from .dlt_utils import (
 )
 from .exceptions.exceptions import InvalidDLTArgumentError
 from .ingest_dlt_source import (
+    DOCUMENT_ID_COLUMN,
     DocumentRead,
     StagedSource,
+    blank_staged_documents,
     committed_document_loads,
     ingest_dlt_source,
     read_staged_documents,
@@ -1318,6 +1323,9 @@ class _DocumentSync:
     loads: frozenset[tuple[str, str]] | None
     seen: frozenset[UUID] = frozenset()
     revisions: dict[UUID, str] = field(default_factory=dict)
+    # For a source that blanks its staged text (``BLANK_STAGED_CONTENT_ATTR``): the staged
+    # row, as (table, row id), of each document the sync added or found stored as read.
+    to_blank: dict[UUID, tuple[str, Any]] = field(default_factory=dict)
 
 
 async def _sync_document_source(
@@ -1358,7 +1366,14 @@ async def _sync_document_source(
         table: None if table_keys is None else _document_read(table, table_keys, committed, stored)
         for table, table_keys in keys.items()
     }
-    rows = await read_staged_documents(staged, to_read, primary_key)
+    # A row whose text was blanked is no document to build: what it said is in the
+    # document stored for it, or was forgotten with it.
+    rows = [
+        row
+        for row in await read_staged_documents(staged, to_read, primary_key)
+        if row.row_data.get("content") != BLANKED_CONTENT
+    ]
+    blanks = blanks_staged_content(dlt_item)
     rendered = [_build_document_data_item(row, None, source_tag) for row in rows]
     revisions = [document_revision(item) for item in rendered]
     identities = await _document_identities(rows, revisions, stored, source_tag, user, dataset_id)
@@ -1377,6 +1392,7 @@ async def _sync_document_source(
             identity.data_id: {
                 RECORD_KEY: row.primary_key_value,
                 PENDING_REVISION_KEY: revision if identity.pending else None,
+                BLANK_STAGED_KEY: True if identity.pending and blanks else None,
             }
             for row, revision, identity in zip(rows, revisions, identities)
             if identity.pending or identity.withdrawn
@@ -1408,6 +1424,11 @@ async def _sync_document_source(
         ),
         seen=frozenset(document.id for documents in stored.values() for document in documents),
         revisions={identity.data_id: revision for revision, identity in zip(revisions, identities)},
+        to_blank={
+            identity.data_id: (row.table_name, row.row_data.get(DOCUMENT_ID_COLUMN))
+            for row, identity in zip(rows, identities)
+            if blanks and not identity.pending
+        },
     )
 
 
@@ -1473,6 +1494,16 @@ async def _settle_document_syncs(
             ]
             if relied_on <= stored and not superseded:
                 await record_committed_document_loads(sync.staged, dataset_id, sync.loads)
+                if sync.to_blank:
+                    # Only the rows whose document is stored: a row whose add failed is read
+                    # again by the next sync.
+                    async with get_relational_engine().get_async_session() as session:
+                        kept = await get_existing_data_ids(session, list(sync.to_blank), dataset_id)
+                    ids_by_table: dict[str, list] = defaultdict(list)
+                    for data_id in kept:
+                        table_name, row_id = sync.to_blank[data_id]
+                        ids_by_table[table_name].append(row_id)
+                    await blank_staged_documents(sync.staged, ids_by_table)
                 continue
             (source_tag,) = {source for source, _ in sync.scopes}
             logger.warning(

@@ -28,6 +28,23 @@ FORGET_TABLE_ATTR = "cognee_forget_table"
 # database's name), so its table nodes can say which database they belong to.
 SOURCE_LABEL_ATTR = "cognee_source_label"
 
+# Opt-in for a document source (a connector): once cognee stores a document, the
+# ``content`` of its staged row is replaced by ``BLANKED_CONTENT``. The row stays, with its
+# key and its load, so a merge load still finds it and a sync still sees the record is
+# there; only the text, which the stored document holds, is given up. A document that is
+# forgotten in cognee afterwards is not built again from staging: the source has to send
+# the record again. Not for a source whose staged rows are read back for their text.
+BLANK_STAGED_CONTENT_ATTR = "cognee_blank_staged_content"
+BLANKED_CONTENT = "[cognee: the document is stored; its staged text was removed]"
+# On a stored document that waits for a staged revision: blank the row once it is built.
+BLANK_STAGED_KEY = "blank_staged_content"
+
+
+def blanks_staged_content(dlt_source) -> bool:
+    """Whether ``dlt_source`` asks for its staged text to be blanked once it is stored."""
+    return bool(getattr(dlt_source, BLANK_STAGED_CONTENT_ATTR, False))
+
+
 # The tables of a source that are read by a cursor (``cursor_columns``), each with the
 # resource that reads the keys of all its rows: {table resource name: keys resource name}.
 # A cursor table is staged with the rows that are new since the last sync only, so the
