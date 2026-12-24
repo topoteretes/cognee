@@ -3,10 +3,12 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from cognee.modules.integrations.local_folder import gitleaks_preflight
+from cognee.modules.integrations.local_folder.gitleaks_allowlist import fingerprint_parts
 from cognee.modules.integrations.local_folder.preflight import (
     IngestPreflightBlockedError,
     PreflightResult,
@@ -220,6 +222,24 @@ async def test_literal_text_is_scanned_as_text(tmp_path):
     for text in (str(document), "file:///no/such/file.md"):
         inputs = await collect_preflight_inputs(DataItem(data=text, literal_text=True))
         assert [(path, content) for path, content, _, _ in inputs] == [(None, text.encode())]
+
+
+@pytest.mark.asyncio
+async def test_only_a_server_file_can_match_a_reviewed_fingerprint(tmp_path, monkeypatch):
+    # The origin becomes the finding's file name: in the report, in the error, and in the
+    # fingerprint that is looked up in the reviewed file. Callers choose texts and upload names.
+    reviewed = "/sources/1/notes.md"
+    text = "/sources/1".ljust(80 - len("notes.md"), "/") + "notes.md secret-value"
+    upload = SimpleNamespace(filename=reviewed, read=lambda: b"secret-value")
+    literal = DataItem(data=text, literal_text=True)
+    monkeypatch.delenv("COGNEE_STRICT_INGEST_PATHS", raising=False)
+
+    for item in (text, literal, "secret-value", upload):
+        [(_, _, origin, _)] = await collect_preflight_inputs(item)
+        host_file = gitleaks_preflight._slot_host_path(origin)
+        assert "secret-value" not in origin
+        with pytest.raises(ValueError, match="absolute"):
+            fingerprint_parts(f"{host_file}:rule:1")
 
 
 def test_gitleaks_version_gate(monkeypatch):

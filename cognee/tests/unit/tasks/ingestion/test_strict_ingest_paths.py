@@ -10,6 +10,7 @@ from cognee.infrastructure.files.utils.local_path_safety import (
 )
 from cognee.modules.ingestion.exceptions import IngestionError
 from cognee.tasks.ingestion.resolve_data_directories import (
+    _resolve_existing_local_path,
     list_local_directory_files,
     resolve_data_directories,
 )
@@ -386,6 +387,25 @@ async def test_a_folder_url_is_scanned_and_listed_as_the_same_folder(
     scanned = [str(path) for path, _, _, _ in await collect_preflight_inputs(named.as_uri())]
 
     assert scanned == listed == [str((named / "notes.md").resolve())]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("documents_only", [True, False])
+@pytest.mark.parametrize("scheme", ["http", "https", "s3"])
+async def test_a_web_or_s3_address_never_names_a_local_folder(
+    monkeypatch, strict_sources_env, scheme, documents_only
+):
+    # As a path, "http://../<folder>" climbs out of "http:" to a real folder, which would be
+    # listed while the scan and the strict check see a web address.
+    monkeypatch.setenv("ACCEPT_LOCAL_FILE_PATH", "true")
+    (strict_sources_env / "1" / "notes.md").write_text("notes", encoding="utf-8")
+    monkeypatch.chdir(strict_sources_env)
+    address = f"{scheme}://../1"
+    assert Path(os.path.realpath(address)) == (strict_sources_env / "1").resolve()
+
+    assert _resolve_existing_local_path(address) is None
+    if scheme != "s3":  # listing S3 needs a bucket
+        assert await resolve_data_directories(address, documents_only=documents_only) == [address]
 
 
 @pytest.mark.asyncio

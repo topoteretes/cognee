@@ -61,6 +61,8 @@ DOCUMENT_EXTENSIONS = frozenset(
 )
 DOCUMENTS_ONLY_ENV = "COGNEE_DOCUMENTS_ONLY"
 _TRUE_VALUES = {"1", "true", "yes", "on"}
+# Addresses that are fetched, never looked up on this server's disk.
+NOT_LOCAL_SCHEMES = frozenset({"s3", "http", "https"})
 
 
 def is_documents_only_enabled() -> bool:
@@ -458,6 +460,9 @@ def refuse_denied_named_file(local_path: Path) -> None:
 
 
 def _resolve_existing_local_path(item: str) -> Path | None:
+    if urlparse(item).scheme in NOT_LOCAL_SCHEMES:
+        # Read as a path, "http://../docs" would name a real folder.
+        return None
     if not local_file_paths_accepted():
         # Gate closed: the disk is never asked, so no reply reveals whether a
         # path exists. A string that is only a path is refused by its shape, as

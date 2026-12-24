@@ -35,14 +35,13 @@ from cognee.tasks.ingestion.ignore import (
     scoped_reconcile_options,
 )
 from cognee.tasks.ingestion.resolve_data_directories import (
+    NOT_LOCAL_SCHEMES,
     _resolve_existing_local_path,
     enforce_documents_only_filename,
     enforce_documents_only_s3_url,
     is_documents_only_enabled,
     refuse_denied_named_file,
 )
-
-_NOT_LOCAL_SCHEMES = {"s3", "http", "https"}
 
 
 def enforce_upload_filename_policy(filename: Any) -> None:
@@ -66,7 +65,7 @@ def _preflight_string(item: str, strict: bool) -> None:
     if "\n" in item or "\r" in item:
         return  # multi-line text is never a path
     parsed = urlparse(item)
-    if parsed.scheme in _NOT_LOCAL_SCHEMES:
+    if parsed.scheme in NOT_LOCAL_SCHEMES:
         # An S3 key names a file. A web address does not: it is fetched and stored as an
         # HTML page, and pages are often named like files ("/wiki/Node.js").
         if parsed.scheme == "s3":

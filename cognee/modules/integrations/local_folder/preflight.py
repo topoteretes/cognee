@@ -10,7 +10,7 @@ one-shot path ingest, which scans the resolved paths in place.
 
 The hook contract: ``async (scan_dir: Path, origin_map: dict[Path, str]) ->
 PreflightResult`` where ``origin_map`` maps each scanned file to the origin
-it came from (a host path on the team stack, a display name for uploads).
+it came from (a host path on the team stack, ``upload:<name>`` or ``text`` otherwise).
 A ``blocked`` result refuses the whole run before anything is applied.
 """
 
@@ -24,6 +24,9 @@ from cognee.shared.logging_utils import get_logger
 logger = get_logger("local_folder.preflight")
 
 PREFLIGHT_ENV = "COGNEE_INGEST_PREFLIGHT"
+# The origin of a text. An origin is written to reports and errors, and an absolute one can
+# match a reviewed finding, so it never holds the text itself or a bare caller-chosen name.
+TEXT_ORIGIN = "text"
 
 
 @dataclass
@@ -164,7 +167,7 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
             if system_metadata.get("local_folder_preflight") == "passed":
                 return
             if item.literal_text and isinstance(item.data, str):
-                inputs.append((None, item.data.encode("utf-8"), item.data[:80], "document.txt"))
+                inputs.append((None, item.data.encode("utf-8"), TEXT_ORIGIN, "document.txt"))
                 return
             await _one(item.data)
             return
@@ -175,29 +178,28 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
             return
         if isinstance(item, str):
             parsed = urlparse(item)
-            if parsed.scheme not in ("http", "https", "s3"):
-                # Decoded and resolved exactly as the saver does it: a spelling only one of
-                # them understands would store a file that was never scanned.
-                is_file_url = parsed.scheme == "file"
-                local_path = _resolve_existing_local_path(
-                    url2pathname(parsed.path) if is_file_url else item
+            # Decoded and resolved exactly as the saver does it: a spelling only one of
+            # them understands would store a file that was never scanned.
+            is_file_url = parsed.scheme == "file"
+            local_path = _resolve_existing_local_path(
+                url2pathname(parsed.path) if is_file_url else item
+            )
+            if local_path is not None and local_path.is_file():
+                inputs.append((local_path, None, str(local_path), local_path.name))
+                return
+            if local_path is not None and local_path.is_dir():
+                # A one-shot folder ingest scans exactly the files the
+                # ingest listing would take from it.
+                for found in list_local_directory_files(local_path, ingesting=False):
+                    found_path = Path(found)
+                    inputs.append((found_path, None, str(found_path), found_path.name))
+                return
+            if is_file_url:
+                # The saver never stores a file URL as text, so there is nothing to scan.
+                raise IngestionError(
+                    message="Local file does not exist or is not a file.", status_code=400
                 )
-                if local_path is not None and local_path.is_file():
-                    inputs.append((local_path, None, str(local_path), local_path.name))
-                    return
-                if local_path is not None and local_path.is_dir():
-                    # A one-shot folder ingest scans exactly the files the
-                    # ingest listing would take from it.
-                    for found in list_local_directory_files(local_path, ingesting=False):
-                        found_path = Path(found)
-                        inputs.append((found_path, None, str(found_path), found_path.name))
-                    return
-                if is_file_url:
-                    # The saver never stores a file URL as text, so there is nothing to scan.
-                    raise IngestionError(
-                        message="Local file does not exist or is not a file.", status_code=400
-                    )
-            inputs.append((None, item.encode("utf-8"), item[:80], "document.txt"))
+            inputs.append((None, item.encode("utf-8"), TEXT_ORIGIN, "document.txt"))
             return
         # UploadFile and other file-like objects.
         read = getattr(item, "read", None)
@@ -219,7 +221,7 @@ async def collect_preflight_inputs(data) -> list[tuple[Path | None, bytes | None
             except OSError:
                 return
             name = str(filename_hint or "upload")
-            inputs.append((None, bytes(content), name, name))
+            inputs.append((None, bytes(content), f"upload:{name}", name))
 
     items = data if isinstance(data, list) else [data]
     for item in items:
