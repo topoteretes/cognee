@@ -22,6 +22,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, field_validator
 
 from cognee.exceptions import CogneeValidationError
+from cognee.shared.distillation import DistillationMode
 from cognee.shared.event_time import normalize_event_time
 from cognee.shared.logging_utils import get_logger
 
@@ -124,6 +125,15 @@ class TraceEntry(SessionNodeSetEntry):
     memory_context: str = ""
     error_message: str = ""
     generate_feedback_with_llm: bool = False
+    distillation_mode: DistillationMode | None = Field(
+        default=None,
+        # Keep fingerprints of existing idempotent captures stable on retry.
+        exclude_if=lambda mode: mode is None,
+        description=(
+            "Coding defers agent-context extraction to improve(). Default allows live "
+            "extraction. Omit to follow DISTILLATION_MODE. Applies only to this trace."
+        ),
+    )
     time: str | None = Field(
         default=None,
         examples=["2026-11-05T09:29:58+00:00"],

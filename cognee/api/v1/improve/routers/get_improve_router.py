@@ -9,9 +9,10 @@ from cognee import __version__ as cognee_version
 from cognee.api.DTO import InDTO
 from cognee.exceptions import CogneeApiError
 from cognee.modules.improve import ImproveResult
-from cognee.modules.improve.config import ReviewConflictsConfig
+from cognee.modules.improve.config import GlobalContextIndexConfig, ReviewConflictsConfig
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
+from cognee.shared.distillation import DistillationMode
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.usage_logger import log_usage
 from cognee.shared.utils import send_telemetry
@@ -35,8 +36,20 @@ class ImprovePayloadDTO(InDTO):
     run_in_background: bool | None = Field(default=False)
     # None follows the server's IMPROVE_GLOBAL_CONTEXT_INDEX (default true).
     build_global_context_index: bool | None = Field(default=None)
+    # How much one step of the index build reads and writes. A key left out, or
+    # the whole object, means the server's IMPROVE_INDEX_* setting applies.
+    global_context_index_config: GlobalContextIndexConfig | None = Field(
+        default=None,
+        examples=[{"documents_per_page": 50, "rows_per_write": 100}],
+        description=(
+            "How much one step of the index build holds. The keys inside are snake_case, "
+            "'documents_per_page' and 'rows_per_write', as in the SDK; each an integer "
+            "of at least 1."
+        ),
+    )
     build_truth_subspace: bool | None = Field(default=False)
     review_conflicts: bool | None = None
+    distillation_mode: DistillationMode | None = None
     # Learning rate for the feedback-weight stage. Omitted (None) means the
     # server's IMPROVE_FEEDBACK_ALPHA applies; the stage's formula is fixed,
     # only the rate is tunable.
@@ -97,6 +110,14 @@ def get_improve_router() -> APIRouter:
         - **build_global_context_index** (Optional[bool]): Build the global context index.
           Omitted or null follows the server's `IMPROVE_GLOBAL_CONTEXT_INDEX` (default: true);
           false skips the stage for this call.
+        - **global_context_index_config** (Optional[object]): How much one step of the
+          index build holds, each an integer of at least 1. `documents_per_page`:
+          documents one graph read covers (`IMPROVE_INDEX_DOCUMENTS_PER_PAGE`, default
+          50). `rows_per_write`: index nodes one write holds and routing rows one step
+          copies (`IMPROVE_INDEX_ROWS_PER_WRITE`, default 100). Larger values use more
+          memory and make fewer reads and writes; the index stored is the same. A key
+          left out takes the server's setting. The keys inside the object are snake_case,
+          also when the body is camelCase.
         - **review_conflicts** (Optional[bool]): Review conflicts using source documents and
           dates. Omitted or null follows `IMPROVE_REVIEW_CONFLICTS` (default true); skipped
           without an LLM.
@@ -115,8 +136,10 @@ def get_improve_router() -> APIRouter:
           object are snake_case, also when the body is camelCase.
         - **sessionIds** (Optional[List[str]]): Session identifiers whose cached memory
           is bridged into the permanent graph.
+        - **distillation_mode** (Optional[str]): Choose `coding` or `default` for this run.
+          Omitted or null follows the server's `DISTILLATION_MODE`.
         - **checkout** (Optional[str]): Path of the project's checkout folder on the server.
-          With `DISTILLATION_MODE=coding`, when enola can read it, the lessons of the run
+          In coding mode, when enola can read it, the lessons of the run
           are held to the quality gate and stored with stamps of the code they name, and
           the `distill_sessions` stage reports the stored and rejected lessons in `lessons`.
           Ignored when the server does not accept local file paths.
@@ -164,6 +187,8 @@ def get_improve_router() -> APIRouter:
             improve_kwargs = {}
             if payload.feedback_alpha is not None:
                 improve_kwargs["feedback_alpha"] = payload.feedback_alpha
+            if payload.distillation_mode is not None:
+                improve_kwargs["distillation_mode"] = payload.distillation_mode
 
             # model_dump, not attribute access: reading a deprecated field warns.
             legacy = {
@@ -182,6 +207,7 @@ def get_improve_router() -> APIRouter:
                 dataset=payload.dataset_id if payload.dataset_id else payload.dataset_name,
                 session_ids=payload.session_ids,
                 build_global_context_index=payload.build_global_context_index,
+                global_context_index_config=payload.global_context_index_config or {},
                 build_truth_subspace=bool(payload.build_truth_subspace),
                 review_conflicts=payload.review_conflicts,
                 review_conflicts_config=payload.review_conflicts_config or {},

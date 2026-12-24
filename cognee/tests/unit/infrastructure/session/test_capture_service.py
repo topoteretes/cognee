@@ -361,12 +361,17 @@ async def _error_count(service):
 
 
 @pytest.mark.asyncio
-async def test_admitted_error_trace_counts_and_extracts_once(service, monkeypatch):
+@pytest.mark.parametrize("mode", [None, "coding", "default"])
+async def test_admitted_error_trace_counts_and_extracts_once(service, monkeypatch, mode):
     from cognee.infrastructure.session.session_manager import SessionManager
 
     extract = AsyncMock()
     monkeypatch.setattr(SessionManager, "_maybe_extract_agent_context", extract)
-    args = {**service.args, "entry": _error_trace()}
+    entry = _error_trace()
+    entry.distillation_mode = mode
+    if mode is None:
+        assert "distillation_mode" not in entry.model_dump(mode="json")
+    args = {**service.args, "entry": entry}
 
     receipt = await capture.remember_capture(**args)
     assert await capture.remember_capture(**args) == receipt
@@ -374,6 +379,7 @@ async def test_admitted_error_trace_counts_and_extracts_once(service, monkeypatc
     assert await _error_count(service) == 1
     extract.assert_awaited_once()
     assert extract.await_args.kwargs["trace_id"] == receipt["entry_id"]
+    assert extract.await_args.kwargs["distillation_mode"] == mode
     assert extract.await_args.kwargs["status"] == "error"
 
 
