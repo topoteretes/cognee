@@ -9,7 +9,7 @@ import json
 from contextlib import asynccontextmanager
 from io import StringIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -68,3 +68,32 @@ async def test_code_repo_route(load, monkeypatch, tmp_path, index_vectors):
 
     assert cluster_load.await_args.kwargs["index_vectors"] is index_vectors
     assert load.await_args.kwargs["graph_only"] is (not index_vectors)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", ["", "coding"])
+@pytest.mark.parametrize("clustered", [False, True])
+async def test_first_lessons_require_an_explicit_opt_in_per_build(
+    load, monkeypatch, tmp_path, configured, clustered
+):
+    from cognee.modules.improve import config as improve_config
+    from cognee.modules.session_distillation import first_lessons
+
+    settings = improve_config.ImproveConfig(distillation_mode=configured)
+    monkeypatch.setattr(improve_config, "get_improve_config", lambda: settings)
+    start = Mock()
+    monkeypatch.setattr(first_lessons, "start_first_lessons", start)
+    _stored(monkeypatch, json.dumps({"repo_path": str(tmp_path)}))
+    monkeypatch.setattr(cluster, "load_dataset_cluster", AsyncMock(return_value=clustered))
+    item = SimpleNamespace(
+        id=uuid4(), raw_data_location="manifest.json", system_metadata={"source": "code_repo"}
+    )
+    ctx = SimpleNamespace(dataset=object(), user=object())
+
+    await code_repo.extract_code_repo_graph([item], ctx=ctx)
+    start.assert_not_called()
+    await code_repo.extract_code_repo_graph([item], ctx=ctx, extract_first_lessons=True)
+    start.assert_called_once_with(item, ctx.dataset, ctx.user)
+    await code_repo.extract_code_repo_graph([item], ctx=ctx, extract_first_lessons=False)
+    await code_repo.extract_code_repo_graph([item], ctx=ctx)
+    start.assert_called_once()

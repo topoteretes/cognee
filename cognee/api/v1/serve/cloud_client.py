@@ -214,6 +214,8 @@ class CloudClient:
             form.add_field("run_in_background", "true")
         if kwargs.get("self_improvement") is not None:
             form.add_field("self_improvement", "true" if kwargs["self_improvement"] else "false")
+        if kwargs.get("distillation_mode") is not None:
+            form.add_field("distillation_mode", kwargs["distillation_mode"])
         if kwargs.get("custom_prompt"):
             form.add_field("custom_prompt", kwargs["custom_prompt"])
         if kwargs.get("chunk_size") is not None:
@@ -403,6 +405,8 @@ class CloudClient:
             payload["session_ids"] = list(kwargs["session_ids"])
         if kwargs.get("build_global_context_index"):
             payload["build_global_context_index"] = True
+        if kwargs.get("global_context_index_config"):
+            payload["global_context_index_config"] = kwargs["global_context_index_config"]
         if kwargs.get("build_truth_subspace"):
             payload["build_truth_subspace"] = True
         if kwargs.get("review_conflicts") is not None:
@@ -411,6 +415,8 @@ class CloudClient:
             payload["feedback_alpha"] = kwargs["feedback_alpha"]
         if kwargs.get("review_conflicts_config") is not None:
             payload["review_conflicts_config"] = kwargs["review_conflicts_config"]
+        if kwargs.get("distillation_mode") is not None:
+            payload["distillation_mode"] = kwargs["distillation_mode"]
         if kwargs.get("checkout"):
             payload["checkout"] = kwargs["checkout"]
         # Deprecated custom tasks (SDK-1115): the /improve DTO takes registry task

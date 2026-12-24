@@ -744,6 +744,7 @@ class TestRememberDispatch:
                 custom_prompt="extract people",
                 chunk_size=512,
                 self_improvement=False,
+                distillation_mode="coding",
             )
         )
 
@@ -751,8 +752,9 @@ class TestRememberDispatch:
         assert call["custom_prompt"] == "extract people"
         assert call["chunk_size"] == 512
         assert call["chunker"] is None
-        # The automatic improve does not follow an import.
+        # Improvement options must not leak into cognify.
         assert "self_improvement" not in call
+        assert "distillation_mode" not in call
         assert sinks.add_calls[0]["dataset_name"] == "ds"
         assert sinks.add_calls[0]["node_set"] == ["import:fake"]
         assert _summary_items(result)
