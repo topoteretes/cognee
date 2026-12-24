@@ -56,6 +56,16 @@ async def test_bom_file_gets_the_same_newline_handling(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_utf16le_leading_nul_is_not_refused_as_utf32le(tmp_path):
+    """A UTF-16LE BOM followed by U+0000 has the same prefix as a UTF-32LE BOM."""
+    text = "\0" + TEXT
+    marked = tmp_path / "leading_nul.txt"
+    marked.write_bytes(codecs.BOM_UTF16_LE + text.encode("utf-16-le"))
+
+    assert await TextLoader().load(str(marked), persist=False) == text
+
+
+@pytest.mark.asyncio
 async def test_explicit_encoding_wins_over_the_bom(tmp_path):
     marked = tmp_path / "contact.txt"
     marked.write_bytes(TEXT.encode("utf-16"))
