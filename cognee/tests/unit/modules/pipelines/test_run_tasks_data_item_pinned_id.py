@@ -228,3 +228,48 @@ async def test_a_run_without_pins_opens_no_session(relational):
     """Content items and Data rows have no pin; their run reads nothing up front."""
     assert await item_module.find_pinned_data(["text", DataItem(data="text")], DATASET) == {}
     assert relational.served["sessions"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaces_stored, skipped", [(False, True), (True, False)])
+async def test_an_item_that_replaces_its_stored_row_is_processed_though_the_row_completed(
+    relational, monkeypatch, replaces_stored, skipped
+):
+    """The manifest of a dlt table source keeps its id when its rows change, so the completed
+    row of that id holds the previous content: the add must store the new one, not skip it."""
+    pin = uuid4()
+    dataset = SimpleNamespace(id=DATASET, name="ds")
+    await _store(
+        relational.engine,
+        {
+            "id": pin,
+            "dataset_id": DATASET,
+            "pipeline_status": {"p": {str(DATASET): DataItemStatus.DATA_ITEM_PROCESSING_COMPLETED}},
+        },
+    )
+    item = DataItem(data="text", data_id=pin, replaces_stored=replaces_stored)
+    processed = []
+
+    async def run_tasks(*, data, **_kwargs):
+        processed.extend(data)
+        yield {}
+
+    monkeypatch.setattr(item_module, "run_tasks_with_telemetry", run_tasks)
+
+    outputs = [
+        out
+        async for out in item_module.run_tasks_data_item_incremental(
+            data_item=item,
+            dataset=dataset,
+            tasks=[],
+            pipeline_name="p",
+            pipeline_id="p",
+            pipeline_run_id=uuid4(),
+            ctx=SimpleNamespace(extras={}),
+            user=SimpleNamespace(id=uuid4()),
+            pinned_data=await item_module.find_pinned_data([item], DATASET),
+        )
+    ]
+
+    assert (processed == []) is skipped
+    assert (type(outputs[-1]["run_info"]).__name__ == "PipelineRunAlreadyCompleted") is skipped

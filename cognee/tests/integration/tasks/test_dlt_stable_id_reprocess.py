@@ -2,10 +2,11 @@
 
 The manifest data_id is stable (dlt_source:{dataset}:{source}), so a re-sync
 with changed content updates the Data row in place — the source must never be
-absent from the relational store between add and cognify. Re-cognify then
-purges the source's prior derived artifacts and re-emits current rows: the
-updated value becomes searchable and the old value disappears. An unchanged
-re-add keeps the fast skip (no reprocessing).
+absent from the relational store between add and cognify. A plain add() of a
+changed source refreshes it (SDK-1950): re-cognify then purges the source's
+prior derived artifacts and re-emits current rows, so the updated value becomes
+searchable and the old value disappears. An unchanged re-add keeps the fast
+skip (no reprocessing).
 
 Real add + cognify against local stores; the DLT route is LLM-free, and
 embeddings are mocked so the vector store works offline.
@@ -143,43 +144,62 @@ async def test_changed_row_reprocesses_without_vanishing(clean_env):
     texts = await _row_texts()
     assert "pending" in texts
 
-    # Re-sync with one changed row through plain add(): add() is IDEMPOTENT.
-    # The completed record keeps the fast skip — same id, same stored hash,
-    # graph untouched. Updating an existing source is update()'s job
-    # (explicit UUID) or an explicit re-ingest (below).
+    # Re-sync with one changed row and one new row through plain add(): the source is
+    # refreshed. Same id, new content, and the graph keeps the old rows until cognify.
     changed_rows = [
         {"id": "1", "status": "active"},
         {"id": "2", "status": "shipped"},
+        {"id": "3", "status": "queued"},
     ]
     await cognee.add(_dlt_source(changed_rows), dataset_name=DATASET, **kwargs)
     _, records = await _manifest_record(user)
     assert len(records) == 1, "manifest must never be absent after a re-add"
     assert records[0].id == manifest_id, "stable identity: same Data id across re-adds"
-    assert str(records[0].content_hash) == str(first_hash), (
-        "plain re-add must not mutate the completed record"
-    )
-    texts = await _row_texts()
-    assert "pending" in texts, "plain re-add must leave the graph untouched"
-
-    # Explicit re-ingest: the completed-skip runs whenever data_cache OR
-    # incremental_loading is on, so bypassing it takes both flags off; the
-    # record then updates in place and re-cognify purges + re-emits.
-    await cognee.add(
-        _dlt_source(changed_rows),
-        dataset_name=DATASET,
-        incremental_loading=False,
-        data_cache=False,
-        **kwargs,
-    )
-    _, records = await _manifest_record(user)
-    assert len(records) == 1
-    assert records[0].id == manifest_id, "stable identity survives the explicit re-ingest"
     assert str(records[0].content_hash) != str(first_hash), "record tracked the change"
+    assert not records[0].pipeline_status.get("cognify_pipeline"), "the source is pending again"
+    texts = await _row_texts()
+    assert "pending" in texts, "between add and cognify the old rows stay: stale beats absent"
 
     await cognee.cognify(datasets=[DATASET])
     texts = await _row_texts()
-    assert "shipped" in texts, "updated row value must be in the graph"
+    assert "shipped" in texts and "queued" in texts, "edited and added rows are in the graph"
     assert "pending" not in texts, "stale row value must be purged, not linger"
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_that_fails_is_finished_by_the_next_cognify(clean_env, monkeypatch):
+    """The whole source is built again on a change. A cognify that fails after the old rows
+    were purged leaves the source pending, and the retry builds it."""
+    import importlib
+
+    edges_module = importlib.import_module("cognee.tasks.ingestion.extract_dlt_source_edges")
+    dataset = "gears_ds"
+    kwargs = {"primary_key": "id", "write_disposition": "replace", "max_rows_per_table": 0}
+    await cognee.add(
+        _dlt_source([{"id": "1", "status": "pending"}], name="gears"),
+        dataset_name=dataset,
+        **kwargs,
+    )
+    await cognee.cognify(datasets=[dataset])
+    await cognee.add(
+        _dlt_source([{"id": "1", "status": "shipped"}], name="gears"),
+        dataset_name=dataset,
+        **kwargs,
+    )
+    emit = edges_module.emit_dlt_schema_graph
+
+    async def unreachable(*_args, **_kwargs):
+        raise ConnectionError("the graph store is unreachable")
+
+    monkeypatch.setattr(edges_module, "emit_dlt_schema_graph", unreachable)
+    with pytest.raises(Exception, match="the graph store is unreachable"):
+        await cognee.cognify(datasets=[dataset])
+
+    monkeypatch.setattr(edges_module, "emit_dlt_schema_graph", emit)
+    await cognee.cognify(datasets=[dataset])
+
+    texts = await _row_texts()
+    assert "shipped" in texts and "pending" not in texts
 
 
 @pytest.mark.asyncio
