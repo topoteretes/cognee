@@ -11,13 +11,14 @@ their names and descriptions are shown in the catalog; the LLM calls the
 load_skill tool to fetch a body on demand (progressive disclosure).
 """
 
+import json
 import time
 from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from cognee.modules.engine.models import Skill, Tool
 from cognee.modules.engine.models.SkillRun import ToolCall as SkillRunToolCall
@@ -42,10 +43,60 @@ MAX_TOOL_OUTPUT_CHARS = 8_000
 
 class ToolCall(BaseModel):
     tool_name: str = Field(..., description="Name of the tool to call; must be in the manifest.")
-    arguments: dict = Field(
-        default_factory=dict,
-        description="Arguments for the tool, matching its input_schema.",
+    arguments_json: str = Field(
+        default="{}",
+        description=(
+            "JSON-encoded object of arguments for the tool, matching its input_schema "
+            '(e.g. \'{"query": "example"}\').'
+        ),
     )
+
+    @staticmethod
+    def _parse_arguments_object(raw: Any, field_name: str) -> tuple[str, dict[str, Any]]:
+        if raw is None:
+            return "{}", {}
+        if isinstance(raw, dict):
+            return json.dumps(raw), raw
+        if isinstance(raw, str):
+            if not raw.strip():
+                return "{}", {}
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{field_name} must be valid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{field_name} must decode to a JSON object.")
+            return raw, parsed
+        raise ValueError(f"ToolCall.{field_name} must be a dict or JSON object string.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_arguments(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "arguments" not in data:
+            return data
+        data = dict(data)
+        raw_legacy = data.pop("arguments")
+        legacy_json, legacy_parsed = cls._parse_arguments_object(raw_legacy, "arguments")
+        if "arguments_json" not in data or data["arguments_json"] is None:
+            data["arguments_json"] = legacy_json
+            return data
+        _, json_parsed = cls._parse_arguments_object(data["arguments_json"], "arguments_json")
+        if legacy_parsed != json_parsed:
+            raise ValueError(
+                "Conflicting values provided for 'arguments_json' and legacy 'arguments'."
+            )
+        return data
+
+    @field_validator("arguments_json")
+    @classmethod
+    def _validate_arguments_json(cls, value: str) -> str:
+        normalized, _ = cls._parse_arguments_object(value, "arguments_json")
+        return normalized
+
+    @property
+    def arguments(self) -> dict[str, Any]:
+        """Parsed tool arguments dictionary decoded from ``arguments_json``."""
+        return json.loads(self.arguments_json)
 
 
 class AgentStep(BaseModel):
