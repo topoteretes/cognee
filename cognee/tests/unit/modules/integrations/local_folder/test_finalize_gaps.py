@@ -841,3 +841,66 @@ async def test_scan_staged_passing_run_keeps_report_ref(tmp_path, monkeypatch):
     result = await service._scan_staged(uuid4(), root, rows, listing)
     assert result.status == "passed"
     assert result.report_ref == "/reports/per-run.json"
+
+
+# --------------------------------------------------------------------------- #
+# documents_only default through the HTTP routes (FR-0035)
+# --------------------------------------------------------------------------- #
+
+
+def _route(path: str, method: str):
+    router = lf_router.get_local_folder_router()
+    return next(r.endpoint for r in router.routes if r.path == path and method in r.methods)
+
+
+async def _create_through_route(world, body: dict) -> dict:
+    """POST a JSON body the way FastAPI parses it, so omitted and null fields stay distinct."""
+    dataset_id_holder[0] = world.dataset_id
+    _write(world.root, "A.md", "alpha")
+    payload = lf_router.CreateSourceIn.model_validate(
+        {"root": str(world.root), "dataset_id": str(world.dataset_id), **body}
+    )
+    return await _route("/local_folder/sources", "POST")(payload, user=world.user)
+
+
+@pytest.mark.parametrize(
+    "pin, body, stored",
+    [
+        ("true", {}, True),
+        ("true", {"options": {}}, True),
+        ("true", {"options": {"exclude": [".claude/"]}}, True),
+        ("true", {"options": {"documents_only": None}}, True),
+        ("true", {"options": {"documents_only": False}}, False),
+        ("true", {"options": {"documents_only": True}}, True),
+        ("false", {"options": {}}, False),
+        ("false", {"options": {"documents_only": True}}, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_create_route_applies_the_documents_only_default(
+    db, world, monkeypatch, pin, body, stored
+):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", pin)
+
+    view = await _create_through_route(world, body)
+
+    assert view["options"]["documents_only"] is stored
+
+
+@pytest.mark.parametrize("stored", [True, False])
+@pytest.mark.asyncio
+async def test_edit_route_keeps_documents_only_when_it_is_omitted(db, world, monkeypatch, stored):
+    monkeypatch.setenv("COGNEE_DOCUMENTS_ONLY", "true")
+    created = await _create_through_route(world, {"options": {"documents_only": stored}})
+    source_id = (await service.list_sources(world.user))[0]
+    monkeypatch.setattr(lf_router, "_require", lambda *a: _noop())
+
+    view = await _route("/local_folder/sources/{source_id}", "PATCH")(
+        service.source_id_of(source_id),
+        lf_router.LocalFolderOptionsIn.model_validate({"exclude": ["drafts/"]}),
+        user=world.user,
+    )
+
+    assert created["options"]["documents_only"] is stored
+    assert view["options"]["documents_only"] is stored
+    assert view["options"]["exclude"] == ["drafts/"]
