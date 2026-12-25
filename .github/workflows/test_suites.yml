@@ -92,7 +92,10 @@ jobs:
           # into the image, so changing it must produce a new tag (the build is
           # skipped whenever the tag already exists).
           DEP_HASH=$(sha256sum pyproject.toml uv.lock Dockerfile.ci | sha256sum | head -c 16)
-          IMAGE="ghcr.io/${{ github.repository }}/ci-env:deps-${DEP_HASH}"
+          REPO=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          IMAGE_BASE="ghcr.io/${REPO}/ci-env"
+          IMAGE="${IMAGE_BASE}:deps-${DEP_HASH}"
+          echo "cache-image=${IMAGE_BASE}:buildcache" >> "$GITHUB_OUTPUT"
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
           echo "dep_hash=${DEP_HASH}" >> "$GITHUB_OUTPUT"
           echo "Image tag: ${IMAGE}"
@@ -127,8 +130,8 @@ jobs:
           file: Dockerfile.ci
           push: true
           tags: ${{ steps.set-image.outputs.image }}
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/ci-env:buildcache
-          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}/ci-env:buildcache,mode=max
+          cache-from: type=registry,ref=${{ steps.set-image.outputs.cache-image }}
+          cache-to: type=registry,ref=${{ steps.set-image.outputs.cache-image }},mode=max
 
   pre-test:
     name: basic checks
