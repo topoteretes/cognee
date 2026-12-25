@@ -8,6 +8,7 @@ from cognee.modules.graph.utils.fact_conflicts import (
     status_label,
     user_selected_facts,
 )
+from cognee.modules.graph.utils.restated_summaries import summaries_restating_their_chunk
 from cognee.modules.retrieval.utils.stop_words import DEFAULT_STOP_WORDS
 from cognee.shared.logging_utils import get_logger
 
@@ -35,8 +36,10 @@ def _create_title_from_text(text: str, first_n_words: int = 7, top_n_words: int 
     return f"{' '.join(first_words)}... [{top_words}]"
 
 
-def _extract_nodes_from_edges(retrieved_edges: list[Edge]) -> dict:
-    """Creates a dictionary of nodes with their names and content."""
+def _extract_nodes_from_edges(
+    retrieved_edges: list[Edge], left_out: frozenset[str] = frozenset()
+) -> dict:
+    """Creates a dictionary of nodes with their names and content, without ``left_out``."""
 
     logger.debug(
         "Extracting nodes from retrieved edges",
@@ -47,7 +50,7 @@ def _extract_nodes_from_edges(retrieved_edges: list[Edge]) -> dict:
 
     for edge in retrieved_edges:
         for node in (edge.node1, edge.node2):
-            if node.id in nodes:
+            if node.id in nodes or node.id in left_out:
                 continue
 
             text = node.attributes.get("text")
@@ -72,7 +75,11 @@ def _superseded_last(edge: Edge) -> bool:
 
 
 async def resolve_edges_to_text(retrieved_edges: list[Edge]) -> str:
-    """Converts retrieved graph edges into a human-readable string format."""
+    """Converts retrieved graph edges into a human-readable string format.
+
+    Both nodes of every edge are shown, then the edges. A summary whose chunk is among the
+    nodes is not shown (``summaries_restating_their_chunk``).
+    """
     if not retrieved_edges:
         return ""
 
@@ -84,7 +91,10 @@ async def resolve_edges_to_text(retrieved_edges: list[Edge]) -> str:
     accepted = sorted(
         {text for edge in rejected for text in user_selected_facts(edge.attributes)} - stated
     )
-    nodes = _extract_nodes_from_edges(retrieved_edges)
+    # A summary next to the chunk it was written from repeats the chunk. The chunk stays in
+    # the context; the summary and its edge to the chunk are not rendered.
+    restated_summaries = summaries_restating_their_chunk(retrieved_edges)
+    nodes = _extract_nodes_from_edges(retrieved_edges, left_out=restated_summaries)
 
     node_section = "\n".join(
         f"Node: {info['name']}\n__node_content_start__\n{info['content']}\n__node_content_end__\n"
@@ -99,6 +109,8 @@ async def resolve_edges_to_text(retrieved_edges: list[Edge]) -> str:
     )
 
     for edge in sorted(retrieved_edges, key=_superseded_last):
+        if edge.node1.id in restated_summaries:
+            continue
         source_name = nodes[edge.node1.id]["name"]
         target_name = nodes[edge.node2.id]["name"]
         edge_label = (
@@ -126,6 +138,7 @@ async def resolve_edges_to_text(retrieved_edges: list[Edge]) -> str:
         extra={
             "node_count": len(nodes),
             "connection_count": len(connections),
+            "restated_summary_count": len(restated_summaries),
         },
     )
 
