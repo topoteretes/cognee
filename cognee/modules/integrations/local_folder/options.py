@@ -60,8 +60,10 @@ class LocalFolderOptions:
     @classmethod
     def from_dict(cls, raw: dict | None) -> "LocalFolderOptions":
         raw = raw or {}
+        # None is "unset", not False: the create route passes it through for an omitted field.
+        documents_only = raw.get("documents_only")
         return cls(
-            documents_only=(bool(raw["documents_only"]) if "documents_only" in raw else None),
+            documents_only=None if documents_only is None else bool(documents_only),
             processing_mode=raw.get("processing_mode"),
             data_per_batch=raw.get("data_per_batch"),
             chunks_per_batch=raw.get("chunks_per_batch"),
