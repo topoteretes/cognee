@@ -7,6 +7,7 @@ work item, see [../../FORK-SETUP.md](../../FORK-SETUP.md).
 
 | Guide | Use it to |
 | ----- | --------- |
+| [cognee-team-new-laptop-setup.md](cognee-team-new-laptop-setup.md) | Set up the service on a new Mac: one checklist from installing the tools to connecting an MCP client. |
 | [cognee-team-local-deployment.md](cognee-team-local-deployment.md) | Build the image, start the headless API service in Docker, and connect MCP clients. Separate macOS and Windows sections. This is the canonical setup guide. |
 | [integrations/README.md](integrations/README.md) | Connect an MCP client (Claude Code, Claude Desktop, Copilot CLI, Copilot Chat, Kiro Crew) to the running service. |
 
