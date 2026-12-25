@@ -47,6 +47,9 @@ CELL_PATTERNS = (
     # A filesystem path with an account directory or a drive letter: a model or
     # provider setting pointing at a local file names the OS account.
     re.compile(r"(^|[^A-Za-z0-9])(/Users/|/home/|/root/|[A-Za-z]:\\)[^\s,;]*"),
+    # Local socket / temp paths: a server reached over a Unix socket can put
+    # its socket folder into a route; that names the deployment's filesystem.
+    re.compile(r"(^|[^A-Za-z0-9])(/run/|/var/|/tmp/)[^\s,;]*"),
 )
 # The SQL redaction runs on lower-cased values, so it also needs the lower-case
 # macOS home directory; the post-write guard keeps the exact case, because route

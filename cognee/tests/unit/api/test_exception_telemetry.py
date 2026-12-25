@@ -194,6 +194,24 @@ def test_parameter_value_equal_to_a_static_segment_is_not_confused():
     assert _endpoint(request) == "GET /api/v1/datasets/{dataset_id}/graph"
 
 
+def test_unix_socket_request_reports_route_not_socket_path():
+    """UDS with no Host: url.path carries the socket path; scope has the route."""
+    from unittest.mock import MagicMock
+
+    from cognee.api.exception_telemetry import _endpoint
+
+    request = MagicMock()
+    request.method = "GET"
+    request.url.path = "/run/cognee/private.sock/api/v1/datasets/abc-123/graph"
+    request.scope = {"path": "/api/v1/datasets/abc-123/graph", "root_path": ""}
+    request.path_params = {"dataset_id": "abc-123"}
+
+    endpoint = _endpoint(request)
+    assert endpoint == "GET /api/v1/datasets/{dataset_id}/graph"
+    assert "/run/" not in endpoint
+    assert "private.sock" not in endpoint
+
+
 def _fake_request(method: str, path: str, path_params: dict | None = None):
     from unittest.mock import MagicMock
 
@@ -201,6 +219,7 @@ def _fake_request(method: str, path: str, path_params: dict | None = None):
     request.method = method
     request.url.path = path
     request.path_params = path_params or {}
+    request.scope = {"path": path, "root_path": ""}
     return request
 
 
