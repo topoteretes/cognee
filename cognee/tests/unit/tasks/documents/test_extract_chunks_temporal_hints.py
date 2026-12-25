@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from cognee.modules.engine.utils.temporal_hints import document_temporal_hints
+
 task_module = importlib.import_module("cognee.tasks.documents.extract_chunks_from_documents")
 
 
@@ -37,7 +39,9 @@ class _Chunker:
 @pytest.mark.asyncio
 async def test_hints_are_attached_by_default(monkeypatch):
     monkeypatch.setattr(task_module, "update_document_token_count", AsyncMock())
-    monkeypatch.setattr(task_module, "hint_lines", lambda text, base: (["hint for " + text], base))
+    monkeypatch.setattr(
+        task_module, "next_chunk_hints", lambda text, state: ("hint for " + text, state)
+    )
 
     chunks = [
         chunk
@@ -47,9 +51,28 @@ async def test_hints_are_attached_by_default(monkeypatch):
     ]
 
     assert [chunk._temporal_hints for chunk in chunks] == [
-        ["hint for Pierre left Moscow in 1812."],
-        ["hint for He returned the following spring."],
+        "hint for Pierre left Moscow in 1812.",
+        "hint for He returned the following spring.",
     ]
+
+
+@pytest.mark.asyncio
+async def test_streamed_hints_equal_the_batch_hints_over_the_same_texts(monkeypatch):
+    """update() recomputes hints with the batch function and re-extracts chunks whose
+    hints differ, so the chunker's streamed hints must be the same values."""
+    monkeypatch.setattr(task_module, "update_document_token_count", AsyncMock())
+
+    chunks = [
+        chunk
+        async for chunk in task_module.extract_chunks_from_documents(
+            [_Document()], max_chunk_size=10, chunker=_Chunker
+        )
+    ]
+
+    assert [chunk._temporal_hints for chunk in chunks] == document_temporal_hints(
+        [chunk.text for chunk in chunks]
+    )
+    assert chunks[1]._temporal_hints.year_context[0].startswith("- 1812:")
 
 
 @pytest.mark.asyncio
@@ -58,10 +81,10 @@ async def test_indexing_run_skips_the_hint_pass(monkeypatch):
     persisted and extraction recomputes them, so the dateparser pass is skipped."""
     monkeypatch.setattr(task_module, "update_document_token_count", AsyncMock())
 
-    def forbidden(text, base):
-        raise AssertionError("hint_lines must not run when temporal_hints is off")
+    def forbidden(text, state):
+        raise AssertionError("next_chunk_hints must not run when temporal_hints is off")
 
-    monkeypatch.setattr(task_module, "hint_lines", forbidden)
+    monkeypatch.setattr(task_module, "next_chunk_hints", forbidden)
 
     chunks = [
         chunk
@@ -89,20 +112,21 @@ async def test_indexing_task_list_turns_the_hints_off():
 async def test_hint_pass_runs_off_the_event_loop(monkeypatch):
     """dateparser is CPU-bound for seconds per document, so it must not hold the loop.
 
-    The fake hint_lines blocks until the loop has run again; called on the loop
-    thread that could never happen and the wait times out. The rolling base
+    The fake next_chunk_hints blocks until the loop has run again; called on the
+    loop thread that could never happen and the wait times out. The hint state
     still travels from one chunk to the next.
     """
     monkeypatch.setattr(task_module, "update_document_token_count", AsyncMock())
     loop_ran = threading.Event()
     hint_threads = []
 
-    def blocking_hint_lines(text, base):
+    def blocking_next_chunk_hints(text, state):
         hint_threads.append(threading.current_thread())
-        assert loop_ran.wait(timeout=5), "hint_lines held the event loop"
-        return [f"hint {base}"], (base or 0) + 1
+        assert loop_ran.wait(timeout=5), "next_chunk_hints held the event loop"
+        seen = 0 if isinstance(state, task_module.DocumentHintState) else state
+        return f"hint {seen}", seen + 1
 
-    monkeypatch.setattr(task_module, "hint_lines", blocking_hint_lines)
+    monkeypatch.setattr(task_module, "next_chunk_hints", blocking_next_chunk_hints)
 
     async def collect():
         return [
@@ -117,6 +141,6 @@ async def test_hint_pass_runs_off_the_event_loop(monkeypatch):
     loop_ran.set()
     chunks = await reading
 
-    assert [chunk._temporal_hints for chunk in chunks] == [["hint None"], ["hint 1"]]
+    assert [chunk._temporal_hints for chunk in chunks] == ["hint 0", "hint 1"]
     assert len(hint_threads) == 2
     assert all(thread is not threading.current_thread() for thread in hint_threads)

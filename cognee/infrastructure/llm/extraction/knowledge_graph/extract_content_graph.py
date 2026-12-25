@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 from cognee.infrastructure.engine import DataPoint
 from cognee.infrastructure.llm.config import (
+    LLMConfig,
     get_llm_config,
     get_llm_context_config,
     resolve_structured_output_framework,
@@ -15,24 +16,30 @@ from cognee.infrastructure.llm.exceptions import (
 )
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.llm.prompts import render_prompt
+from cognee.modules.engine.utils.temporal_hints import TemporalHints
 from cognee.shared.llm_graph_model import (
     content_graph_to_data_point,
     datapoint_model_to_basemodel,
 )
+
+# The user message of the default graph prompt: the chunk text, then its temporal hints.
+GRAPH_PROMPT_INPUT = "generate_graph_prompt_input.txt"
 
 
 async def extract_content_graph(
     content: str,
     response_model: type[BaseModel],
     custom_prompt: str | None = None,
-    temporal_hints: list[str] | None = None,
+    temporal_hints: TemporalHints | None = None,
     **kwargs: Any,
 ) -> BaseModel:
     """Extract a graph from ``content`` with one structured-output LLM call.
 
-    ``temporal_hints`` are rendered into the default graph prompt's
-    TEMPORAL_NORMALIZATION_HINTS block (see ``engine/utils/temporal_hints.py``).
-    A ``custom_prompt`` is sent verbatim and receives no hints.
+    With the default graph prompt, ``temporal_hints`` (see ``engine/utils/temporal_hints.py``)
+    switch on the system prompt's rules for the DATE_HINTS and POSSIBLE_YEAR_CONTEXT blocks,
+    and the blocks themselves follow ``content`` in the user message: they are document
+    text, which stays out of the system prompt. A ``custom_prompt`` is sent verbatim, and it
+    and any other ``GRAPH_PROMPT_PATH`` template get ``content`` alone, with no hints.
     ``GRAPH_EXTRACTION_REASONING_EFFORT`` is sent as ``reasoning_effort`` on this call
     only; a ``reasoning_effort`` kwarg wins. A model litellm will not send it to raises
     ``GraphExtractionReasoningEffortError``, and the ``baml`` framework, which takes no
@@ -47,6 +54,7 @@ async def extract_content_graph(
             raise GraphExtractionReasoningEffortBamlError(configured_effort)
         kwargs.setdefault("reasoning_effort", configured_effort)
 
+    text_input = content
     if custom_prompt:
         system_prompt = custom_prompt
     else:
@@ -62,9 +70,12 @@ async def extract_content_graph(
         else:
             base_directory = None
 
-        system_prompt = render_prompt(
-            prompt_path, {"temporal_hints": temporal_hints or []}, base_directory=base_directory
-        )
+        hints = temporal_hints or TemporalHints()
+        values = {"date_hints": hints.date_hints, "year_context": hints.year_context}
+        system_prompt = render_prompt(prompt_path, values, base_directory=base_directory)
+        if _is_default_graph_prompt(llm_config.graph_prompt_path):
+            # Document text stays out of the system prompt: the lists follow the chunk.
+            text_input = render_prompt(GRAPH_PROMPT_INPUT, {"text": content, **values})
 
     simplified_response_model = response_model
     if isinstance(response_model, type) and issubclass(response_model, DataPoint):
@@ -76,7 +87,7 @@ async def extract_content_graph(
 
     try:
         content_graph = await LLMGateway.acreate_structured_output(
-            content, system_prompt, simplified_response_model, **kwargs
+            text_input, system_prompt, simplified_response_model, **kwargs
         )
     except litellm.exceptions.UnsupportedParamsError as error:
         # Only when the setting put it there and it is the parameter refused.
@@ -90,3 +101,8 @@ async def extract_content_graph(
     if isinstance(response_model, type) and issubclass(response_model, DataPoint):
         return await content_graph_to_data_point(content_graph, response_model)
     return content_graph
+
+
+def _is_default_graph_prompt(prompt_path: str) -> bool:
+    """Whether ``prompt_path`` is cognee's own graph prompt, the only one that uses hints."""
+    return prompt_path == LLMConfig.model_fields["graph_prompt_path"].default
