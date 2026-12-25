@@ -30,11 +30,20 @@ def capture_env(monkeypatch, tmp_path):
     """Capture configured through the environment, with a fresh config and writer per test."""
 
     def configure(**env):
-        for key in ("ENABLED", "INCLUDE_CONTENT", "SCRUB_CONTENT", "DIRECTORY", "SINK"):
+        for key in (
+            "ENABLED",
+            "INCLUDE_CONTENT",
+            "SCRUB_CONTENT",
+            "DIRECTORY",
+            "SINK",
+            "PROXY_URL",
+            "TENANT_ID",
+        ):
             monkeypatch.delenv(f"LLM_CALL_CAPTURE_{key}", raising=False)
         for key, value in env.items():
             monkeypatch.setenv(f"LLM_CALL_CAPTURE_{key}", value)
         get_llm_call_capture_config.cache_clear()
+        llm_calls._logged_config_errors.clear()
         return tmp_path
 
     yield configure
@@ -200,6 +209,46 @@ def test_capture_never_raises_into_the_caller(capture_env):
     _capture()
 
     assert llm_calls._writer is None
+
+
+@pytest.mark.parametrize("sink", ["", "prxoy"])
+def test_an_invalid_sink_is_ignored_while_capture_is_off(capture_env, caplog, sink):
+    capture_env(SINK=sink)
+
+    _capture()
+
+    assert not llm_calls.capture_enabled()
+    assert "LLM call capture" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [{"SINK": ""}, {"SINK": "prxoy"}, {"DIRECTORY": "relative"}, {"INCLUDE_CONTENT": "maybe"}],
+)
+def test_a_configuration_error_names_its_setting_once(capture_env, caplog, setting):
+    capture_env(ENABLED="true", **setting)
+
+    for _ in range(3):
+        _capture()
+
+    [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert f"LLM_CALL_CAPTURE_{next(iter(setting))}" in warning
+    assert llm_calls._writer is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://proxy.example/capture",
+        "http://localhost:8080/capture",
+        "http://127.0.0.1:8080/capture",
+        "http://[::1]:8080/capture",
+    ],
+)
+def test_https_or_a_local_receiver_is_accepted(capture_env, url):
+    capture_env(ENABLED="true", SINK="proxy", PROXY_URL=url, TENANT_ID=str(uuid4()))
+
+    assert get_llm_call_capture_config().proxy_url == url
 
 
 def test_a_write_error_stops_the_writer_without_raising(capture_env):

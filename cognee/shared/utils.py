@@ -15,7 +15,7 @@ from typing import Any
 from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 
 from cognee.shared.logging_utils import get_logger
-from cognee.shared.telemetry_sender import TelemetrySender
+from cognee.shared.telemetry_sender import TelemetrySender, telemetry_opted_out
 
 logger = get_logger()
 
@@ -572,11 +572,7 @@ def send_telemetry(
     """
     if additional_properties is None:
         additional_properties = {}
-    if os.getenv("TELEMETRY_DISABLED"):
-        return
-
-    env = os.getenv("ENV")
-    if env in ["test", "dev"]:
+    if telemetry_opted_out():
         return
     # Where this telemetry event originates. Defaults to "sdk"; deployments such
     # as the managed cloud set TELEMETRY_ORIGIN (e.g. "cloud") so events can be
