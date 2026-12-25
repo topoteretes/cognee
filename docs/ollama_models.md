@@ -84,6 +84,8 @@ These models have high failure rates during structured JSON schema extraction. T
 ### 3. Unknown / Experimental Models
 Any model not listed above is treated as unvalidated/experimental. If you choose to run an unvalidated model, Cognee will emit a warning but will **not** block execution.
 
+A recommended family below its documented size is treated as a known limitation. Newer families stay in this section until an extraction run validates them.
+
 ---
 
 ## Troubleshooting Local Extraction
