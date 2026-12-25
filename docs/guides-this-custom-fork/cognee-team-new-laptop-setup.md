@@ -145,10 +145,8 @@ code, and it refuses repository URLs.
 An MCP client must use a **read-only** key, not the owner key from step 5. Do this after step 7,
 because access is granted per dataset.
 
-1. Create the reader and its key:
-   [Read-only keys for MCP clients](cognee-team-local-deployment.md#read-only-keys-for-mcp-clients).
-   There is no script for this yet, and these steps have not been run as written.
-2. Follow the guide for your client in [integrations/README.md](integrations/README.md).
+Follow [Read-only keys for MCP clients](cognee-team-local-deployment.md#read-only-keys-for-mcp-clients):
+one block creates the key and stores it, then you install two tools and register your client.
 
 ## Daily use
 

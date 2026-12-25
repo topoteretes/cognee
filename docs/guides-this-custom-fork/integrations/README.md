@@ -28,17 +28,9 @@ client.
    [cognee-team-local-deployment.md](../cognee-team-local-deployment.md).
    `http://127.0.0.1:8000/health` shows a healthy response. The service does not need the Web UI.
 2. **A reader API key in the OS keyring** under service `cognee-team`, item `COGNEE_API_KEY`. Use
-   a reader key, not the owner (write) key. See
-   [Read-only keys for MCP clients](../cognee-team-local-deployment.md#read-only-keys-for-mcp-clients).
-   Store it with:
-
-   ```text
-   uv run --with keyring python -m keyring set cognee-team COGNEE_API_KEY
-   ```
-
-   The command prompts for the key. Do not put the key on the command line, in a file, or in a
-   chat. Use `uv run --with keyring`, not a bare `python -m keyring`: your system Python may not
-   have `keyring`.
+   a reader key, not the owner (write) key. The script in
+   [Read-only keys for MCP clients](../cognee-team-local-deployment.md#read-only-keys-for-mcp-clients)
+   creates it and stores it there, so skip any step in a client guide that asks you to paste a key.
 3. **`uv` and this fork checked out locally.**
 4. **The two command-line tools, installed from the fork:**
    - `cognee-mcp`, on **Python 3.13 or older** (`uv tool install --python 3.13 ./cognee-mcp`).

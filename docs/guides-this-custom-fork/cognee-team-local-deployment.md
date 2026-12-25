@@ -876,36 +876,187 @@ setting, and it shows different data from the service.
 
 To confirm a client uses the service, check its MCP log for
 `Cognee client initialized in API mode: http://127.0.0.1:8000` and
-`MCP tool mode 'all': advertising all 4 tools`.
+`MCP tool mode 'all': advertising all 6 tools`.
 
 ### Read-only keys for MCP clients
 
-Keep the owner (write) key out of MCP clients. Give each client a reader user that holds `read`
-on chosen datasets and nothing else. A reader cannot `forget` or `remember` into the owner's
-datasets.
+Your MCP client signs in as a second user, `mcp_reader@example.com`, that can search the datasets
+you choose and cannot change them. One reader serves every client on the computer, because they all
+start through `cognee-mcp-launch`, which reads one Keychain item: `COGNEE_API_KEY`.
 
-1. Register the reader: `POST /api/v1/auth/register` with an email and a password.
-2. As the owner, grant `read` on each dataset to the reader's user id:
-   `POST /api/v1/permissions/datasets/<reader-id>?permission_name=read` with the dataset ids as
-   the JSON body. Leave sensitive datasets ungranted.
-3. Sign in as the reader (`POST /api/v1/auth/login`, form fields `username` and `password`) and
-   mint a key with `POST /api/v1/auth/api-keys`. Adapt the bootstrap script above for this: log in
-   with the reader's credentials and store the result in `COGNEE_API_KEY` only.
-4. Keep the owner key in `COGNEE_WRITE_API_KEY`, which `scripts/cognee_ingest.py` reads.
+Before you start, the stack is running, [step 5](#5-mint-the-first-api-key) is done, and you have
+ingested at least one dataset. Access is granted per dataset.
 
-`cognee_team.py check` calls the superuser-only `/api/v1/settings`, so it sends
-`COGNEE_WRITE_API_KEY` first and falls back to `COGNEE_API_KEY` only when that item is absent.
-Replacing `COGNEE_API_KEY` with a reader key therefore does not break `check`.
+#### 1. Create the reader and store its key
 
-`cognee-mcp` sends dataset IDs, not names, so shared datasets resolve for the reader. An
-unscoped `recall` searches every dataset the key can read. If two readable datasets share a
-name, a recall by that name searches both.
+Replace `team_docs` with your dataset name, or several names separated by commas. Then paste the
+whole block into a terminal. It works from any folder.
 
-A reader gets 403 on `forget` and on `remember` into an owner dataset given by ID. A reader can
-still create datasets of its own through `remember`. This includes a `remember` by the name of an
-owner dataset: names resolve among the reader's own datasets only, so it creates a separate
-reader-owned dataset with that name and leaves the owner's untouched. Those datasets are invisible
-to other users. This is an accepted risk (FR-0005).
+```bash
+DATASETS="team_docs" uv run --no-project --with keyring python - <<'PY'
+import json
+import os
+import secrets
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import keyring
+
+SERVICE = os.environ.get("COGNEE_KEYRING_SERVICE", "cognee-team")
+BASE = f"http://127.0.0.1:{os.environ.get('COGNEE_HTTP_PORT', '8000')}"
+OWNER = os.environ.get("DEFAULT_USER_EMAIL", "default_user@example.com")
+READER = "mcp_reader@example.com"
+NAMES = [name.strip() for name in os.environ.get("DATASETS", "").split(",") if name.strip()]
+
+# Loopback only: ignore any proxy settings in the environment.
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def call(path, headers=None, payload=None, form=None):
+    headers = dict(headers or {})
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    if form is not None:
+        body = urllib.parse.urlencode(form).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    request = urllib.request.Request(BASE + path, data=body, headers=headers)
+    with opener.open(request, timeout=30) as response:
+        return json.load(response)
+
+
+def sign_in(email, password):
+    token = call("/api/v1/auth/login", form={"username": email, "password": password})
+    return {"Authorization": "Bearer " + token["access_token"]}
+
+
+owner_password = keyring.get_password(SERVICE, "COGNEE_DEFAULT_USER_PASSWORD")
+if not owner_password:
+    sys.exit("COGNEE_DEFAULT_USER_PASSWORD is not in the keyring. Run 'up' first.")
+owner = sign_in(OWNER, owner_password)
+
+owned = {dataset["name"]: dataset["id"] for dataset in call("/api/v1/datasets", owner)}
+missing = [name for name in NAMES if name not in owned]
+if not NAMES or missing:
+    sys.exit(
+        f"Set DATASETS to existing dataset names. Not found: {missing}. "
+        f"You have: {sorted(owned)}"
+    )
+
+# The reader's password is generated once and kept in the keyring, so this can be run again.
+password = keyring.get_password(SERVICE, "COGNEE_READER_PASSWORD")
+if not password:
+    password = secrets.token_urlsafe(24)
+    keyring.set_password(SERVICE, "COGNEE_READER_PASSWORD", password)
+try:
+    call("/api/v1/auth/register", payload={"email": READER, "password": password})
+except urllib.error.HTTPError as error:
+    if b"REGISTER_USER_ALREADY_EXISTS" not in error.read():
+        raise
+reader = sign_in(READER, password)
+reader_id = call("/api/v1/users/me", reader)["id"]
+
+call(
+    f"/api/v1/permissions/datasets/{reader_id}?permission_name=read",
+    owner,
+    payload=[owned[name] for name in NAMES],
+)
+
+# Keep a stored key that is already the reader's: a user can hold only 10 keys.
+key = keyring.get_password(SERVICE, "COGNEE_API_KEY")
+try:
+    is_reader_key = bool(key) and call("/api/v1/auth/me", {"X-Api-Key": key})["email"] == READER
+except urllib.error.HTTPError as error:
+    if error.code != 401:
+        raise
+    is_reader_key = False
+if not is_reader_key:
+    key = call("/api/v1/auth/api-keys", reader, payload={"name": "mcp-client"})["key"]
+    keyring.set_password(SERVICE, "COGNEE_API_KEY", key)
+
+visible = sorted(dataset["name"] for dataset in call("/api/v1/datasets", {"X-Api-Key": key}))
+print(f"COGNEE_API_KEY now holds a read-only key for {READER}.")
+print(f"It can read: {', '.join(visible)}")
+PY
+```
+
+Expected, with your dataset names:
+
+```text
+COGNEE_API_KEY now holds a read-only key for mcp_reader@example.com.
+It can read: team_docs
+```
+
+A wrong name stops the script and lists the datasets you have. The key and the passwords are never
+printed. You do not need to copy or type the key anywhere.
+
+#### 2. Install the two client tools
+
+From the root of your clone:
+
+```bash
+uv tool install --python 3.13 ./cognee-mcp
+uv tool install ./scripts/cognee-mcp-launch
+```
+
+#### 3. Register the server with your client
+
+The configuration holds no key, URL or environment variables. For Claude Code:
+
+```bash
+claude mcp add --scope user cognee cognee-mcp-launch
+claude mcp get cognee
+```
+
+The second command should show `Status: ✔ Connected`. Then quit and reopen the client.
+
+For clients configured with a JSON file, the entry is:
+
+```json
+{
+  "mcpServers": {
+    "cognee": { "command": "cognee-mcp-launch", "args": [] }
+  }
+}
+```
+
+File locations and the differences per client (Claude Desktop needs the full path, VS Code uses
+other key names) are in [integrations/README.md](integrations/README.md). Where those guides ask
+you to paste a key into the Keychain, skip it: step 1 has stored it.
+
+Set these in the client's `env` block only when they apply:
+
+| Variable | When |
+| --- | --- |
+| `COGNEE_HTTP_PORT` | The stack was started with `--http-port`. |
+| `COGNEE_KEYRING_SERVICE` | The stack was started with `--env-name <name>`; the value is `cognee-<name>`. |
+
+Set the same variables in the shell when you run the script in step 1 for such a stack.
+
+#### What the reader can and cannot do
+
+- It can `recall` from the datasets you granted. A `recall` without a dataset searches all of them.
+  If two datasets it can read share a name, a `recall` by that name searches both.
+- `forget`, and `remember` into one of your datasets by ID, are refused with HTTP 403.
+- `remember` with a dataset **name** creates a separate dataset owned by the reader, even when you
+  have a dataset with that name. Yours is not touched, and you do not see the reader's. This is an
+  accepted risk (FR-0005).
+
+#### When to run step 1 again
+
+- You ingested a new dataset the client should read. List every name you want to add.
+- You ran [step 5](#5-mint-the-first-api-key) again. It puts an owner key back in `COGNEE_API_KEY`.
+- You ran `reset`, or moved to new volumes.
+
+These steps ran on 2026-12-25 on macOS against a separate test stack, including a `recall`
+through `cognee-mcp-launch`. The client registration commands in step 3 were not run.
+
+Running it again adds access; it does not remove any. The owner key stays in
+`COGNEE_WRITE_API_KEY`, which `scripts/cognee_ingest.py` and `cognee_team.py check` use, so both
+keep working.
 
 ## Sessions and Signing Secrets
 

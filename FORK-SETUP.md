@@ -44,7 +44,7 @@ open.
 
 | Area | Status | Notes |
 | ---- | ------ | ----- |
-| macOS team service (Docker, headless API + MCP) | Start verified | On 2026-12-25 the image build, `up`, key mint and `check` ran on one Mac. Ingest, MCP and a setup on a new computer were not run. |
+| macOS team service (Docker, headless API + MCP) | Start verified | On 2026-12-25 the image build, `up`, key mint and `check` ran on one Mac. A reader key and MCP `recall` ran on a test stack. A setup on a new computer was not run. |
 | Windows team service | Documented, unverified | PowerShell steps only. No Windows host has run them. |
 | Windows MCP launcher | Documented, unverified | Implemented as a child process with inherited stdio. FR-0015 stays draft until a Windows run confirms the client session and that no `cognee-mcp` process is left behind. |
 | Web UI (on by default, `--no-ui` skips it, `http://127.0.0.1:3000/local-login`) | Default since 2026-11-30, live start unverified | Launcher path covered by unit tests; the fork UI image has not been re-run live since the default changed. |
