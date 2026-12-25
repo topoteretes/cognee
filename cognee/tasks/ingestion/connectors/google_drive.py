@@ -876,7 +876,7 @@ def _iter_rows(
             return file_meta, row, local
 
         try:
-            folder_ids = _get_scope_folder_ids(service, config)
+            folder_ids = _get_scope_folder_ids(service, config, check_active=check_active)
             # The scope's folders as of the last run that moved the cursor; a state from before
             # they were recorded starts from this run's scope.
             known_folder_ids = set(state.get("scope_folder_ids", folder_ids))
@@ -930,7 +930,9 @@ def _iter_rows(
             if not config.shared_drive_id:
                 unsynced = {}
                 for folder_id in sorted(folder_ids - known_folder_ids):
-                    for child in _list_files_in_folder(service, folder_id):
+                    for child in _list_files_in_folder(
+                        service, folder_id, check_active=check_active
+                    ):
                         if child["id"] not in known_ids:
                             unsynced.setdefault(child["id"], child)
                 for child, (row, local) in _ordered_map(

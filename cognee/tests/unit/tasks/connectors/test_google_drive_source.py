@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import drive_pdfs
 import pytest
+from fake_sleep import patch_sleep
 
 from cognee.tasks.ingestion.connectors import google_drive as gd_source
 from cognee.tasks.ingestion.connectors.google_drive import _DriveConfig
@@ -388,7 +389,12 @@ def _moved_in_folder_service():
 
 def _before_the_move(known_ids=("fileA",)):
     # The state of the run before "moved" joined the synced folder.
-    return {"page_token": "t0", "known_ids": list(known_ids), "scope_folder_ids": ["root"]}
+    return {
+        "format_version": gd_source.FORMAT_SUPPORT_VERSION,
+        "page_token": "t0",
+        "known_ids": list(known_ids),
+        "scope_folder_ids": ["root"],
+    }
 
 
 def _file_listings(service):
@@ -482,6 +488,7 @@ def test_folder_that_only_gained_a_file_is_not_listed(fake_content_extraction):
         "newStartPageToken": "t1",
     }
     state = {
+        "format_version": gd_source.FORMAT_SUPPORT_VERSION,
         "page_token": "t0",
         "known_ids": sorted(files_by_id),
         "scope_folder_ids": ["A", "B", "C", "root"],
@@ -521,6 +528,7 @@ def test_a_file_reported_with_its_moved_folder_is_read_once(fake_content_extract
 def test_folder_moved_within_scope_is_not_listed(fake_content_extraction):
     service = _moved_in_folder_service()
     state = {
+        "format_version": gd_source.FORMAT_SUPPORT_VERSION,
         "page_token": "t0",
         "known_ids": ["fileA", "fileB", "fileC"],
         "scope_folder_ids": ["deep", "moved", "root"],
@@ -538,7 +546,8 @@ def test_state_without_a_recorded_scope_starts_from_this_run(fake_content_extrac
     # A state written before the scope was recorded has nothing to compare with, so this
     # run's scope is the baseline and is recorded for the next run.
     service = _moved_in_folder_service()
-    state = {"page_token": "t0", "known_ids": ["fileA"]}
+    state = _before_the_move()
+    del state["scope_folder_ids"]
 
     rows = list(gd_source._iter_rows(service, _config(), state))
 
@@ -557,7 +566,7 @@ def test_files_left_out_for_good_are_known_and_not_read_again(monkeypatch):
     ]
     service.files_by_folder["deep"] = []
 
-    def extract(_client, file_id, *_args):
+    def extract(_client, file_id, *_args, **_kwargs):
         if file_id == "locked":
             raise gd_source.UnreadableFileError("locked")
         if file_id == "office":
@@ -573,10 +582,71 @@ def test_files_left_out_for_good_are_known_and_not_read_again(monkeypatch):
     assert stats["skipped_empty_content"] == 1
     assert stats["failed_unreadable"] == 1
     assert stats["failed_loader_unavailable"] == 1
-    # A missing loader is the environment, not the file: it stays unknown, so the file is
-    # read when it next changes.
+    # A missing loader is the environment, not the file, so the file stays unknown.
     assert state["known_ids"] == ["blank", "fileA", "image", "locked"]
     assert state["page_token"] == "t1", "a rerun cannot cure these, so the cursor moves"
+
+
+@pytest.mark.parametrize("registered_before", [[], [".docx"]])
+def test_installing_a_loader_picks_up_a_file_from_a_moved_in_folder(
+    monkeypatch, installed_packages, registered_before
+):
+    # The loader is missing altogether, or registered with a dependency it imports missing.
+    service = _moved_in_folder_service()
+    service.files_by_folder["root"] = service.files_by_folder["0Aroot"]
+    service.files_by_folder["moved"] = [
+        _file_meta("office", mime_type=DOCX_MIME, parents=("moved",))
+    ]
+    service.files_by_folder["deep"] = []
+    service.start_token = "t2"
+    monkeypatch.setattr(gd_source, "_registered_loader_extensions", lambda: registered_before)
+
+    def missing(*_args, **_kwargs):
+        raise gd_source.LoaderUnavailableError("docling is not installed")
+
+    monkeypatch.setattr(gd_source, "extract_file_content", missing)
+    state = {
+        **_before_the_move(),
+        "loader_extensions": registered_before,
+        "versions": {"fileA": "2026-01-01T00:00:00Z"},
+    }
+    assert list(gd_source._iter_rows(service, _config(), state)) == []
+    assert state["page_token"] == "t1"
+    assert state["known_ids"] == ["fileA"]
+    assert state["loader_extensions"] == registered_before
+    assert state["loader_fingerprint"] == "fp1"
+
+    installed_packages[0] = "fp2"
+    monkeypatch.setattr(gd_source, "_registered_loader_extensions", lambda: [".docx"])
+    monkeypatch.setattr(gd_source, "extract_file_content", lambda *_args, **_kwargs: "Office body")
+    assert [row["id"] for row in gd_source._iter_rows(service, _config(), state)] == ["office"]
+    assert state["known_ids"] == ["fileA", "office"]
+    assert state["scope_folder_ids"] == ["deep", "moved", "root"]
+
+
+@pytest.mark.parametrize("failing", ["the scope walk", "the listing of a new folder"])
+def test_a_cancelled_run_stops_listing_folders(monkeypatch, failing):
+    service = _moved_in_folder_service()
+    real_list = _FakeFilesResource.list
+    failed_calls = []
+
+    def flaky(self, q, *args, **kwargs):
+        if ("mimeType=" in q) == (failing == "the scope walk"):
+            failed_calls.append(q)
+            return _FakeRequest(error=_HttpError(503))
+        return real_list(self, q, *args, **kwargs)
+
+    monkeypatch.setattr(_FakeFilesResource, "list", flaky)
+    patch_sleep(monkeypatch, lambda _seconds: None)
+
+    def check_active():
+        raise PermissionError("credential revoked")
+
+    state = _before_the_move()
+    with pytest.raises(PermissionError):
+        list(gd_source._iter_rows(service, _config(), state, check_active=check_active))
+    assert len(failed_calls) == 1, "the host is asked before the retry, so there is none"
+    assert state == _before_the_move()
 
 
 def test_folder_moved_into_scope_retries_a_file_that_failed_to_extract(monkeypatch):
@@ -584,7 +654,9 @@ def test_folder_moved_into_scope_retries_a_file_that_failed_to_extract(monkeypat
     monkeypatch.setattr(
         gd_source,
         "extract_file_content",
-        lambda service, file_id, *args: None if file_id == "fileC" else f"content::{file_id}",
+        lambda service, file_id, *args, **kwargs: (
+            None if file_id == "fileC" else f"content::{file_id}"
+        ),
     )
     state = _before_the_move()
 
@@ -593,7 +665,7 @@ def test_folder_moved_into_scope_retries_a_file_that_failed_to_extract(monkeypat
     assert state["scope_folder_ids"] == ["root"], "the scope moves with the cursor"
     assert "fileC" not in state["known_ids"]
 
-    monkeypatch.setattr(gd_source, "extract_file_content", lambda *args: "content")
+    monkeypatch.setattr(gd_source, "extract_file_content", lambda *args, **kwargs: "content")
     assert [row["id"] for row in gd_source._iter_rows(service, _config(), state)] == ["fileC"]
     assert state["page_token"] == "t1"
     assert state["scope_folder_ids"] == ["deep", "moved", "root"]
@@ -621,7 +693,7 @@ def test_shared_drive_folder_change_is_not_walked(fake_content_extraction):
     service = _moved_in_folder_service()
     for meta in service.file_by_id.values():
         meta["driveId"] = "drive1"
-    state = {"page_token": "t0", "known_ids": ["fileA"], "scope_folder_ids": []}
+    state = {**_before_the_move(), "scope_folder_ids": []}
 
     rows = list(
         gd_source._iter_rows(service, _config(folder_id="drive1", shared_drive_id="drive1"), state)
