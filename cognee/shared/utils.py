@@ -396,13 +396,22 @@ async def flush_telemetry() -> None:
 def _get_api_key_tracking_id() -> str:
     """Return a stable pseudonymous analytics ID derived from the full LLM API key.
 
-    The raw key and visible key fragments are never included in telemetry. The
-    derived ID is stable across machines for the same key so analytics can group
-    agent/user activity, while avoiding the previous last-characters fingerprint.
+    Opt-in only: the ID is stable across machines for the same key (the default
+    salt is public), so a bring-your-own-key local install would otherwise be
+    recognisable across machines without expecting it. It is therefore sent
+    only when TELEMETRY_API_KEY_TRACKING_ENABLED is set to a truthy value
+    (1/true/yes); by default this returns "" and no identifier is sent.
 
-    TELEMETRY_API_KEY_TRACKING_SALT can be set by deployments that want their own
-    namespace. A default public namespace keeps tracking stable for local installs.
+    The raw key and visible key fragments are never included in telemetry.
+    TELEMETRY_API_KEY_TRACKING_SALT can be set by deployments that opt in and
+    want their own namespace.
     """
+    if os.getenv("TELEMETRY_API_KEY_TRACKING_ENABLED", "").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return ""
     key = os.getenv("LLM_API_KEY", "")
     if not key:
         return ""
@@ -556,8 +565,8 @@ def send_telemetry(
     - **tenant_id**: The user's tenant UUID, or ``"Single User Tenant"`` when the
       deployment has no tenancy.
     - **api_key_tracking_id**: Stable pseudonymous ID derived from the full
-      LLM API key when configured. Use this to group activity by key without
-      sending the key or visible key fragments.
+      LLM API key, sent only when the install opts in with
+      TELEMETRY_API_KEY_TRACKING_ENABLED=1 (empty by default).
     - **connected_tenant_id** / **connected_host**: Only when the install has
       connected to an instance via ``serve()``: the tenant id it reported and
       the instance host (a ``*.cognee.ai`` host for Cognee Cloud, otherwise
