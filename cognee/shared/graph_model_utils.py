@@ -372,6 +372,8 @@ def _edge_annotation(prop: dict, defs: dict, namespace: dict) -> Any:
         edge = Edge[source, target]  # ty: ignore[invalid-type-form] - runtime-built generic
     elif "enum" in rule:
         edge = Edge[source, target, Literal[tuple(rule["enum"])]]  # ty: ignore[invalid-type-form] - runtime-built generic
+    elif "const" in rule:
+        edge = Edge[source, target, Literal[rule["const"]]]  # ty: ignore[invalid-type-form] - runtime-built generic
     else:
         edge = Edge[source, target, str]  # ty: ignore[invalid-type-form] - runtime-built generic
     annotation: Any = list[edge]
