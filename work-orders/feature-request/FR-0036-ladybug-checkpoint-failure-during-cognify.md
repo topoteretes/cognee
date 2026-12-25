@@ -164,9 +164,12 @@ lock and generic I/O errors still propagate.
 
 ## Acceptance Criteria
 
+Re-checked on 2026-12-25 against `main` at `e22bd82ac`. Earlier live evidence keeps its date.
+**One criterion is open** (the 235-document run).
+
 - [x] A reproducer fails on the unfixed deployment with the `.lbug.shadow` checkpoint error, using only
       synthetic content.
-      **Evidence:** image `cognee-team:fr0036-baseline`
+      **Evidence:** 2026-12-24, image `cognee-team:fr0036-baseline`
       (`sha256:14d8987ee5a561abadc7ce7f89d0ab99652af416cc2299b871f5fb1d869a47f0`), a synthetic Markdown
       file of 106,714 bytes, sequential processing, 16 chunks per batch: 4 of 5 fresh datasets failed on
       the host folder. The reproducer is the full pipeline on Docker Desktop for macOS. It cannot run in
@@ -182,42 +185,57 @@ lock and generic I/O errors still propagate.
       different synthetic Markdown file of about 105 KB, were ingested at the same time. All three
       reached `DATASET_PROCESSING_COMPLETED` in both pipelines. The container log had no
       `Checkpoint failed`, `panic state`, `SIGBUS` or `numBytesRead: 0` line.
+      The fix is the volumes in [`docker-compose.yml`](../../distributed/deploy/team/docker-compose.yml#L98-L99)
+      (lines 98-99 and 143).
 - [x] The one-document case (the team runbook, 16 chunks per batch, sequential) completes both
       `indexing_pipeline` and `cognify_pipeline`.
-      **Evidence:** the third of those datasets also held a copy of the runbook (109,081 bytes); both pipelines
-      reported 2 of 2 documents completed.
+      **Evidence:** 2026-12-24, the third of those datasets also held a copy of the runbook (109,081 bytes);
+      both pipelines reported 2 of 2 documents completed.
 - [ ] The 235-document source `/sources/3/OPENSRC/cognee` reaches `completed=235`, `pending=0`, with no
       `Checkpoint failed`, `panic state` or `SIGBUS` line in the container log.
-      **Evidence:** not run. It needs the operator's source folder and several hours.
+      **Open: not run.** It needs several hours. Two things changed since it was written. A prose-only
+      preview of that source now lists 237 files, not 235 (2026-12-25, `.claude/` excluded). And the
+      preview is blocked by two secret-scan findings, both false positives in archived work orders
+      (FR-0004 line 247, FR-0024 line 255), which need a reviewed fingerprint before Apply.
 - [x] After a container restart, a completed dataset is still readable and can be deleted with HTTP 200.
-      **Evidence:** node and edge counts were the same before and after `docker restart` (154/1,158, 146/1,146 and
-      640/2,498), and a `CHUNKS` search on each dataset returned results. Deleting the first dataset
-      returned 200 and left no files.
+      **Evidence:** 2026-12-24, node and edge counts were the same before and after `docker restart`
+      (154/1,158, 146/1,146 and 640/2,498), and a `CHUNKS` search on each dataset returned results.
+      Deleting the first dataset returned 200 and left no files.
 - [x] A dataset delete that hits a read-time corruption error returns 200 and leaves no dataset row and no
       graph or vector files for that dataset. A permission or lock error propagates, and the dataset, its
       graph and its vectors stay. (Amended: the delete route clears the dataset's search history before it
       opens the graph, so a refused delete does remove that history.)
-      **Evidence:** on the same stack, one graph file had its middle third overwritten with zeros (`Cannot read PIP page
+      **Evidence:** [`get_graph_engine.py`](../../cognee/infrastructure/databases/graph/get_graph_engine.py#L24),
+      [`unified_store_engine.py`](../../cognee/infrastructure/databases/unified/unified_store_engine.py#L244),
+      [`delete_dataset_nodes_and_edges.py`](../../cognee/modules/graph/methods/delete_dataset_nodes_and_edges.py#L69-L80).
+      2026-12-24, on the same stack, one graph file had its middle third overwritten with zeros (`Cannot read PIP page
       ... The database file may be corrupted`) and another its first 4,096 bytes (`not a valid Lbug
       database file`). Both deletes returned 200 through the API, used the fallback, and left no dataset
       and no graph or vector files.
-      [`test_delete_corrupt_graph_dataset.py`](../../cognee/tests/integration/datasets/test_delete_corrupt_graph_dataset.py)
+      [`test_delete_corrupt_graph_dataset.py`](../../cognee/tests/integration/datasets/test_delete_corrupt_graph_dataset.py#L130-L140)
       damages real Ladybug files, and
       [`test_datasets_delete_resilient.py`](../../cognee/tests/unit/api/v1/test_datasets_delete_resilient.py)
-      covers permission, lock, vector, relational and shared-store errors. A truncated file is not treated
-      as corrupt, because Ladybug reports it like a temporary read error.
+      covers permission, lock, vector, relational and shared-store errors (both pass, 2026-12-25). A truncated
+      file is not treated as corrupt, because Ladybug reports it like a temporary read error.
 - [x] Two stacks on one computer do not share containers, volumes, keys or settings, and a git worktree
       cannot start the default stack.
-      **Evidence:** the `fr0036` stack ran next to the existing `cognee-team` stack, whose containers, volumes and state
-      folder were unchanged after `reset`. `up` without `--env-name` was refused in the worktree. Unit
-      tests are in
-      [`test_cognee_team_checks.py`](../../cognee/tests/unit/deploy/test_cognee_team_checks.py) and
-      [`test_team_deployment.py`](../../cognee/tests/unit/deploy/test_team_deployment.py).
+      **Evidence:** [`cognee_team.py`](../../distributed/deploy/team/cognee_team.py#L86) (`Stack`, line 86;
+      `assert_worktree_uses_its_own_stack`, line 117; `assert_no_host_databases`, line 125);
+      [`test_cognee_team_checks.py`](../../cognee/tests/unit/deploy/test_cognee_team_checks.py#L654)
+      (lines 654, 715, 729, 768, 781). 2026-12-24, the `fr0036` stack ran next to the existing `cognee-team`
+      stack, whose containers, volumes and state folder were unchanged after `reset`; `up` without
+      `--env-name` was refused in the worktree. 2026-12-25, two further stacks started from a worktree ran
+      beside `cognee-team`, which stayed healthy after each was reset.
 - [x] The atomicity comments in `add_data_points.py` match what the Ladybug adapter does.
+      **Evidence:** [`add_data_points.py`](../../cognee/tasks/storage/add_data_points.py#L252) (lines 210 and
+      252) says rows are written first and refs attached after;
+      [`adapter.py`](../../cognee/infrastructure/databases/graph/ladybug/adapter.py#L1409-L1423) does that
+      for nodes (lines 1409-1423) and edges (lines 2551-2563).
 - [x] Existing Ladybug provenance, delete, rollback and storage tests pass.
-      **Evidence:** 2026-12-24, on macOS: graph integration tests 122 passed, 85 skipped; database unit
-      tests 1,041 passed; graph, data and storage unit tests 393 passed; launcher and delete tests 266
-      passed. Tests that need the `neo4j` or `asyncpg` package did not run on this computer.
+      **Evidence:** 2026-12-25, on macOS: graph integration and corrupt-delete tests 126 passed, 85 skipped,
+      6 xpassed; database unit tests 1,097 passed, 158 skipped, 3 expected failures; graph, data and storage
+      unit tests 393 passed, 4 skipped; deployment and resilient-delete tests 263 passed. The two test files
+      that need `neo4j` were left out, because the package is not installed on this computer.
 
 ---
 
