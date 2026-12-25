@@ -27,6 +27,57 @@ def test_parse_judge_output_variants():
     assert llm_judge.parse_judge_output("no idea")["label"] is None
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        json.dumps({"reason": "The answer is not correct.", "label": "WRNG"}),
+        json.dumps({"reason": "The answer is incorrect.", "label": "WRNG"}),
+        json.dumps({"reason": "It is wrong and not correct.", "label": "WRNG"}),
+        json.dumps({"reason": "It is not correct and wrong.", "label": "WRNG"}),
+        '```json\n{"reason": "The answer is not correct.", "label": "WRNG"}\n```',
+        json.dumps({"reason": "The answer is not correct."}),
+        json.dumps({"reason": "The answer is not correct.", "label": None}),
+        json.dumps({"reason": "The answer is correct.", "label": ""}),
+        json.dumps({"reason": "The answer is correct.", "label": True}),
+        json.dumps({"reason": "The answer is correct.", "label": ["CORRECT"]}),
+    ],
+)
+def test_parse_judge_output_rejects_invalid_json_labels(raw):
+    parsed = llm_judge.parse_judge_output(raw)
+    assert parsed["label"] is None
+    assert parsed["reason"].startswith("unparseable judge output:")
+
+
+def test_parse_judge_output_accepts_whitespace_and_case_variants():
+    assert llm_judge.parse_judge_output('{"label": " Correct ", "reason": "  ok  "}') == {
+        "label": "CORRECT",
+        "reason": "ok",
+    }
+    assert llm_judge.parse_judge_output('{"label": " wrong ", "reason": "mismatch"}') == {
+        "label": "WRONG",
+        "reason": "mismatch",
+    }
+    assert llm_judge.parse_judge_output("CORRECT")["label"] == "CORRECT"
+
+
+def test_judge_metric_leaves_invalid_json_label_unscored(monkeypatch):
+    async def fake_call_judge(prompt, *, model=None):
+        return json.dumps({"reason": "The answer is not correct.", "label": "WRNG"})
+
+    monkeypatch.setattr(llm_judge, "call_judge", fake_call_judge)
+    metric = llm_judge.LocomoLLMJudgeMetric(model="openai/gpt-5.1")
+    test_case = SimpleNamespace(
+        input="What hobby did she mention?",
+        expected_output="Not mentioned in the conversation",
+        actual_output="Reading",
+        additional_metadata={"question_type": "adversarial"},
+    )
+    score = asyncio.run(metric.a_measure(test_case))
+    assert score is None
+    assert metric.score is None
+    assert "None: unparseable judge output:" in metric.reason
+
+
 def test_render_judge_prompt_adversarial_mentions_distractor():
     prompt = llm_judge.render_judge_prompt(
         question="What did Melanie realize?",
