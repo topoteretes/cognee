@@ -8,6 +8,9 @@ secure local deployment.
 is the canonical guide. It runs the API headless in Docker and connects MCP clients to it. The Web
 UI starts with the stack by default (`up --no-ui` skips it) and is not needed to set up or verify the service.
 
+**New Mac:** follow the checklist in
+[docs/guides-this-custom-fork/cognee-team-new-laptop-setup.md](docs/guides-this-custom-fork/cognee-team-new-laptop-setup.md).
+
 **Build and start sequence** (in order; the guide has details for each step):
 
 1. Prerequisites: Docker Desktop running, `uv` with Python 3.10 to 3.13, `gitleaks` on `PATH`.
@@ -19,7 +22,7 @@ UI starts with the stack by default (`up --no-ui` skips it) and is not needed to
 5. Start both with
    `uv run --with keyring distributed/deploy/team/cognee_team.py up --image cognee-team:dev --source <folder>`
 6. Mint the first API key and verify (guide steps 5 and 6), including
-   `docker exec cognee-team python -c "import unstructured, docx, pptx, openpyxl"`.
+   `docker exec cognee-team python -c "import docling, docx, pptx, openpyxl"`.
 7. Connect MCP clients (guide step 7).
 
 From a git worktree, give the stack its own name (`--env-name`); see
@@ -41,7 +44,7 @@ open.
 
 | Area | Status | Notes |
 | ---- | ------ | ----- |
-| macOS team service (Docker, headless API + MCP) | Documented | Docker was not available when this documentation was reconciled, so Compose rendering and the live stack were not re-run. |
+| macOS team service (Docker, headless API + MCP) | Start verified | On 2026-12-25 the image build, `up`, key mint and `check` ran on one Mac. Ingest, MCP and a setup on a new computer were not run. |
 | Windows team service | Documented, unverified | PowerShell steps only. No Windows host has run them. |
 | Windows MCP launcher | Documented, unverified | Implemented as a child process with inherited stdio. FR-0015 stays draft until a Windows run confirms the client session and that no `cognee-mcp` process is left behind. |
 | Web UI (on by default, `--no-ui` skips it, `http://127.0.0.1:3000/local-login`) | Default since 2026-11-30, live start unverified | Launcher path covered by unit tests; the fork UI image has not been re-run live since the default changed. |

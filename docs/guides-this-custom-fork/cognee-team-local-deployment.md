@@ -3,7 +3,8 @@
 
 This is the canonical setup guide for the shared local cognee service on clones of this fork. It
 is headless first: you build one image, start the API in Docker, mint an API key, and connect MCP
-clients. The web UI starts with the stack by default (demos and administration; see
+clients. Setting up a new Mac? Follow the short checklist in
+[cognee-team-new-laptop-setup.md](cognee-team-new-laptop-setup.md). The web UI starts with the stack by default (demos and administration; see
 [Web UI](#optional-web-ui)) and is not needed for setup or verification (`up --no-ui` skips it).
 
 Upstream installation material (the root `README.md`, `docs/minimal-docker-compose.md`,
@@ -22,7 +23,7 @@ restricted to mounted source windows and keyring-backed credentials.
 | macOS service, ingest and MCP flow                        | Documented below. Compose and live-stack checks were not run in the work order that rewrote this guide (no Docker available); the unit tests cover the helper.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Windows service                                           | Documented, unverified. No Windows host has run these steps.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Windows MCP launcher                                      | Implemented, unverified. The launcher runs `cognee-mcp` as a child process on Windows; whether the child exits with the client, or leaves an orphan, is not tested.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| First-run API key bootstrap                               | Verified against the router code only. It has not been executed against a running stack.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| First-run API key bootstrap | Run on macOS on 2026-12-25 against a running stack (`up --skip-check`, mint, `check`). Not run on Windows. |
 | Web UI                                                    | On by default since 2026-11-30 (human decision); `up --no-ui` skips it. The default-on launcher path is covered by unit tests; a live start of the fork UI image has not been re-run since.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Strict ingest of uploads and orphan datasets (FR-0019)    | Implemented (FR-0019). Upload filename denial and pre-dataset preflight are covered by unit and integration tests. The manual check against a rebuilt Docker image was run on 2026-11-14 and passed; the procedure and evidence are in the work order. Cleanup of datasets left empty by earlier refused requests is out of scope.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Upstream changes in the deployed image (FR-0018, FR-0029) | **Deployed.** Upstream release `v1.6.11` was merged into `main` on 2026-12-02 (PRs #19 and #20, merge commits; 38 conflicts resolved). The stack runs `cognee-team:sync-v1.6.11` (built from the sync branch, `e614d9bfb486`): the migrations ran, `sync_baseline.py --compare` was `IDENTICAL` to the pre-sync baseline, a `CHUNKS` search on `cloudreach-IR-contracts` returned hits, and the `sync_canary` ingest (10 items, sequential mode) completed. It carries upstream's security fixes and the COG-6773 edge-write fix. The `fr0026-clean-sample` N=16 benchmark passed on 2026-12-03 (about 880 s against the 1,057 s earlier run; see the vector-store maintenance section). Rollback needs the `pre-sync` backup plus image `cognee-team:pre-sync`. See [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md). |
@@ -78,28 +79,25 @@ pin a digest (`--image <name>@sha256:<digest>`) so the image cannot change under
 
 Without optional extras the image reads only text, code, `.md`, `.csv`, `.json`, `.pdf` (plain
 text extraction, no layout or table awareness), images and audio/video. Uploading a `.docx`,
-`.pptx` or `.xlsx` then fails with `No loader found for file ... (extension '.docx')`. The fork
-decision ([ADR-0002](../adr/0002-adr-use-docs-extra-for-document-ingestion.md)) is to install the
-`docs` extra (the `unstructured` library), which also upgrades PDF extraction to be layout and
-table aware. Do **not** use `docling-full`: it pulls in torch and several GB of dependencies.
+`.pptx` or `.xlsx` then fails with `No loader found for file ... (extension '.docx')`. Build with
+the `docs` extra to add them.
 
-The error message suggests `cognee[docling]` or `cognee[unstructured]`. Ignore it for this fork:
-there is no `unstructured` extra, and the extra to use is `docs`.
+Since the upstream sync of 2026-12-10 (SDK-1155), `docs` installs **docling** in its slim profile
+(`docling-slim`, no torch). It replaced `unstructured`, so
+[ADR-0002](../adr/0002-adr-use-docs-extra-for-document-ingestion.md) still names the old library.
+Do **not** add `docling-full`: it pulls in torch and several GB of dependencies.
 
 The `docs` extra is set at image build time with the `COGNEE_EXTRAS` build argument (a
 space-separated list of extras; the Dockerfile applies it to both `uv sync` steps). `uv.lock`
 already resolves it, so no lockfile change is needed.
 
-| Format                             | Extensions                                    | With `docs` only          | Notes                                                                                                                                                                                                 |
-| ---------------------------------- | --------------------------------------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Word                               | `.docx`                                     | Supported                   |                                                                                                                                                                                                       |
-| PowerPoint                         | `.pptx`                                     | Supported                   | Slide and note text; charts, SmartArt and pictures are not interpreted.                                                                                                                               |
-| Excel                              | `.xlsx`                                     | Supported                   | Sheet text and tables; formulas are not calculated.                                                                                                                                                   |
-| OpenDocument, RTF, HTML, EML, EPUB | `.odt .ods .odp .rtf .html .htm .eml .epub` | Supported                   |                                                                                                                                                                                                       |
-| Legacy Office                      | `.doc`, `.ppt`, `.xls`                  | Not supported by this image | `unstructured` converts `.doc` and `.ppt` through LibreOffice (`soffice`), which the image does not contain. Re-save as `.docx`/`.pptx`/`.xlsx` before ingesting. `.xls` is untested. |
-| Outlook                            | `.msg`                                      | Not supported               | Needs `unstructured`'s `msg` option, which the fork's `docs` extra does not include. Save as `.eml`.                                                                                          |
-| Visio                              | `.vsdx`, `.vsd`                           | Not supported               | No loader exists. Export the diagram to PDF or Markdown and keep the Visio source out of ingestion (ADR-0002, decision 2 and 3).                                                                      |
-| Audio/video                        | `.mp3 .mp4 ...`                             | Not resolved by `docs`    | Transcription uses the OpenAI endpoint; see ADR-0002, decision 4.                                                                                                                                     |
+| Format | Extensions | With `docs` | Notes |
+| --- | --- | --- | --- |
+| Word, PowerPoint, Excel | `.docx .pptx .xlsx` | Supported | Sample files, including a two-sheet workbook, converted in a built image on 2026-12-25. |
+| OpenDocument, RTF, HTML, email, EPUB | `.odt .ods .odp .rtf .html .htm .eml .msg .epub` | Listed by the loader | Not tested with sample files. |
+| Legacy Office | `.doc .ppt .xls` | Not supported by this image | docling converts them through LibreOffice, which the image does not contain. Re-save as `.docx`, `.pptx` or `.xlsx`. |
+| Visio | `.vsdx .vsd` | Not supported | No loader exists. Export the diagram to PDF or Markdown (ADR-0002, decisions 2 and 3). |
+| Audio/video | `.mp3 .mp4 ...` | Not changed by `docs` | Transcription uses the OpenAI endpoint; see ADR-0002, decision 4. |
 
 Known limits: office files are converted to plain text in the API request path, so a very large
 deck or workbook can slow other requests while it converts. The fork UI file pickers list only
@@ -117,8 +115,8 @@ are injected into Compose at runtime and are never written to a file.
 | `COGNEE_DEFAULT_USER_PASSWORD`                                                                                         | Password of the default (owner) user                                      | `up` generates it if absent, or you seed it                                        |
 | `COGNEE_API_KEY_HASH_SALT`                                                                                             | Salt for hashed API keys                                                  | `up` generates it if absent, or you seed it                                        |
 | `FASTAPI_USERS_JWT_SECRET`, `FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET`, `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET` | Stable session-signing secrets                                            | `up` generates each if absent                                                      |
-| `COGNEE_WRITE_API_KEY`                                                                                                 | Owner API key. `scripts/cognee_ingest.py` reads it.                     | First-run bootstrap                                                                  |
-| `COGNEE_API_KEY`                                                                                                       | API key for the MCP launcher, and the key `cognee_team.py check` sends. | First-run bootstrap (an owner key at first; replace it with a reader key, see below) |
+| `COGNEE_WRITE_API_KEY` | Owner API key. `scripts/cognee_ingest.py` and `cognee_team.py check` read it. | First-run bootstrap |
+| `COGNEE_API_KEY` | API key for the MCP launcher. `check` uses it only when `COGNEE_WRITE_API_KEY` is absent. | First-run bootstrap (an owner key at first; replace it with a reader key, see below) |
 
 You cannot seed the two API keys before the service exists: the service stores only hashed keys
 and mints them itself, so the first key has to come from the running API (the bootstrap below).
@@ -157,7 +155,7 @@ Every macOS `up` in this guide uses the approved command below: unset the five
 per-run compaction overrides so the Compose defaults apply, take `COGNEE_API_KEY`
 from the macOS Keychain, run sequential cognify with 16 chunks per batch, pin the
 4 GiB Kuzu buffer pool, and pass `--image cognee-team:dev`
-and `--timeout-seconds 600` with all three approved sources. The only additions
+and `--timeout-seconds 600` with all three approved sources (the folders shown are one laptop's; use your own). The only additions
 ever made are context-specific: `--skip-check` on the first run (before the first
 key is minted), `COGNEE_STEP_TIMING=true`, or `LLM_PROVIDER`/`LLM_MODEL`/`LLM_API_KEY`
 exported in the same shell. Windows snippets use the PowerShell equivalent of the
@@ -404,13 +402,13 @@ uv run --with keyring python -c "import keyring; print('X-Api-Key: ' + keyring.g
 `/health` returns `"health":"healthy"`. The last command sends the key from a pipe, so it never
 appears in your shell history or a process list. A fresh service lists no datasets.
 
-Confirm the office loaders are in the running image (all four must print `True`):
+Confirm the office loaders are in the running image (it must print `office loaders ok`):
 
 ```bash
-docker exec cognee-team python -c "import importlib.util as u; print({m: bool(u.find_spec(m)) for m in ['unstructured','docx','pptx','openpyxl']})"
+docker exec cognee-team python -c "import docling, docx, pptx, openpyxl; print('office loaders ok')"
 ```
 
-If any prints `False`, the image was built without `COGNEE_EXTRAS=docs`; rebuild (step 1) and run
+If it fails with `ModuleNotFoundError`, the image was built without `COGNEE_EXTRAS=docs`; rebuild (step 1) and run
 `up` again. Then upload a `.docx`, a `.pptx` and a multi-sheet `.xlsx` and check that each
 finishes processing and returns text in `recall`. This check has not been run on a rebuilt image
 yet.
@@ -443,8 +441,17 @@ uv run --with keyring distributed/deploy/team/cognee_team.py up \
   --source ~/Documents/Documents/atos-documents \
   --source ~/Documents/Documents/docs-and-guides \
   --source ~/Documents/GIT-HOME
+```
 
+Check the running stack (prints nothing when everything passes):
+
+```bash
 uv run --with keyring distributed/deploy/team/cognee_team.py check
+```
+
+Stop it (the data is kept):
+
+```bash
 uv run --with keyring distributed/deploy/team/cognee_team.py down
 ```
 
@@ -886,9 +893,9 @@ datasets.
    with the reader's credentials and store the result in `COGNEE_API_KEY` only.
 4. Keep the owner key in `COGNEE_WRITE_API_KEY`, which `scripts/cognee_ingest.py` reads.
 
-`cognee_team.py check` reads `COGNEE_API_KEY` and calls `/api/v1/settings` with it. This guide has
-not verified that a reader key is accepted by that endpoint. If `check` fails after you switch
-`COGNEE_API_KEY` to a reader key, that is the first thing to look at.
+`cognee_team.py check` calls the superuser-only `/api/v1/settings`, so it sends
+`COGNEE_WRITE_API_KEY` first and falls back to `COGNEE_API_KEY` only when that item is absent.
+Replacing `COGNEE_API_KEY` with a reader key therefore does not break `check`.
 
 `cognee-mcp` sends dataset IDs, not names, so shared datasets resolve for the reader. An
 unscoped `recall` searches every dataset the key can read. If two readable datasets share a
@@ -1643,8 +1650,8 @@ rm -r ~/.cognee/fr0040
 
 ## Set Up on Another Computer
 
-A clone holds no databases, settings or secrets, so a second laptop starts from the first-run
-steps for its OS. Nothing is shared between computers. Keep the clone and its worktrees out of a
+On a new Mac, follow [cognee-team-new-laptop-setup.md](cognee-team-new-laptop-setup.md). A clone
+holds no databases, settings or secrets, so a second laptop starts from the first-run steps for its OS. Nothing is shared between computers. Keep the clone and its worktrees out of a
 folder that iCloud, OneDrive or Dropbox syncs (on macOS that is often `~/Documents`): the sync
 client creates duplicate files such as `config 2.py` inside the repository.
 
@@ -1653,14 +1660,32 @@ client creates duplicate files such as `config 2.py` inside the repository.
 Older versions kept the databases in `~/.cognee/team-local/`. They are not imported. `up` stops
 while they exist, so nobody starts an empty stack by accident. To switch:
 
-1. Stop the old containers, which belong to the Compose project `team`:
-   `docker compose -p team down`.
-2. **Delete the old databases, or move them if you need them:** the folders `system` and `data` in
-   `~/.cognee/team-local/`.
-3. Copy `~/.cognee/team-local/gitleaks.ignore` to `~/.cognee/team/` if you reviewed findings.
-4. Remove `distributed/deploy/team/.env` from the checkout. It is no longer read.
-5. Run `up --skip-check`, mint a new API key (step 5), and ingest again. The keyring service is
-   still `cognee-team`, so your password does not change.
+1. Make sure no ingest or folder sync is running.
+2. Update the clone and build the image while the old stack still runs:
+
+   ```bash
+   git pull --ff-only origin main
+   docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .
+   ```
+
+3. Stop the old containers, which belong to the Compose project `team`, and set the old state
+   folder aside. This keeps the data; delete the renamed folder later if you do not need it.
+
+   ```bash
+   (cd ~ && docker compose -p team down)
+   mv ~/.cognee/team-local ~/.cognee/team-local-pre-fr0036
+   ```
+
+4. If you reviewed secret-scan findings, carry them over:
+
+   ```bash
+   mkdir -p ~/.cognee/team
+   cp -p ~/.cognee/team-local-pre-fr0036/gitleaks.ignore ~/.cognee/team/
+   ```
+
+5. Run `up --skip-check` with your own source folders, mint a new API key (step 5), run `check`,
+   and ingest again. The keyring service is still `cognee-team`, so your password does not change.
+   `distributed/deploy/team/.env` in an older checkout is no longer read and can be removed.
 
 ## Model Cache
 
@@ -1819,7 +1844,9 @@ leaves the variable unset in the UI container, so the UI always uses your own lo
   already-indexed chunks are reused, no re-upload needed. `cognee_team.py
   check` probes the same import.
 - `check` fails with missing API key: run the first-run bootstrap for your OS (step 5), which
-  stores `COGNEE_API_KEY`. `check` reads `COGNEE_API_KEY`, not `COGNEE_WRITE_API_KEY`.
+  stores `COGNEE_WRITE_API_KEY` and `COGNEE_API_KEY`.
+- `check` fails with `Settings endpoint returned HTTP 401`: the stored key is not in this
+  stack's database (no key minted yet, or a key from earlier volumes). Run step 5 again.
 - Login in the bootstrap returns `LOGIN_BAD_CREDENTIALS` (HTTP 400): the keyring password does
   not match the default user's stored password. The service only sets that password once, so
   existing volumes keep the old one. Use the earlier password, or `reset` the stack.
