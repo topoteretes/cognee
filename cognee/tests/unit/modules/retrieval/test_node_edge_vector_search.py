@@ -483,3 +483,40 @@ async def test_missing_collections_are_not_searched(batch):
 
     mock_vector_engine.existing_collections.assert_awaited_once_with(collections)
     assert searched == ["Entity_name"]
+
+
+@pytest.mark.asyncio
+async def test_batch_missing_collection_lists_are_not_aliased():
+    """Each query's empty result list is its own object: appending to one must
+    not leak into another's (regression for ``[[]] * n`` sharing one list)."""
+    mock_vector_engine = AsyncMock()
+    mock_vector_engine.existing_collections = AsyncMock(return_value=[])
+
+    vector_search = NodeEdgeVectorSearch(vector_engine=mock_vector_engine)
+    await vector_search.embed_and_retrieve_distances(
+        query_batch=["q1", "q2"], collections=["Missing_a", "Missing_b"]
+    )
+
+    per_query = vector_search.node_distances["Missing_a"]
+    assert len(per_query) == 2
+    per_query[0].append(MockScoredResult("leak", 0.1))
+    assert per_query[1] == []
+    assert vector_search.node_distances["Missing_b"] == [[], []]
+
+
+@pytest.mark.asyncio
+async def test_batch_collection_not_found_lists_are_not_aliased():
+    """Same aliasing guard on the ``CollectionNotFoundError`` path of a batch
+    search: one query's list mutating must leave the others untouched."""
+    mock_vector_engine = vector_engine_mock()
+    mock_vector_engine.batch_search = AsyncMock(side_effect=CollectionNotFoundError("gone"))
+
+    vector_search = NodeEdgeVectorSearch(vector_engine=mock_vector_engine)
+    await vector_search.embed_and_retrieve_distances(
+        query_batch=["q1", "q2"], collections=["Gone"]
+    )
+
+    per_query = vector_search.node_distances["Gone"]
+    assert len(per_query) == 2
+    per_query[0].append(MockScoredResult("leak", 0.1))
+    assert per_query[1] == []
