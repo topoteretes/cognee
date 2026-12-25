@@ -20,6 +20,7 @@ from cognee.modules.pipelines.models.PipelineRunInfo import (
     PipelineRunCompleted,
     PipelineRunErrored,
 )
+from cognee.tasks.ingestion.data_item import DataItem
 
 update_module = sys.modules["cognee.api.v1.update.update"]
 data_methods_module = sys.modules["cognee.modules.data.methods"]
@@ -106,11 +107,13 @@ class _Stack:
 async def _update(stack, data_id, dataset_id, **kwargs):
     with stack:
         return await update_module.update(
-            data_id=data_id,
-            data="new content",
-            dataset_id=dataset_id,
-            user=SimpleNamespace(id=uuid4()),
-            **kwargs,
+            **{
+                "data_id": data_id,
+                "data": "new content",
+                "dataset_id": dataset_id,
+                "user": SimpleNamespace(id=uuid4()),
+                **kwargs,
+            }
         )
 
 
@@ -144,7 +147,10 @@ async def test_engine_refusal_becomes_a_full_rebuild_with_its_reason():
     ("kwargs", "reason"),
     [
         ({"chunk_level_diff": False}, RefusalReason.DISABLED),
-        ({"node_set": ["group"]}, RefusalReason.UNSUPPORTED_METADATA),
+        (
+            {"data": DataItem(data="new content", label="renamed")},
+            RefusalReason.UNSUPPORTED_METADATA,
+        ),
         ({"custom_prompt": "be brief"}, RefusalReason.CUSTOM_EXTRACTION_CONFIG),
         ({"graph_model": type("Custom", (), {})}, RefusalReason.CUSTOM_EXTRACTION_CONFIG),
         ({"vector_db_config": {"vector_db_provider": "x"}}, RefusalReason.PER_CALL_DB_CONFIG),

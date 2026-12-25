@@ -189,7 +189,7 @@ def _source_uri_from_input(data_item: Any) -> str | None:
     return None
 
 
-def _union_node_sets(
+def union_node_sets(
     call_node_set: list[str] | None, item_node_set: list[str] | None
 ) -> list[str] | None:
     """Combine the call-level node_set with a DataItem's own node_set.
@@ -447,7 +447,7 @@ async def ingest_data(
                 if data_item.importance_weight is not None:
                     item_importance_weight = data_item.importance_weight
 
-            effective_node_set = _union_node_sets(node_set, item_node_set)
+            effective_node_set = union_node_sets(node_set, item_node_set)
 
             # Retrieve cached intermediate results from pre-loop to avoid re-processing
             cached = precomputed_items.get(id(data_item), {})
