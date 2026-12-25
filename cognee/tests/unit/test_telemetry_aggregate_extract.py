@@ -670,7 +670,14 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
         self.assertEqual(row["endpoint"], "GET /api/v1/datasets/{id}/graph")
 
     def test_path_like_models_are_redacted_and_rejected_by_the_guard(self):
-        for model in ("/Users/alice/models/x.gguf", "C:\\Users\\alice\\x.gguf", "/home/alice/m"):
+        for model in (
+            "/Users/alice/models/x.gguf",
+            "C:\\Users\\alice\\x.gguf",
+            "/home/alice/m",
+            "/run/cognee.sock/api/v1/health",
+            "/var/run/cognee.sock/api/v1/health",
+            "/tmp/cognee.sock/api/v1/health",
+        ):
             with self.subTest(model=model):
                 self.connection.execute("DELETE FROM analytics.main.pipeline_events")
                 self._insert(model=model)
