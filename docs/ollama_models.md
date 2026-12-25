@@ -36,6 +36,8 @@ Use these environment variables for local or self-hosted models. Copy them into 
    - **`litellm_native` (default):** `LLM_ENDPOINT=http://localhost:11434` — LiteLLM appends Ollama's native paths; a `/v1` suffix returns 404.
    - **`instructor`:** `LLM_ENDPOINT=http://localhost:11434/v1` and `STRUCTURED_OUTPUT_FRAMEWORK=instructor` (needs the `instructor` extra: `pip install "cognee[instructor]"`).
 
+On the first run Cognee sends the LLM one small request to check the connection. For a local server (`LLM_PROVIDER=ollama` or `llama_cpp`, or an `lm_studio/` model) it waits up to 5 minutes for the answer, because the server may load the model first. A server that is not running or a model that is not pulled is reported at once, with the server's own error.
+
 A full runnable script is in [`examples/guides/local_ollama_example.py`](../examples/guides/local_ollama_example.py) (that example uses the OpenAI-compatible `/v1` endpoint — pair it with `STRUCTURED_OUTPUT_FRAMEWORK=instructor`, or change the endpoint to the bare host for the default `litellm_native` framework).
 
 ### vLLM or other OpenAI-compatible servers
