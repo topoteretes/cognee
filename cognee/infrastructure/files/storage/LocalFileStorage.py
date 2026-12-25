@@ -4,7 +4,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import BinaryIO
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .FileBufferedReader import FileBufferedReader
 from .storage import Storage
@@ -17,9 +17,11 @@ def get_parsed_path(file_path: str) -> str:
 
         # Handle file:// URLs specially
         if parsed_url.scheme == "file":
-            # Convert the path component to a proper file path
+            # Convert the path component to a proper file path (decode percent-encoding
+            # produced by Path.as_uri() for spaces, Unicode, '#', '%', etc.)
+            decoded_path = unquote(parsed_url.path)
             if os.name == "nt":  # Windows
-                parsed_path = parsed_url.path
+                parsed_path = decoded_path
                 # Handle drive letter in netloc (from malformed file://D:/path URLs)
                 if (
                     parsed_url.netloc
@@ -38,7 +40,7 @@ def get_parsed_path(file_path: str) -> str:
                     # This is a UNC path like ///server/share, convert to //server/share
                     parsed_path = parsed_path[1:]
             else:  # Unix-like systems
-                parsed_path = parsed_url.path
+                parsed_path = decoded_path
         else:
             # For non-file URLs, use the path as-is
             parsed_path = parsed_url.path
