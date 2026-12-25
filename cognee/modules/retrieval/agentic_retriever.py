@@ -51,34 +51,47 @@ class ToolCall(BaseModel):
         ),
     )
 
+    @staticmethod
+    def _parse_arguments_object(raw: Any, field_name: str) -> tuple[str, dict[str, Any]]:
+        if raw is None:
+            return "{}", {}
+        if isinstance(raw, dict):
+            return json.dumps(raw), raw
+        if isinstance(raw, str):
+            if not raw.strip():
+                return "{}", {}
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{field_name} must be valid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{field_name} must decode to a JSON object.")
+            return raw, parsed
+        raise ValueError(f"ToolCall.{field_name} must be a dict or JSON object string.")
+
     @model_validator(mode="before")
     @classmethod
     def _coerce_legacy_arguments(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "arguments_json" not in data and "arguments" in data:
-            data = dict(data)
-            raw_args = data.pop("arguments")
-            if raw_args is None:
-                data["arguments_json"] = "{}"
-            elif isinstance(raw_args, str):
-                data["arguments_json"] = raw_args
-            elif isinstance(raw_args, dict):
-                data["arguments_json"] = json.dumps(raw_args)
-            else:
-                raise ValueError("ToolCall.arguments must be a dict or JSON object string.")
+        if not isinstance(data, dict) or "arguments" not in data:
+            return data
+        data = dict(data)
+        raw_legacy = data.pop("arguments")
+        legacy_json, legacy_parsed = cls._parse_arguments_object(raw_legacy, "arguments")
+        if "arguments_json" not in data or data["arguments_json"] is None:
+            data["arguments_json"] = legacy_json
+            return data
+        _, json_parsed = cls._parse_arguments_object(data["arguments_json"], "arguments_json")
+        if legacy_parsed != json_parsed:
+            raise ValueError(
+                "Conflicting values provided for 'arguments_json' and legacy 'arguments'."
+            )
         return data
 
     @field_validator("arguments_json")
     @classmethod
     def _validate_arguments_json(cls, value: str) -> str:
-        if not value or not value.strip():
-            return "{}"
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"arguments_json must be valid JSON: {exc}") from exc
-        if not isinstance(parsed, dict):
-            raise ValueError("arguments_json must decode to a JSON object.")
-        return value
+        normalized, _ = cls._parse_arguments_object(value, "arguments_json")
+        return normalized
 
     @property
     def arguments(self) -> dict[str, Any]:

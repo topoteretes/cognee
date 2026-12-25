@@ -86,6 +86,36 @@ def test_tool_call_rejects_invalid_or_non_object_arguments_json(bad_json):
         ToolCall(tool_name="memory_search", arguments_json=bad_json)
 
 
+def test_tool_call_dual_keys_accepts_matching_and_rejects_conflicting():
+    matching = ToolCall(
+        tool_name="memory_search",
+        arguments_json='{"query": "same", "top_k": 3}',
+        arguments={"top_k": 3, "query": "same"},
+    )
+    assert matching.arguments == {"query": "same", "top_k": 3}
+
+    from_none_json = ToolCall(
+        tool_name="memory_search",
+        arguments_json=None,
+        arguments={"query": "fallback"},
+    )
+    assert from_none_json.arguments == {"query": "fallback"}
+
+    with pytest.raises(ValidationError, match="Conflicting values"):
+        ToolCall(
+            tool_name="memory_search",
+            arguments_json='{"query": "new"}',
+            arguments={"query": "old"},
+        )
+
+    with pytest.raises(ValidationError, match="Conflicting values"):
+        ToolCall(
+            tool_name="memory_search",
+            arguments_json="{}",
+            arguments={"query": "old"},
+        )
+
+
 @pytest.mark.asyncio
 async def test_run_tool_loop_passes_decoded_arguments_to_execute_tool_and_trace():
     retriever = AgenticRetriever(user=SimpleNamespace(id=None), dataset_id=uuid4())
