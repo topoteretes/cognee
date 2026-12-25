@@ -1,10 +1,9 @@
 services:
   cognee:
-    container_name: cognee-team
+    # cognee_team.py sets COGNEE_INSTANCE to cognee-<env-name>, which is also the project name.
+    container_name: ${COGNEE_INSTANCE:?Start the stack with cognee_team.py}
     restart: unless-stopped
     image: ${COGNEE_IMAGE:?Set COGNEE_IMAGE to a built image tag or pinned digest; see docs/guides-this-custom-fork/cognee-team-local-deployment.md}
-    env_file:
-      - ./.env
     environment:
       DEBUG: ${DEBUG:-false}
       DEBUG_PORT: ${DEBUG_PORT:-5678}
@@ -94,20 +93,24 @@ services:
       LLM_ENDPOINT:
       LLM_API_KEY:
     volumes:
-      - ${COGNEE_SYSTEM_DIR}:/cognee-storage/system
-      - ${COGNEE_DATA_DIR}:/cognee-storage/data
+      # Databases live on Docker volumes, never on a host folder: Docker Desktop shares host
+      # folders over virtiofs, where Ladybug checkpoints fail (FR-0036, ADR-0005).
+      - system:/cognee-storage/system
+      - data:/cognee-storage/data
       - ${COGNEE_HOME_DIR}:/app/.cognee
       - ${COGNEE_CACHE_DIR:-cognee_cache}:/app/.cache
       - ${COGNEE_SOURCE_1:-cognee_src_empty_1}:/sources/1:ro
       - ${COGNEE_SOURCE_2:-cognee_src_empty_2}:/sources/2:ro
       - ${COGNEE_SOURCE_3:-cognee_src_empty_3}:/sources/3:ro
-      - ./global.cogneeignore:/app/.cognee/.cogneeignore:ro
+      - ${COGNEE_STATE_DIR}/global.cogneeignore:/app/.cognee/.cogneeignore:ro
       # Reviewed gitleaks fingerprints: read-only for the container (FR-0032 D2).
       - ${COGNEE_STATE_DIR}:/state:ro
     ports:
       - 127.0.0.1:${HTTP_PORT:-8000}:${HTTP_PORT:-8000}
       - 127.0.0.1:${DEBUG_PORT:-5678}:${DEBUG_PORT:-5678}
-      - 127.0.0.1:3000:3000 # the UI shares this container's network; published here
+      # The UI shares this container's network, so its port is published here. `--no-ui` sets the
+      # variable to empty, which publishes it on a free host port instead.
+      - 127.0.0.1:${COGNEE_UI_HOST_PORT-3000}:3000
     healthcheck:
       test:
         [
@@ -122,7 +125,7 @@ services:
       start_period: 20s
 
   frontend:
-    container_name: cognee-team-frontend
+    container_name: ${COGNEE_INSTANCE}-frontend
     restart: unless-stopped
     image: cognee/cognee-ui:${COGNEE_UI_TAG:-fork}
     profiles: [ui]
@@ -138,6 +141,8 @@ services:
       ALLOWED_HOSTS: "localhost,127.0.0.1,[::1],cognee"
 
 volumes:
+  system:
+  data:
   cognee_cache:
   cognee_src_empty_1:
   cognee_src_empty_2:

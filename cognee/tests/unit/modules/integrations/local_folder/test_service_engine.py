@@ -4,6 +4,7 @@ Covers the FR-0032 P1 acceptance fixture: adopt, preview the A-E drift,
 apply it with pinned adds, and confirm a quiet re-apply does nothing.
 """
 
+import sys
 from types import SimpleNamespace
 from uuid import UUID, uuid4, uuid5
 
@@ -386,6 +387,7 @@ async def test_restore_cogneeignore_after_delete(db, world):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="chmod cannot make a folder read-only")
 async def test_restore_on_readonly_root_blocks_with_single_remediation(db, world):
     """FR-0033 remediation: ro mount → blocked (422-shaped), one Fix, host guidance absent
     without slot config but never a raw 500/OSError."""

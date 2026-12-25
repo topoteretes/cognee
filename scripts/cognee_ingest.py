@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import ast
 import http.client
+import importlib.util
 import json
 import os
 import re
@@ -12,9 +13,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from datetime import date
 from fnmatch import fnmatch
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
@@ -22,12 +25,10 @@ from urllib.request import Request, urlopen
 import keyring
 from keyring import errors as keyring_errors
 
-KEYRING_SERVICE = "cognee-team"
 KEY_WRITE_API_KEY = "COGNEE_WRITE_API_KEY"
 
 TEAM_DIR = Path(__file__).resolve().parents[1] / "distributed" / "deploy" / "team"
 TEAM_SCRIPT = TEAM_DIR / "cognee_team.py"
-TEAM_ENV_FILE = TEAM_DIR / ".env"
 GLOBAL_IGNORE_FILE = TEAM_DIR / "global.cogneeignore"
 INGEST_IGNORE_SOURCE = (
     Path(__file__).resolve().parents[1] / "cognee" / "tasks" / "ingestion" / "ignore.py"
@@ -46,18 +47,28 @@ class IngestError(RuntimeError):
     """Raised when secure ingestion preflight fails."""
 
 
-def parse_env_file(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    if not path.exists():
-        return values
+def _load_module(name: str, path: Path) -> types.ModuleType:
+    """Load a repository file by path, so this script never imports the cognee package."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise IngestError(f"Cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses look their module up here
+    spec.loader.exec_module(module)
+    return module
 
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        values[key.strip()] = value.strip()
-    return values
+
+_team = _load_module("cognee_team_deploy", TEAM_SCRIPT)
+
+
+def load_stack(env_name: str) -> tuple[Any, dict[str, str]]:
+    """The stack started with ``cognee_team.py up --env-name`` and the settings it saved."""
+    try:
+        stack = _team.Stack(env_name)
+        _team.require_known_stack(stack)
+    except _team.TeamDeployError as exc:
+        raise IngestError(str(exc)) from exc
+    return stack, _team.parse_env_file(stack.env_file)
 
 
 def resolve_container_path(container_path: str, env_values: dict[str, str]) -> tuple[int, Path]:
@@ -71,7 +82,9 @@ def resolve_container_path(container_path: str, env_values: dict[str, str]) -> t
     source_var = f"COGNEE_SOURCE_{slot}"
     host_root_raw = env_values.get(source_var, "")
     if not host_root_raw:
-        raise IngestError(f"{source_var} is not configured in {TEAM_ENV_FILE}.")
+        raise IngestError(
+            f"No folder is mounted at /sources/{slot}. Run cognee_team.py up again with --source."
+        )
 
     host_root = Path(host_root_raw).expanduser().resolve()
     if not host_root.exists() or not host_root.is_dir():
@@ -198,8 +211,9 @@ def reconcile_host_cogneeignore(host_path: Path, choice: str | None, from_file: 
     print(f"Created .cogneeignore at {target}")
 
 
-def run_team_check(http_port: int) -> None:
-    cmd = [sys.executable, str(TEAM_SCRIPT), "check", "--http-port", str(http_port)]
+def run_team_check(env_name: str, http_port: int) -> None:
+    cmd = [sys.executable, str(TEAM_SCRIPT), "check", "--env-name", env_name]
+    cmd += ["--http-port", str(http_port)]
     result = subprocess.run(cmd, check=False, text=True)
     if result.returncode != 0:
         raise IngestError("Team deployment check failed. Fix the stack before ingesting.")
@@ -229,27 +243,16 @@ def built_in_patterns() -> list[str]:
     raise IngestError("BUILT_IN_PATTERNS not found; cannot build the gitleaks allowlist.")
 
 
-def _load_gitleaks_allowlist_module():
-    """The single allowlist implementation, loaded by path (no cognee import)."""
-    import importlib.util
-
-    path = (
-        Path(__file__).resolve().parents[1]
-        / "cognee"
-        / "modules"
-        / "integrations"
-        / "local_folder"
-        / "gitleaks_allowlist.py"
-    )
-    spec = importlib.util.spec_from_file_location("cognee_gitleaks_allowlist", path)
-    if spec is None or spec.loader is None:
-        raise IngestError(f"Cannot load the shared gitleaks allowlist module: {path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_gitleaks_allowlist = _load_gitleaks_allowlist_module()
+# The single allowlist implementation, shared with the server.
+_gitleaks_allowlist = _load_module(
+    "cognee_gitleaks_allowlist",
+    Path(__file__).resolve().parents[1]
+    / "cognee"
+    / "modules"
+    / "integrations"
+    / "local_folder"
+    / "gitleaks_allowlist.py",
+)
 _glob_to_regex = _gitleaks_allowlist.glob_to_regex
 
 
@@ -275,15 +278,16 @@ def load_reviewed_fingerprints(ignore_path: Path) -> set[str]:
         raise IngestError(str(exc)) from exc
 
 
-def get_write_api_key() -> str:
+def get_write_api_key(service: str) -> str:
     try:
-        token = keyring.get_password(KEYRING_SERVICE, KEY_WRITE_API_KEY)
+        token = keyring.get_password(service, KEY_WRITE_API_KEY)
     except keyring_errors.KeyringError as exc:  # pragma: no cover - backend-specific failures
         raise IngestError(f"Keyring read failed for {KEY_WRITE_API_KEY}: {exc}") from exc
 
     if not token:
         raise IngestError(
-            "Missing COGNEE_WRITE_API_KEY in keyring. Mint/write it before ingestion."
+            f"Missing {KEY_WRITE_API_KEY} in keyring service {service!r}. Mint/write it "
+            "before ingestion."
         )
     return token
 
@@ -440,7 +444,7 @@ def post_remember_request(
         raise IngestError(
             "Remember request failed: the server closed the connection before answering "
             f"({type(exc).__name__}). It may have restarted or run out of memory; check "
-            "`docker logs cognee-team` and `docker inspect cognee-team` (OOMKilled). Files "
+            "`docker logs` and `docker inspect` (OOMKilled) for the stack's API container. Files "
             "stored before the drop stay in the dataset. Re-run with --background."
         ) from exc
     except json.JSONDecodeError as exc:
@@ -578,6 +582,7 @@ def run_subcommand(argv: list[str]) -> int:
     groups = parser.add_subparsers(dest="group", required=True)
 
     source = groups.add_parser("source")
+    _team.add_env_name_argument(source)
     source_sub = source.add_subparsers(dest="source_command", required=True)
     add_parser = source_sub.add_parser("add")
     add_parser.add_argument("--root", required=True, help="Container root under /sources/<n>/...")
@@ -596,6 +601,7 @@ def run_subcommand(argv: list[str]) -> int:
     remove_parser.add_argument("--forget-documents", action="store_true")
 
     sync = groups.add_parser("sync")
+    _team.add_env_name_argument(sync)
     sync_sub = sync.add_subparsers(dest="sync_command", required=True)
     for name in ("preview", "run", "stop", "status"):
         sub = sync_sub.add_parser(name)
@@ -618,6 +624,7 @@ def run_subcommand(argv: list[str]) -> int:
     history_parser.add_argument("--run", default=None, help="Run id (default: latest)")
 
     schedule = groups.add_parser("schedule")
+    _team.add_env_name_argument(schedule)
     schedule_sub = schedule.add_subparsers(dest="schedule_command", required=True)
     set_parser = schedule_sub.add_parser("set")
     set_parser.add_argument("source_id")
@@ -635,9 +642,9 @@ def run_subcommand(argv: list[str]) -> int:
             getattr(args, "data_per_batch", None),
             getattr(args, "chunks_per_batch", None),
         )
-        env_values = parse_env_file(TEAM_ENV_FILE)
+        stack, env_values = load_stack(args.env_name)
         http_port = detect_http_port(args.http_port, env_values)
-        api_key = get_write_api_key()
+        api_key = get_write_api_key(stack.instance)
         base = "/integrations/local_folder"
 
         if args.group == "source":
@@ -836,7 +843,7 @@ def detect_http_port(cli_port: int | None, env_values: dict[str, str]) -> int:
     try:
         return int(raw)
     except ValueError as exc:
-        raise IngestError(f"Invalid HTTP_PORT in {TEAM_ENV_FILE}: {raw!r}") from exc
+        raise IngestError(f"Invalid HTTP_PORT in the saved stack settings: {raw!r}") from exc
 
 
 def main() -> int:
@@ -847,11 +854,12 @@ def main() -> int:
     )
     parser.add_argument("path", help="Container path under /sources/<n>/..., e.g. /sources/1/docs")
     parser.add_argument("--dataset", required=True, help="Dataset name for ingestion")
+    _team.add_env_name_argument(parser)
     parser.add_argument(
         "--http-port",
         type=int,
         default=None,
-        help="API port (defaults to HTTP_PORT from distributed/deploy/team/.env)",
+        help="API port (defaults to the port the stack was started with)",
     )
     parser.add_argument(
         "--timeout",
@@ -919,7 +927,7 @@ def main() -> int:
 
     try:
         check_processing_options(args.processing_mode, args.data_per_batch, args.chunks_per_batch)
-        env_values = parse_env_file(TEAM_ENV_FILE)
+        stack, env_values = load_stack(args.env_name)
         http_port = detect_http_port(args.http_port, env_values)
 
         _, host_path = resolve_container_path(args.path, env_values)
@@ -933,8 +941,8 @@ def main() -> int:
 
         # The secret scan and skip accounting run on the server now (FR-0032):
         # this script no longer scans the folder or reads the server log.
-        run_team_check(http_port=http_port)
-        api_key = get_write_api_key()
+        run_team_check(env_name=stack.name, http_port=http_port)
+        api_key = get_write_api_key(stack.instance)
 
         try:
             response_payload = post_remember_request(

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import types
 from pathlib import Path, PureWindowsPath
+from typing import Any
 from urllib.error import URLError
 
 import pytest
@@ -535,10 +536,13 @@ def _subcommand_env(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str
     (host_root / "docs" / ".cogneeignore").write_text("")
     monkeypatch.setattr(
         ingest,
-        "parse_env_file",
-        lambda path: {"HTTP_PORT": "8000", "COGNEE_SOURCE_1": str(host_root)},
+        "load_stack",
+        lambda env_name: (
+            types.SimpleNamespace(name=env_name, instance=f"cognee-{env_name}"),
+            {"HTTP_PORT": "8000", "COGNEE_SOURCE_1": str(host_root)},
+        ),
     )
-    monkeypatch.setattr(ingest, "get_write_api_key", lambda: "test-key")
+    monkeypatch.setattr(ingest, "get_write_api_key", lambda service: "test-key")
     return calls
 
 
@@ -752,3 +756,64 @@ def test_one_shot_409_prints_conflicting_files_and_sync_command(
     assert "source add --root /sources/1/docs" in message
     assert "sync preview <source-id>" in message
     assert "sync run <source-id>" in message
+
+
+# --- FR-0036: one stack per --env-name ------------------------------------------------------
+
+
+@pytest.mark.parametrize("env_name, port", [("team", 8000), ("fr0036", 8100)])
+def test_env_name_selects_the_port_the_key_and_the_checked_stack(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_name: str, port: int
+) -> None:
+    source = tmp_path / "docs"
+    source.mkdir()
+    (source / ".cogneeignore").write_text("", encoding="utf-8")
+    for name, saved_port in (("team", 8000), ("fr0036", 8100)):
+        settings = tmp_path / ".cognee" / name / "compose.env"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(f"HTTP_PORT={saved_port}\nCOGNEE_SOURCE_1={source}\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(ingest.keyring, "get_password", lambda service, key: f"key-of-{service}")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        ingest.subprocess,
+        "run",
+        lambda cmd, **_: commands.append(cmd) or types.SimpleNamespace(returncode=0),
+    )
+    posted: list[dict[str, Any]] = []
+    monkeypatch.setattr(ingest, "post_remember_request", lambda **k: posted.append(k) or {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["cognee_ingest.py", "/sources/1", "--dataset", "d", "--env-name", env_name],
+    )
+
+    assert ingest.main() == 0
+
+    assert commands[0][2:] == ["check", "--env-name", env_name, "--http-port", str(port)]
+    assert posted[0]["http_port"] == port
+    assert posted[0]["api_key"] == f"key-of-cognee-{env_name}"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["/sources/1", "--dataset", "d", "--env-name", "typo"],
+        ["source", "--env-name", "typo", "list"],
+        ["sync", "--env-name", "typo", "status", "some-source"],
+        ["schedule", "--env-name", "typo", "clear", "some-source"],
+    ],
+)
+def test_an_unknown_stack_is_refused_before_any_request(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(ingest, "urlopen", lambda *a, **k: pytest.fail("a request was sent"))
+
+    monkeypatch.setattr(sys, "argv", ["cognee_ingest.py", *argv])
+
+    assert ingest.main() == 1
+    assert "No stack named 'typo'" in capsys.readouterr().err

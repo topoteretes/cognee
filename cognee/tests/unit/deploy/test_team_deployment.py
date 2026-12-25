@@ -39,7 +39,7 @@ def test_compose_binds_only_on_loopback() -> None:
     # port (3000) is published, on loopback only, by the API service.
     assert "ports" not in frontend
     assert frontend["network_mode"] == "service:cognee"
-    assert any(str(port).startswith("127.0.0.1:3000:3000") for port in cognee_ports)
+    assert any(str(port) == "127.0.0.1:${COGNEE_UI_HOST_PORT-3000}:3000" for port in cognee_ports)
 
 
 def test_compose_mounts_three_read_only_sources_and_no_root_env_bind() -> None:
@@ -53,11 +53,40 @@ def test_compose_mounts_three_read_only_sources_and_no_root_env_bind() -> None:
     assert len(source_mounts) == 3
     assert all(str(volume).endswith(":ro") for volume in source_mounts)
 
-    assert "./global.cogneeignore:/app/.cognee/.cogneeignore:ro" in volumes
+    assert "${COGNEE_STATE_DIR}/global.cogneeignore:/app/.cognee/.cogneeignore:ro" in volumes
 
     # FR-0032: the reviewed-fingerprints state dir is mounted read-only, and
     # its interpolation input must be a variable cognee_team.py provides.
     assert "${COGNEE_STATE_DIR}:/state:ro" in volumes
+
+
+def test_compose_keeps_every_database_on_a_named_volume() -> None:
+    """FR-0036: Ladybug and SQLite fail on a host folder that Docker Desktop shares."""
+    compose = load_compose()
+    cognee = compose["services"]["cognee"]
+    mounted = {
+        target: source
+        for source, target in (str(volume).split(":")[:2] for volume in cognee["volumes"])
+        if target.startswith("/cognee-storage")
+    }
+
+    assert mounted == {"/cognee-storage/system": "system", "/cognee-storage/data": "data"}
+    assert set(mounted.values()) <= set(compose["volumes"])
+    cognee_env = env_to_dict(cognee["environment"])
+    assert cognee_env["SYSTEM_ROOT_DIRECTORY"] in mounted
+    assert cognee_env["DATA_ROOT_DIRECTORY"] in mounted
+
+
+def test_compose_takes_every_name_from_the_stack_and_nothing_from_the_checkout() -> None:
+    """Two stacks, or a stack whose worktree was removed, must not depend on each other."""
+    compose = load_compose()
+
+    for service in compose["services"].values():
+        assert service["container_name"].startswith("${COGNEE_INSTANCE")
+        assert "env_file" not in service
+        assert not any(str(volume).startswith(".") for volume in service.get("volumes", []))
+    # A volume with a fixed `name:` would be shared by every stack on the host.
+    assert not any(options for options in compose["volumes"].values())
 
 
 def test_compose_pins_fr0032_preflight_scheduler_and_slot_hosts() -> None:

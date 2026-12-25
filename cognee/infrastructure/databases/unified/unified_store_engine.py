@@ -4,6 +4,7 @@ from typing import cast
 from uuid import UUID
 
 from cognee.infrastructure.databases.exceptions import UnsupportedProvenanceCapability
+from cognee.infrastructure.databases.graph.get_graph_engine import is_corrupt_graph_store_open_error
 from cognee.infrastructure.databases.graph.graph_db_interface import GraphDBInterface
 from cognee.infrastructure.databases.vector.vector_db_interface import VectorDBInterface
 
@@ -11,6 +12,10 @@ from ..provenance.source_refs import get_data_id_from_source_ref_key
 from .capabilities import EngineCapability
 from .graph_vector_store_interface import GraphVectorStoreInterface
 from .provenance_delete_planner import SourceRefRemovalResult, execute_source_ref_removal
+
+
+class GraphProvenanceReadCorruptionError(RuntimeError):
+    """A graph-only provenance read reported a known corruption signature."""
 
 
 def _without_kept_refs(refs_by_artifact: dict, keep_data_ids: set[UUID]) -> dict:
@@ -229,11 +234,16 @@ class UnifiedStoreEngine(GraphVectorStoreInterface):
         graph = self.graph
         vector = self.vector
 
-        refs_by_node = await graph.find_node_source_refs_by_dataset(dataset_id)
-        refs_by_edge = await graph.find_edge_source_refs_by_dataset(dataset_id)
+        try:
+            refs_by_node = await graph.find_node_source_refs_by_dataset(dataset_id)
+            refs_by_edge = await graph.find_edge_source_refs_by_dataset(dataset_id)
 
-        node_data = await graph.get_node_delete_data(list(refs_by_node.keys()))
-        edge_data = await graph.get_edge_delete_data(list(refs_by_edge.keys()))
+            node_data = await graph.get_node_delete_data(list(refs_by_node.keys()))
+            edge_data = await graph.get_edge_delete_data(list(refs_by_edge.keys()))
+        except Exception as error:
+            if not is_corrupt_graph_store_open_error(error):
+                raise
+            raise GraphProvenanceReadCorruptionError(str(error)) from error
 
         await execute_source_ref_removal(
             graph,

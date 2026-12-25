@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import http.client
 import importlib.util
+import json
+import subprocess
 import sys
 import types
 from contextlib import nullcontext
@@ -33,10 +35,13 @@ def load_team_module() -> types.ModuleType:
         _kr.get_password = lambda *a, **k: None  # type: ignore[attr-defined]
     if not hasattr(_kr, "set_password"):
         _kr.set_password = lambda *a, **k: None  # type: ignore[attr-defined]
+    if not hasattr(_kr, "delete_password"):
+        _kr.delete_password = lambda *a, **k: None  # type: ignore[attr-defined]
 
     spec = importlib.util.spec_from_file_location("cognee_team_under_test", SCRIPT_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look their module up here
     spec.loader.exec_module(module)
     return module
 
@@ -173,17 +178,18 @@ def test_real_secret_values_are_never_echoed() -> None:
 
 
 def test_compose_runtime_env_injects_every_auth_signing_secret(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     requested: dict[str, int | None] = {}
 
-    def fake_keyring_value(key_name: str, num_bytes: int = 24) -> str:
+    def fake_keyring_value(stack: Any, key_name: str, num_bytes: int = 24) -> str:
         requested[key_name] = num_bytes
         return f"value-for-{key_name}"
 
     monkeypatch.setattr(team, "get_or_create_keyring_value", fake_keyring_value)
 
-    runtime_env = team.compose_runtime_env()
+    runtime_env = team.compose_runtime_env(team.Stack("team"))
 
     for secret_name in team.AUTH_SIGNING_SECRETS:
         assert runtime_env[secret_name] == f"value-for-{secret_name}"
@@ -198,26 +204,30 @@ def test_check_pins_agree_with_the_literal_values_in_the_compose_file() -> None:
         assert str(compose_env.get(key) or "") == good_env()[key], key
 
 
-def test_ladybug_capacity_check_reports_undersized_pool(tmp_path: Path) -> None:
-    graph_dir = tmp_path / "01a2cec4.lbug"
-    graph_dir.mkdir()
-    (graph_dir / "data.mdb").write_bytes(b"x" * 100)
-
-    mismatches = team.collect_ladybug_capacity_mismatches(tmp_path, 50)
+def test_ladybug_capacity_check_reports_undersized_pool() -> None:
+    mismatches = team.collect_ladybug_capacity_mismatches({"/db/a.lbug": 100, "/db/b.lbug": 10}, 50)
 
     assert len(mismatches) == 1
-    assert str(graph_dir) in mismatches[0]
-    assert "100 bytes" in mismatches[0]
+    assert "/db/a.lbug is 100 bytes" in mismatches[0]
     assert "50 bytes" in mismatches[0]
 
 
-def test_ladybug_capacity_check_accepts_sufficient_pool(tmp_path: Path) -> None:
-    graph_dir = tmp_path / "01a2cec4.lbug"
-    graph_dir.mkdir()
-    (graph_dir / "data.mdb").write_bytes(b"x" * 100)
+def test_ladybug_capacity_check_accepts_sufficient_pool() -> None:
+    assert team.collect_ladybug_capacity_mismatches({"/db/a.lbug": 100}, 200) == []
 
-    assert team.collect_ladybug_capacity_mismatches(tmp_path, 200) == []
-    assert team.ladybug_directory_size(graph_dir) == 100
+
+def test_graph_sizes_script_reads_the_graph_files_ladybug_writes(tmp_path: Path) -> None:
+    """Regression: the check only looked at ``*.lbug`` folders, and Ladybug writes single files."""
+    graph = tmp_path / "databases" / "owner" / "01a2cec4.lbug"
+    graph.parent.mkdir(parents=True)
+    graph.write_bytes(b"x" * 100)
+    script = team.GRAPH_SIZES_SCRIPT.replace("'/cognee-storage/system'", repr(str(tmp_path)))
+
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=True, capture_output=True, text=True
+    )
+
+    assert json.loads(result.stdout) == {str(graph): 100}
 
 
 def test_key_with_unapproved_provider_is_reported() -> None:
@@ -291,11 +301,17 @@ def test_wait_for_health_gives_up_after_the_timeout(monkeypatch: pytest.MonkeyPa
 # --- FR-0020: explicit team image, precedence, persistence, teardown ------------------------
 
 
+STACK = team.Stack("team")
+
+
 @pytest.fixture
 def image_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    env_file = tmp_path / ".env"
-    monkeypatch.setattr(team, "ENV_FILE", env_file)
+    """The saved settings of the default stack, in a home folder of its own."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(team, "is_linked_worktree", lambda checkout: False)
     monkeypatch.delenv("COGNEE_IMAGE", raising=False)
+    env_file = team.Stack("team").env_file
+    env_file.parent.mkdir(parents=True)
     return env_file
 
 
@@ -303,11 +319,11 @@ def test_image_resolution_prefers_flag_then_environment_then_env_file(
     image_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     image_env.write_text("COGNEE_IMAGE=from-file:1\n", encoding="utf-8")
-    assert team.resolve_image(None) == "from-file:1"
+    assert team.resolve_image(STACK, None) == "from-file:1"
 
     monkeypatch.setenv("COGNEE_IMAGE", "from-env:2")
-    assert team.resolve_image(None) == "from-env:2"
-    assert team.resolve_image("from-flag:3") == "from-flag:3"
+    assert team.resolve_image(STACK, None) == "from-env:2"
+    assert team.resolve_image(STACK, "from-flag:3") == "from-flag:3"
 
 
 def test_image_resolution_ignores_blank_values(
@@ -316,19 +332,19 @@ def test_image_resolution_ignores_blank_values(
     image_env.write_text("COGNEE_IMAGE=\n", encoding="utf-8")
     monkeypatch.setenv("COGNEE_IMAGE", "   ")
 
-    assert team.resolve_image("") is None
+    assert team.resolve_image(STACK, "") is None
 
 
 def test_image_with_whitespace_is_rejected_so_it_cannot_inject_env_lines(
     image_env: Path,
 ) -> None:
     with pytest.raises(team.TeamDeployError):
-        team.resolve_image("cognee-team:dev\nFASTAPI_USERS_JWT_SECRET=x")
+        team.resolve_image(STACK, "cognee-team:dev\nFASTAPI_USERS_JWT_SECRET=x")
 
 
 def test_require_image_raises_with_build_and_flag_guidance(image_env: Path) -> None:
     with pytest.raises(team.TeamDeployError) as excinfo:
-        team.require_image(None)
+        team.require_image(STACK, None)
 
     assert "docker build" in str(excinfo.value)
     assert "--image" in str(excinfo.value)
@@ -351,10 +367,10 @@ def test_write_env_file_persists_the_image_in_stable_order_without_secrets(
 
 def test_env_file_round_trips_a_windows_style_path(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
-    windows_path = "C:\\Users\\dev\\.cognee\\team-local\\system"
-    team.write_env_file(env_file, {"COGNEE_SYSTEM_DIR": windows_path})
+    windows_path = "C:\\Users\\dev\\.cognee\\team\\home"
+    team.write_env_file(env_file, {"COGNEE_HOME_DIR": windows_path})
 
-    assert team.parse_env_file(env_file)["COGNEE_SYSTEM_DIR"] == windows_path
+    assert team.parse_env_file(env_file)["COGNEE_HOME_DIR"] == windows_path
 
 
 class _Completed:
@@ -370,7 +386,6 @@ def stubbed_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, image_env: Path)
     source.mkdir()
     calls: dict[str, Any] = {"compose": [], "source": str(source)}
 
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(team, "get_or_create_keyring_value", lambda *a, **k: "kr-value")
     monkeypatch.setattr(team, "ensure_docker_running", lambda: None)
     monkeypatch.setattr(team, "wait_for_health", lambda **_: None)
@@ -383,10 +398,10 @@ def stubbed_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, image_env: Path)
     return calls
 
 
-def _up_args(source: str, image: str | None, no_ui: bool = True) -> Any:
+def _up_args(source: str, image: str | None, no_ui: bool = True, env_name: str = "team") -> Any:
     return types.SimpleNamespace(
         sources=[source],
-        env_name="team-local",
+        env_name=env_name,
         http_port=8000,
         debug_port=5678,
         with_ui=False,
@@ -435,10 +450,12 @@ def test_up_reuses_the_image_saved_in_a_previous_env_file(
 def test_down_succeeds_with_no_image_by_using_the_teardown_placeholder(
     stubbed_up: dict[str, Any], image_env: Path
 ) -> None:
-    team.command_down(types.SimpleNamespace())
+    image_env.write_text("HTTP_PORT=8000\n", encoding="utf-8")
+
+    team.command_down(types.SimpleNamespace(env_name="team"))
 
     args, env = stubbed_up["compose"][0]
-    assert args == ["down", "--remove-orphans"]
+    assert args == ["--profile", "ui", "down", "--remove-orphans"]
     assert env["COGNEE_IMAGE"] == team.TEARDOWN_PLACEHOLDER_IMAGE
 
 
@@ -447,7 +464,7 @@ def test_down_prefers_a_real_image_over_the_placeholder(
 ) -> None:
     image_env.write_text("COGNEE_IMAGE=saved:7\n", encoding="utf-8")
 
-    team.command_down(types.SimpleNamespace())
+    team.command_down(types.SimpleNamespace(env_name="team"))
 
     assert stubbed_up["compose"][0][1]["COGNEE_IMAGE"] == "saved:7"
 
@@ -554,19 +571,20 @@ def test_write_env_file_includes_fr0032_interpolation_keys(tmp_path) -> None:
     assert written["COGNEE_SOURCE_3_HOST"] == "/host/three"
 
 
-def test_compose_runtime_env_carries_state_dir_from_saved_env(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
+def test_saved_settings_beat_a_value_left_in_the_shell(
+    image_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    saved = tmp_path / ".env"
-    saved.write_text("COGNEE_STATE_DIR=/state/root\nCOGNEE_SOURCE_1_HOST=/host/one\n")
-    monkeypatch.setattr(team, "ENV_FILE", saved)
-    monkeypatch.delenv("COGNEE_STATE_DIR", raising=False)
-    monkeypatch.setattr(team, "get_or_create_keyring_value", lambda name, num_bytes=24: "x")
+    image_env.write_text("HTTP_PORT=8100\nCOGNEE_SOURCE_1_HOST=/host/one\n", encoding="utf-8")
+    monkeypatch.setenv("HTTP_PORT", "8000")
+    monkeypatch.setenv("COGNEE_INSTANCE", "cognee-other")
+    monkeypatch.setattr(team, "get_or_create_keyring_value", lambda *a, **k: "x")
 
-    runtime_env = team.compose_runtime_env()
+    runtime_env = team.compose_runtime_env(STACK)
 
-    assert runtime_env["COGNEE_STATE_DIR"] == "/state/root"
+    assert runtime_env["HTTP_PORT"] == "8100"
     assert runtime_env["COGNEE_SOURCE_1_HOST"] == "/host/one"
+    assert runtime_env["COGNEE_STATE_DIR"] == str(STACK.state_root)
+    assert runtime_env["COGNEE_INSTANCE"] == "cognee-team"
 
 
 def test_check_api_key_prefers_owner_write_key_over_reader_key(monkeypatch) -> None:
@@ -574,11 +592,11 @@ def test_check_api_key_prefers_owner_write_key_over_reader_key(monkeypatch) -> N
     `check` got HTTP 403 from the settings endpoint on an otherwise healthy
     stack. The owner/write key must be preferred."""
     keys = {"COGNEE_API_KEY": "reader-key", "COGNEE_WRITE_API_KEY": "owner-key"}
-    monkeypatch.setattr(team, "get_keyring_value", lambda name: keys.get(name))
-    assert team.check_api_key() == "owner-key"
+    monkeypatch.setattr(team, "get_keyring_value", lambda stack, name: keys.get(name))
+    assert team.check_api_key(STACK) == "owner-key"
 
     keys.pop("COGNEE_WRITE_API_KEY")
-    assert team.check_api_key() == "reader-key"
+    assert team.check_api_key(STACK) == "reader-key"
 
 
 # --- FR-0032 P2: check negatives (host pins, scheduler/preflight pins, workers) ---
@@ -622,3 +640,199 @@ def test_worker_mismatches_require_exactly_one() -> None:
     assert any("2 gunicorn workers" in m for m in two)
     unknown = team.collect_worker_mismatches("sleep infinity")
     assert any("could not find" in m for m in unknown)
+
+
+# --- FR-0036: databases on named volumes, one isolated stack per name -----------------------
+
+
+def _start(stubbed_up: dict[str, Any], env_name: str) -> dict[str, str]:
+    stubbed_up["compose"].clear()
+    team.command_up(_up_args(stubbed_up["source"], "cognee-team:dev", env_name=env_name))
+    return stubbed_up["compose"][0][1]
+
+
+def test_two_stacks_share_only_the_model_cache_and_the_sources(
+    stubbed_up: dict[str, Any], tmp_path: Path
+) -> None:
+    first, second = _start(stubbed_up, "team"), _start(stubbed_up, "fr0036")
+    owned = ("COGNEE_INSTANCE", "COGNEE_STATE_DIR", "COGNEE_HOME_DIR")
+
+    assert [first[key] for key in owned] != [second[key] for key in owned]
+    assert all(first[key] != second[key] for key in owned)
+    assert first["COGNEE_CACHE_DIR"] == second["COGNEE_CACHE_DIR"]
+    for name in ("team", "fr0036"):
+        saved = team.parse_env_file(tmp_path / ".cognee" / name / "compose.env")
+        assert saved["COGNEE_STATE_DIR"] == str((tmp_path / ".cognee" / name).resolve())
+
+
+def test_keyring_entries_belong_to_one_stack(monkeypatch: pytest.MonkeyPatch) -> None:
+    stored: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(team.keyring, "get_password", lambda s, k: stored.get((s, k)))
+    monkeypatch.setattr(team.keyring, "set_password", lambda s, k, v: stored.__setitem__((s, k), v))
+
+    first = team.get_or_create_keyring_value(team.Stack("team"), "API_KEY_HASH_SALT")
+    second = team.get_or_create_keyring_value(team.Stack("fr0036"), "API_KEY_HASH_SALT")
+
+    assert first != second
+    assert {service for service, _ in stored} == {"cognee-team", "cognee-fr0036"}
+
+
+def test_compose_runs_against_the_stack_project_and_its_saved_settings(
+    image_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(team, "get_or_create_keyring_value", lambda *a, **k: "x")
+    monkeypatch.setattr(
+        team.subprocess, "run", lambda cmd, **_: commands.append(cmd) or _Completed()
+    )
+
+    team.run_compose(["ps"], env=team.compose_runtime_env(team.Stack("fr0036")))
+
+    command = commands[0]
+    assert command[command.index("-p") + 1] == "cognee-fr0036"
+    assert command[command.index("--env-file") + 1] == str(team.Stack("fr0036").env_file)
+
+
+@pytest.mark.parametrize("name", ["", "Team", "a b", "../team", "-x", "a_b", "team\n"])
+def test_a_stack_name_that_is_not_safe_in_a_path_or_project_is_refused(name: str) -> None:
+    with pytest.raises(team.TeamDeployError, match="Invalid --env-name"):
+        team.Stack(name)
+
+
+def test_is_linked_worktree_tells_a_worktree_from_a_clone_and_a_submodule(tmp_path: Path) -> None:
+    clone, worktree, submodule = (tmp_path / name for name in ("clone", "worktree", "submodule"))
+    (clone / ".git").mkdir(parents=True)
+    worktree.mkdir()
+    (worktree / ".git").write_text("gitdir: /repo/.git/worktrees/fr\n", encoding="utf-8")
+    submodule.mkdir()
+    (submodule / ".git").write_text("gitdir: ../.git/modules/sub\n", encoding="utf-8")
+
+    assert team.is_linked_worktree(worktree)
+    assert not team.is_linked_worktree(clone)
+    assert not team.is_linked_worktree(submodule)
+
+
+def test_a_worktree_may_start_its_own_stack_but_not_the_team_stack(
+    stubbed_up: dict[str, Any], image_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(team, "is_linked_worktree", lambda checkout: True)
+
+    with pytest.raises(team.TeamDeployError, match="worktree"):
+        _start(stubbed_up, "team")
+    assert stubbed_up["compose"] == []
+    assert not image_env.exists()
+
+    assert _start(stubbed_up, "fr0036")["COGNEE_INSTANCE"] == "cognee-fr0036"
+
+
+@pytest.mark.parametrize("old_name", ["team", "team-local"])
+def test_up_stops_when_the_old_databases_are_still_host_folders(
+    stubbed_up: dict[str, Any], tmp_path: Path, old_name: str
+) -> None:
+    database = tmp_path / ".cognee" / old_name / "system" / "databases" / "cognee_db"
+    database.parent.mkdir(parents=True)
+    database.write_text("rows", encoding="utf-8")
+
+    with pytest.raises(team.TeamDeployError, match="older deployment"):
+        _start(stubbed_up, "team")
+
+    assert stubbed_up["compose"] == []
+    assert database.read_text(encoding="utf-8") == "rows"
+
+
+def test_no_ui_leaves_the_ui_port_free_for_another_stack(stubbed_up: dict[str, Any]) -> None:
+    assert _start(stubbed_up, "fr0036")["COGNEE_UI_HOST_PORT"] == ""
+
+
+def test_the_stack_mounts_its_own_copy_of_the_ignore_rules(
+    stubbed_up: dict[str, Any], tmp_path: Path
+) -> None:
+    _start(stubbed_up, "fr0036")
+
+    copy = tmp_path / ".cognee" / "fr0036" / "global.cogneeignore"
+    assert copy.read_bytes() == team.GLOBAL_IGNORE_FILE.read_bytes()
+
+
+@pytest.mark.parametrize("command", ["command_down", "command_reset", "command_check"])
+def test_commands_refuse_a_stack_that_was_never_started(
+    stubbed_up: dict[str, Any], command: str
+) -> None:
+    args = types.SimpleNamespace(env_name="typo", yes=True, http_port=None)
+
+    with pytest.raises(team.TeamDeployError, match="No stack named 'typo'"):
+        getattr(team, command)(args)
+
+    assert stubbed_up["compose"] == []
+
+
+def test_reset_without_yes_changes_nothing(
+    stubbed_up: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _start(stubbed_up, "fr0036")
+    stubbed_up["compose"].clear()
+    monkeypatch.setattr(team, "delete_api_keys", lambda stack: pytest.fail("keys were deleted"))
+
+    with pytest.raises(team.TeamDeployError, match="--yes"):
+        team.command_reset(types.SimpleNamespace(env_name="fr0036", yes=False))
+
+    assert stubbed_up["compose"] == []
+
+
+def test_reset_deletes_one_stack_and_the_api_keys_that_lived_in_its_database(
+    stubbed_up: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _start(stubbed_up, "fr0036")
+    stubbed_up["compose"].clear()
+    stored = {
+        (service, key): "x"
+        for service in ("cognee-team", "cognee-fr0036")
+        for key in ("COGNEE_API_KEY", "COGNEE_WRITE_API_KEY", "API_KEY_HASH_SALT")
+    }
+    monkeypatch.setattr(team.keyring, "get_password", lambda s, k: stored.get((s, k)))
+    monkeypatch.setattr(team.keyring, "delete_password", lambda s, k: stored.pop((s, k)))
+
+    team.command_reset(types.SimpleNamespace(env_name="fr0036", yes=True))
+
+    [(args, env)] = stubbed_up["compose"]
+    assert args == ["--profile", "ui", "down", "--volumes", "--remove-orphans"]
+    assert env["COGNEE_INSTANCE"] == "cognee-fr0036"
+    assert {key for service, key in stored if service == "cognee-fr0036"} == {"API_KEY_HASH_SALT"}
+    assert len([key for service, key in stored if service == "cognee-team"]) == 3
+
+
+def test_reset_keeps_the_api_keys_when_the_volumes_were_not_removed(
+    stubbed_up: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _start(stubbed_up, "fr0036")
+    monkeypatch.setattr(team, "run_compose", lambda *a, **k: _Completed(1, "volume is in use"))
+    monkeypatch.setattr(team, "delete_api_keys", lambda stack: pytest.fail("keys were deleted"))
+
+    with pytest.raises(team.TeamDeployError, match="volume is in use"):
+        team.command_reset(types.SimpleNamespace(env_name="fr0036", yes=True))
+
+
+VOLUME_MOUNTS = """overlay / overlay rw 0 0
+/dev/vda1 /cognee-storage/system ext4 rw 0 0
+/dev/vda1 /cognee-storage/data ext4 rw 0 0
+"""
+
+
+def test_storage_check_accepts_volumes() -> None:
+    assert team.collect_storage_mismatches(VOLUME_MOUNTS) == []
+
+
+@pytest.mark.parametrize("filesystem", ["virtiofs", "fuse.grpcfuse", "9p", "nfs4"])
+def test_storage_check_reports_a_database_folder_shared_from_the_host(filesystem: str) -> None:
+    mounts = VOLUME_MOUNTS.replace("system ext4", f"system {filesystem}")
+
+    mismatches = team.collect_storage_mismatches(mounts)
+
+    assert len(mismatches) == 1
+    assert mismatches[0].startswith(f"/cognee-storage/system is on {filesystem}")
+
+
+def test_storage_check_reports_a_database_folder_inside_the_container() -> None:
+    mismatches = team.collect_storage_mismatches("overlay / overlay rw 0 0\n")
+
+    assert len(mismatches) == 2
+    assert all("not on a volume" in item for item in mismatches)
