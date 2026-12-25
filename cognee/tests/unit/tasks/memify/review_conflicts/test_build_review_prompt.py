@@ -3,8 +3,6 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 
-import pytest
-
 from cognee.tasks.memify.review_conflicts import schema
 from cognee.tasks.memify.review_conflicts.accept_review import accept_review_response
 from cognee.tasks.memify.review_conflicts.build_review_prompt import build_review_prompt
@@ -36,8 +34,8 @@ def test_existing_action_labels_belong_only_to_batch_subjects(scope):
     assert prompt.conflict_labels == {}
     assert "[f1]" not in text
     output = schema.ReviewResponse(reviewed=["n1"], drop=["f1"])
-    with pytest.raises(ValueError, match="Unknown, repeated, or replaced drop"):
-        accept_review_response(output, scope, prompt)
+    # The label names nothing this call showed, so it is skipped, not fatal.
+    assert accept_review_response(output, scope, prompt).dropped_conflict_ids == []
 
     owned = build_prompt(scope, ["acme", "alice"])
     assert owned.conflict_labels == {"f1": conflict_id}

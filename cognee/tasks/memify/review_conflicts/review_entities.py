@@ -13,7 +13,8 @@ from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.llm.prompts import render_prompt
-from cognee.infrastructure.llm.utils import get_llm_token_ceiling, get_llm_tokenizer
+from cognee.infrastructure.llm.utils import get_llm_input_ceiling, get_llm_tokenizer
+from cognee.modules.improve.config import get_improve_config
 from cognee.shared.logging_utils import get_logger
 
 from .accept_review import accept_review_response
@@ -28,10 +29,11 @@ from .select_review_facts import (
     select_subject_ids,
 )
 
-# One call's input, prompt and response schema included, and at most half the LLM
-# token ceiling, as for cognify's chunks. Sections are packed into it whole; a section
-# too large for it first loses its list-like names, see _fit_section.
-REVIEW_INPUT_TOKENS = 8_000
+# One call's input, prompt and response schema included, IMPROVE_REVIEW_INPUT_TOKENS,
+# and no more than what the configured model leaves for a prompt (get_llm_input_ceiling;
+# an explicit setting outranks the stand-in ceiling of an unlisted model). Sections are
+# packed into it whole; a section too large for it first loses its list-like names, see
+# _fit_section.
 SUBJECTS_PER_CALL = 25
 MAX_RETRY_SPLIT_DEPTH = 1
 
@@ -40,12 +42,60 @@ PROMPT_FILE = "review_conflicts.txt"
 logger = get_logger("review_conflicts")
 
 
-def _compute_user_prompt_token_budget(system_prompt: str, tokenizer) -> int:
-    """What a call may spend on sections once it has paid the prompt and the schema."""
-    overhead = tokenizer.count_tokens(system_prompt) + tokenizer.count_tokens(
+def _review_input_token_budget() -> int:
+    """Tokens one call may send: the deployment's setting, lowered to the model's window.
+
+    Both halves are configuration. For a model litellm lists, its window is a measured
+    limit, so the setting is lowered to it. A model litellm does not list has no window
+    to measure, and the completion ceiling stands in for one; a setting the operator
+    gave is their statement about that model, so it is not lowered to the stand-in
+    (see :func:`get_llm_input_ceiling`). The default is a guess at a fact-rich call and
+    keeps taking the stand-in.
+    """
+    config = get_improve_config()
+    configured = config.review_input_tokens
+    ceiling = get_llm_input_ceiling(
+        explicit_tokens=configured if config.review_input_tokens_explicit else None
+    )
+    return min(configured, ceiling)
+
+
+def _prompt_overhead(system_prompt: str, tokenizer) -> int:
+    """What a call pays before its first section: the system prompt and the schema."""
+    return tokenizer.count_tokens(system_prompt) + tokenizer.count_tokens(
         json.dumps(ReviewResponse.model_json_schema(), sort_keys=True)
     )
-    return min(REVIEW_INPUT_TOKENS, get_llm_token_ceiling() // 2) - overhead
+
+
+def _compute_user_prompt_token_budget(system_prompt: str, tokenizer) -> int:
+    """What a call may spend on sections once it has paid the prompt and the schema.
+
+    A non-positive result means the prompt and schema alone fill the budget: every
+    section is skipped and the run reviews nothing. Warned, naming the cure that
+    applies: a deployment on the default can raise IMPROVE_REVIEW_INPUT_TOKENS, while
+    one that set it already has nothing left to raise for the model it runs.
+    """
+    budget = _review_input_token_budget()
+    overhead = _prompt_overhead(system_prompt, tokenizer)
+    if budget <= overhead:
+        if get_improve_config().review_input_tokens_explicit:
+            logger.warning(
+                "Conflict review has no room for sections: prompt and schema take %d of "
+                "the %d-token IMPROVE_REVIEW_INPUT_TOKENS this deployment set; raise it, or "
+                "run a model that leaves more of its window for a prompt",
+                overhead,
+                budget,
+            )
+        else:
+            logger.warning(
+                "Conflict review has no room for sections: prompt and schema take %d of "
+                "the %d-token budget; set IMPROVE_REVIEW_INPUT_TOKENS above that (an "
+                "explicit value is not lowered to the completion ceiling that stands in "
+                "for a window litellm does not list), or raise the model's token ceiling",
+                overhead,
+                budget,
+            )
+    return budget - overhead
 
 
 # --- which sections share a call ---------------------------------------------
