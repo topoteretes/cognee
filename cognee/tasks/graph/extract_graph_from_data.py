@@ -20,6 +20,7 @@ from cognee.modules.graph.utils import (
     construct_data_points_and_edges,
     find_existing_edge_identities,
 )
+from cognee.modules.graph.utils.unwrap_transparent_nodes import is_transparent, unwrap_transparent
 from cognee.modules.observability.llm_calls import chunk_scope
 from cognee.modules.ontology.base_ontology_resolver import BaseOntologyResolver
 from cognee.modules.ontology.construct_data_points_and_edges_with_ontology import (
@@ -171,7 +172,17 @@ async def integrate_chunk_graphs(
             if chunk_attachment == "all" and isinstance(chunk_graph, DataPoint):
                 # The field name supplies the "contains" relationship, and the shared
                 # edge-text policy fills the label - no Edge wrapper needed here.
-                data_chunks[chunk_index].contains = await collect_stored_data_points(chunk_graph)
+                stored = await collect_stored_data_points(chunk_graph)
+                if is_transparent(chunk_graph):
+                    # Removing the wrapper would orphan same-ID children with their
+                    # own edges. The storage walk deduplicates the contains edges.
+                    claimed = {id(node) for node in stored}
+                    stored.extend(
+                        child
+                        for child in unwrap_transparent(chunk_graph)
+                        if id(child) not in claimed
+                    )
+                data_chunks[chunk_index].contains = stored
             else:
                 data_chunks[chunk_index].contains = chunk_graph
 

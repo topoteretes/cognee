@@ -91,15 +91,15 @@ def unwrap_transparent(data_point: DataPoint) -> list[DataPoint]:
 
     A non-transparent node resolves to ``[data_point]`` — the same object — so callers
     may apply this unconditionally. Order is field-declaration order, then list order
-    within a field; each node appears once (deduplicated by node id, first reach wins),
-    matching what storage would write.
+    within a field. Each object appears once so the walker sees all relationships
+    declared by distinct instances sharing a node ID.
     """
     if not is_transparent(data_point):
         return [data_point]
 
     resolved: list[DataPoint] = []
     _resolve_children(
-        data_point, active=frozenset(), expanded=set(), seen_ids=set(), resolved=resolved
+        data_point, active=frozenset(), expanded=set(), seen_objects=set(), resolved=resolved
     )
     return resolved
 
@@ -108,12 +108,12 @@ def _resolve_children(
     container: DataPoint,
     active: frozenset,
     expanded: set,
-    seen_ids: set,
+    seen_objects: set,
     resolved: list[DataPoint],
 ) -> None:
-    """Append ``container``'s resolved children to ``resolved``, each node once.
+    """Append ``container``'s resolved children to ``resolved``, each object once.
 
-    Three guards, keyed differently on purpose:
+    Three guards track object identities:
 
     - ``active``: OBJECT identities on the current path — the true-cycle guard. Keyed
       on ``id()``, not node id: identity_fields let two distinct wrapper instances
@@ -122,8 +122,7 @@ def _resolve_children(
     - ``expanded``: object identities of containers already fully resolved. The same
       object reached through two fields (a diamond) yields the same children, so
       re-walking it is pure duplicated work — and exponential on stacked diamonds.
-    - ``seen_ids``: NODE ids already appended. Two instances sharing a node id are one
-      stored node, so the result carries the first.
+    - ``seen_objects``: non-transparent objects already appended to the result.
 
     Every object involved is reachable from the tree being walked, so no ``id()`` can
     be recycled mid-walk.
@@ -145,11 +144,11 @@ def _resolve_children(
             continue
         target = edge.target
         if is_transparent(target):
-            _resolve_children(target, active, expanded, seen_ids, resolved)
+            _resolve_children(target, active, expanded, seen_objects, resolved)
             continue
-        node_id = str(target.id)
-        if node_id not in seen_ids:
-            seen_ids.add(node_id)
+        target_id = id(target)
+        if target_id not in seen_objects:
+            seen_objects.add(target_id)
             resolved.append(target)
 
     expanded.add(id(container))
