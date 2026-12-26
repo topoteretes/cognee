@@ -35,7 +35,20 @@ UNMATCHED_ROUTE = "unmatched"
 # "path" — shipping them would identify the install (#7309). No cognee route
 # starts with one of these, so a hypothetical route that did would report as
 # unmatched rather than leak: accepted, and pinned by a test.
-_FILESYSTEM_PATH_ROOTS = ("/run", "/var", "/tmp")
+_FILESYSTEM_PATH_ROOTS = (
+    "/run",
+    "/var",
+    "/tmp",
+    # Sockets also live under a home directory, /opt or /srv on self-hosted
+    # installs (and /Users, /private on macOS); none of these is a cognee
+    # route prefix either, so the guard covers them too.
+    "/home",
+    "/opt",
+    "/srv",
+    "/root",
+    "/Users",
+    "/private",
+)
 
 
 def _normalized_path(path: str) -> str:

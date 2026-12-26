@@ -448,6 +448,14 @@ class TestSocketPathNeverLeaks:
             "/run/cognee.sock",
             "/var/run/cognee.sock",
             "/tmp/cognee.sock",
+            # Sockets under a home directory, /opt or /srv (and the macOS
+            # equivalents) are filesystem paths too, never routes.
+            "/home/alice/cognee.sock",
+            "/opt/cognee/cognee.sock",
+            "/srv/cognee.sock",
+            "/root/cognee.sock",
+            "/Users/alice/cognee.sock",
+            "/private/tmp/cognee.sock",
             # The scope path is not normalized, so these dodge a raw
             # startswith guard; /%2Frun%2Fevil decodes to //run/evil.
             "//run/evil",
@@ -470,7 +478,9 @@ class TestSocketPathNeverLeaks:
         request = self._request({"path": path, "root_path": ""}, path)
         assert self._endpoint_of(request) == "GET unmatched"
 
-    @pytest.mark.parametrize("path", ["/runtime", "/tmpfile", "/varnish/status"])
+    @pytest.mark.parametrize(
+        "path", ["/runtime", "/tmpfile", "/varnish/status", "/homebase/status"]
+    )
     def test_route_sharing_filesystem_spelling_is_not_unmatched(self, path):
         # Only the exact roots and paths under them are filesystem paths;
         # a route that merely starts with the same letters still reports.
