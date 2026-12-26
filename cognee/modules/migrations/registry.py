@@ -15,6 +15,12 @@ cheap on empty stores; see README.md in this package for the full contract.
 """
 
 from cognee.modules.migrations.migration import Migration, order_migrations
+from cognee.modules.migrations.versions.carry_documents_of_shared_dlt_staging import (
+    downgrade as carry_documents_of_shared_dlt_staging_down,
+)
+from cognee.modules.migrations.versions.carry_documents_of_shared_dlt_staging import (
+    migrate as carry_documents_of_shared_dlt_staging,
+)
 from cognee.modules.migrations.versions.drop_name_keyed_dlt_staging import (
     downgrade as drop_name_keyed_dlt_staging_down,
 )
@@ -217,7 +223,8 @@ MIGRATIONS: list[Migration] = [
     # of the dataset, and the pipeline states in it, to their id-keyed names, so its
     # sources keep their staged rows and sync cursors. Only the one dataset of the
     # name that imported through dlt receives the staging. Ambiguous staging stays in
-    # place. A rollback to 1.6.12 can delete stored documents at the next partial sync.
+    # place (carry_documents_of_shared_dlt_staging keeps those datasets' documents). A
+    # rollback to 1.6.12 can delete stored documents at the next partial sync.
     Migration(
         slug="drop_name_keyed_dlt_staging",
         cognee_version="1.6.12",
@@ -235,6 +242,17 @@ MIGRATIONS: list[Migration] = [
         up=drop_stale_chunk_evidence,
         down_revision="drop_name_keyed_dlt_staging",
         down=drop_stale_chunk_evidence_down,
+    ),
+    # The datasets that shared ambiguous name-keyed staging (drop_name_keyed_dlt_staging)
+    # stage from the beginning under their ids, and a document sync forgets a stored
+    # document whose row is not staged. Records the documents each held, so no sync
+    # forgets them until their rows are staged again. Reverting deletes the record.
+    Migration(
+        slug="carry_documents_of_shared_dlt_staging",
+        cognee_version="1.6.19",
+        up=carry_documents_of_shared_dlt_staging,
+        down_revision="drop_stale_chunk_evidence",
+        down=carry_documents_of_shared_dlt_staging_down,
     ),
 ]
 
