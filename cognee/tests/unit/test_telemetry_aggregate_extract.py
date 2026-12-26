@@ -566,6 +566,43 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
         )
         self.assertEqual(rows[("POST /api/v1/recall", "redacted", "redacted")]["events"], 1)
 
+    def test_socket_path_in_a_stored_endpoint_is_dropped_and_the_route_kept(self):
+        for socket_path in (
+            "/run/cognee/api.sock",
+            "/opt/cognee/api.sock",
+            "/private/var/x/api.sock",
+        ):
+            self._insert_event(
+                "API Exception Raised",
+                "1.6.3",
+                {"status_code": 500, "exception_type": "RuntimeError"},
+                endpoint=f"POST {socket_path}:None/api/v1/cognify",
+            )
+
+        rows = self._rows("api_exceptions_daily")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["endpoint"], "POST /api/v1/cognify")
+        self.assertEqual(rows[0]["events"], 3)
+
+        unclean_path = self.out_dir / "unclean.csv"
+        with unclean_path.open("w", newline="") as handle:
+            csv.writer(handle).writerows(
+                [
+                    ["endpoint"],
+                    ["POST /run/cognee/api.sock:None/api/v1/cognify"],
+                    ["POST /opt/cognee/api.sock:None/api/v1/cognify"],
+                    ["POST /private/var/x/api.sock:None/api/v1/cognify"],
+                ]
+            )
+        with self.assertRaisesRegex(SystemExit, "PRIVACY GUARD"):
+            self.extract._guard(unclean_path)
+
+        route_path = self.out_dir / "route.csv"
+        route_path.write_text(
+            "endpoint\nPOST /api/v1/pipelines/{pipeline_id}/run/now\n", encoding="utf-8"
+        )
+        self.extract._guard(route_path)
+
     def test_gliner_install_rows_keep_platform_names_only(self):
         props = {
             "os": "Darwin",

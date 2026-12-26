@@ -46,9 +46,8 @@ CELL_PATTERNS = (
     re.compile(r"\bak_[0-9a-f]{16,}\b"),  # key hash
     # A filesystem path with a system/account directory or a drive letter: a
     # model, provider setting, or local socket path must not enter aggregates.
-    re.compile(
-        r"(^|[^A-Za-z0-9])(/Users/|/home/|/root/|/private/var/|/private/tmp/|/run/|/var/|/tmp/|[A-Za-z]:\\)[^\s,;]*"
-    ),
+    re.compile(r"(^|[^A-Za-z0-9])(/Users/|/home/|/root/|[A-Za-z]:\\)[^\s,;]*"),
+    re.compile(r":None/|(^|\s)(/run/|/var/|/tmp/|/private/)[^\s,;]*"),
 )
 # The SQL redaction runs on lower-cased values, so it also needs the lower-case
 # macOS home directory; the post-write guard keeps the exact case, because route
@@ -126,7 +125,7 @@ _IDENT = (
 # id inside it), so ids are folded back into a placeholder before grouping; the
 # guard would otherwise refuse the file, and the id is not a dimension anyway.
 _ENDPOINT = (
-    "regexp_replace(endpoint, "
+    "regexp_replace(regexp_replace(endpoint, '^(\\S+) /\\S*:None/', '\\1 /'), "
     "'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', '{id}', 'g')"
 )
 # Surface the event came from: 'sdk' (the default), 'api', 'cli', 'mcp' (set by each
