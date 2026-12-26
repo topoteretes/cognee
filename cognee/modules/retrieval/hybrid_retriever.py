@@ -162,9 +162,6 @@ class HybridRetriever(BaseRetriever):
             self._unified_engine,
             query_vector,
             use_truth_weight=self.use_truth_weight,
-            chunks_top_k=self.chunks_top_k,
-            node_name=self.node_name,
-            node_name_filter_operator=self.node_name_filter_operator,
         )
 
         # Personal prefers weights ride into the chunk-lane ranking only —
@@ -197,6 +194,7 @@ class HybridRetriever(BaseRetriever):
                 personal_weights=personal_weights,
                 personal_influence=get_base_config().personalization_influence,
                 collections=chunk_collections(include_dlt),
+                graph_engine=self._unified_engine.graph,
             ),
             self._retrieve_entities_and_facts(query, query_vector, include_dlt, concepts=concepts),
         )
