@@ -9,6 +9,7 @@ entry wrote into each id-keyed staging database.
 
 import contextlib
 import importlib
+import json
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -97,6 +98,15 @@ def _carried(databases, dataset_id):
     return sorted(row[1:] for row in rows)
 
 
+def _stage_under_id(databases, dataset_id, *tables, dataset="main_dataset"):
+    """What a sync under the dataset's id leaves: the file dlt attached its dataset as."""
+    path = databases / f"dlt_database_{dataset_id.hex}__{dataset}"
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        for name in ("_dlt_loads", *tables):
+            conn.execute(f'CREATE TABLE IF NOT EXISTS "{name}" (id TEXT)')
+        conn.commit()
+
+
 async def _shared(store):
     await store.records(
         _document(DATASET, "1"),
@@ -149,12 +159,14 @@ async def test_a_second_run_records_the_same_documents(store):
 
 
 @pytest.mark.asyncio
-async def test_the_one_owner_of_the_staging_carries_nothing(store):
-    """drop_name_keyed_dlt_staging handed that staging over to it, rows and cursors."""
+async def test_the_one_owner_that_received_the_staging_carries_nothing(store):
+    """drop_name_keyed_dlt_staging moved the staging to its id, rows and cursors. Here its
+    clean-up also left the name-keyed staging behind."""
     await store.records(
         _document(DATASET, "1"),
         Data(dataset_id=OTHER_DATASET, external_metadata={"source": "notion", "table_name": "x"}),
     )
+    _stage_under_id(store.databases, DATASET, "pages")
 
     await migration.migrate(_context(None))
 
@@ -163,14 +175,46 @@ async def test_the_one_owner_of_the_staging_carries_nothing(store):
 
 
 @pytest.mark.asyncio
-async def test_a_dataset_that_staged_under_its_id_carries_nothing(store):
-    """A release since staged it under its id: what it holds now is what its syncs kept."""
-    await _shared(store)
-    (store.databases / f"dlt_database_{DATASET.hex}__main_dataset").write_bytes(b"")
+async def test_an_owner_whose_namesake_was_deleted_since_still_carries(store):
+    """drop_name_keyed_dlt_staging saw two owners and handed the staging to neither. The
+    other one is gone now, which hands nothing over: the staging under the id is empty."""
+    await store.records(_document(DATASET, "1"), names={DATASET: NAMES[DATASET]})
 
     await migration.migrate(_context(DATASET))
 
-    assert _carried(store.databases, DATASET) is None
+    assert _carried(store.databases, DATASET) == [("notion", "pages", "1")]
+
+
+@pytest.mark.asyncio
+async def test_the_documents_of_a_table_staged_under_the_id_are_not_carried(store):
+    """A release since staged the table under the id: what the dataset holds of it is what
+    its syncs kept. A table it never staged there, or only in dlt's merge staging, is not
+    covered by another table, a database import or a failed run."""
+    await _shared(store)
+    _stage_under_id(store.databases, DATASET, "pages", "customers")
+    _stage_under_id(store.databases, DATASET, "blocks", dataset="main_dataset_staging")
+
+    await migration.migrate(_context(DATASET))
+
+    assert _carried(store.databases, DATASET) == [("notion", "blocks", "3")]
+
+
+@pytest.mark.asyncio
+async def test_a_later_run_keeps_what_an_earlier_one_carried(store):
+    """Once a sync staged the table, a carried document missing from it can no longer be
+    told from a deleted one: a run (after a downgrade, say) must not drop it."""
+    await _shared(store)
+    await migration.migrate(_context(DATASET))
+    _stage_under_id(store.databases, DATASET, "pages")
+
+    await migration.downgrade(_context(DATASET))
+    await migration.migrate(_context(DATASET))
+
+    assert _carried(store.databases, DATASET) == [
+        ("notion", "blocks", "3"),
+        ("notion", "pages", "1"),
+        ("notion", "pages", "2"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -219,13 +263,31 @@ async def test_a_dataset_named_like_a_dataset_id_carries_nothing(store):
 
 
 @pytest.mark.asyncio
-async def test_downgrade_deletes_the_carried_documents_of_the_dataset(store):
+async def test_downgrade_keeps_the_carried_documents(store):
     await _shared(store)
     await migration.migrate(_context(None))
 
     await migration.downgrade(_context(DATASET))
 
-    assert _carried(store.databases, DATASET) == []
+    assert len(_carried(store.databases, DATASET)) == 3
+    assert _carried(store.databases, OTHER_DATASET) == [("drive", "files", "1")]
+
+
+@pytest.mark.asyncio
+async def test_system_metadata_stored_as_json_text_is_read(store):
+    """drop_name_keyed_dlt_staging decodes it when it decides who owns the staging."""
+    await store.records(
+        _document(DATASET, "1"),
+        Data(
+            dataset_id=OTHER_DATASET,
+            system_metadata=json.dumps(
+                {"source": "drive", "table_name": "files", "external_id": "1"}
+            ),
+        ),
+    )
+
+    await migration.migrate(_context(OTHER_DATASET))
+
     assert _carried(store.databases, OTHER_DATASET) == [("drive", "files", "1")]
 
 

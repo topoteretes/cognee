@@ -246,7 +246,7 @@ MIGRATIONS: list[Migration] = [
     # The datasets that shared ambiguous name-keyed staging (drop_name_keyed_dlt_staging)
     # stage from the beginning under their ids, and a document sync forgets a stored
     # document whose row is not staged. Records the documents each held, so no sync
-    # forgets them until their rows are staged again. Reverting deletes the record.
+    # forgets them until their rows are staged again. Reverting keeps the record.
     Migration(
         slug="carry_documents_of_shared_dlt_staging",
         cognee_version="1.6.19",

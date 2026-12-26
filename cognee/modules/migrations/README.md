@@ -71,9 +71,9 @@ of them holds in `_cognee_carried_documents` of its id-keyed staging (the
 connector's sync never forgets a carried document for being missing from
 staging. It tracks the document as usual once its row is staged again, or once a
 replace load stages its whole table, so a carried document deleted at its source
-stays until then. A dataset that already synced under its UUID on an earlier
-release carries nothing: the documents its syncs forgot are gone. Never assign
-the shared database to one owner.
+stays until then. The documents of a table a dataset already synced under its
+UUID on an earlier release are not carried: the ones its syncs forgot are gone.
+Downgrading keeps the record. Never assign the shared database to one owner.
 
 Forgetting a single document leaves its source row in staging. The row moves
 with the database, and a subsequent connector sync can import the forgotten

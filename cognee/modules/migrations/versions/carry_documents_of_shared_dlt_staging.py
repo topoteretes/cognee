@@ -7,8 +7,8 @@ staged, so the first partial sync of such a dataset (the one new message of a re
 source, a windowed backfill, a run cut short) would forget every document it did not stage
 again.
 
-For each of those datasets that has not staged under its id yet, this records the documents
-it holds (the table and external id cognee wrote into their system metadata) in
+For each dataset that imported into name-keyed staging that is still in place, this records
+the documents it holds (the table and external id cognee wrote into their system metadata) in
 ``_cognee_carried_documents`` of its id-keyed staging: on PostgreSQL in the ``public`` schema
 of the staging database, created here when missing, on SQLite in the database file dlt
 attaches its datasets to. Not next to ``_cognee_document_loads``, in dlt's dataset: dlt
@@ -17,18 +17,30 @@ forgets a carried document for being missing from staging, and tracks it as usua
 row is staged again or a replace load stages its whole table
 (``resolve_dlt_sources._sync_document_source``).
 
-The one dataset that received the staging, a dataset that staged under its id since, and a
-dataset with no dlt records carry nothing. A failure fails the entry, which blocks the
-dataset's writes until a later run records the documents: a sync before that could forget
-them. ``downgrade`` deletes the dataset's carried documents.
+Name-keyed staging outlives that entry only when it was not handed over: the one dataset
+that received it carries nothing, since its staging moved to its id. Owners are not counted
+again: a namesake deleted since that entry ran does not hand the staging to the one left.
+A table the dataset staged under its id since carries nothing either: its syncs compare that
+table with its staged rows, and what it holds now is what they kept. A dataset with no dlt
+records carries nothing.
+
+A run adds to what an earlier run recorded and never removes it: once the dataset staged a
+table, a carried document of that table that is not staged again could not be told from one
+deleted at its source. For the same reason ``downgrade`` keeps the record; the releases
+before this one do not read it. A failure fails the entry, which blocks the dataset's writes
+until a later run records the documents: a sync before that could forget them.
 """
 
+import asyncio
+import contextlib
+import json
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import JSON, String, Uuid, column, inspect, select, table, text
+from sqlalchemy import JSON, String, Uuid, column, select, table, text
 
 from cognee.modules.migrations.migration import MigrationContext
 from cognee.shared.logging_utils import get_logger
@@ -46,8 +58,9 @@ _POSTGRES_MAX_NAME_LENGTH = 63
 # Where the sync reads carried documents (ingest_dlt_source.CARRIED_DOCUMENTS_TABLE).
 _FROZEN_CARRIED_TABLE = "_cognee_carried_documents"
 _FROZEN_CARRIED_SCHEMA = "public"
-# A dlt table every dataset dlt loaded into holds.
-_FROZEN_DLT_LOADS_TABLE = "_dlt_loads"
+# The dataset dlt stages a merge in, next to the one it merges into: its tables say
+# nothing about what the dataset holds.
+_FROZEN_DLT_STAGING_SUFFIX = "_staging"
 
 _frozen_datasets = table("datasets", column("id", Uuid), column("name", String))
 _frozen_data = table("data", column("dataset_id", Uuid), column("system_metadata", JSON))
@@ -66,7 +79,14 @@ def _frozen_safe_ident(dataset_name: str) -> str | None:
 
 
 def _system_metadata(stored: Any) -> dict | None:
-    """A Data row's system metadata, read as JSON; None when it is not an object."""
+    """A Data row's system metadata, read as JSON; None when it is not an object. A value
+    stored as JSON text is decoded, as drop_name_keyed_dlt_staging decodes it when it
+    decides who owns the staging."""
+    if isinstance(stored, str):
+        try:
+            stored = json.loads(stored)
+        except ValueError:
+            return None
     return stored if isinstance(stored, dict) else None
 
 
@@ -168,15 +188,33 @@ async def _name_keyed_staging_exists(relational_config: Any, safe_name: str) -> 
     return False
 
 
-async def _staged_under_id(relational_config: Any, db_name: str) -> bool:
-    """Whether dlt has loaded into the id-keyed staging ``db_name``: this entry creates the
-    database and its own table, never a dlt dataset."""
+def _sqlite_tables(paths: list[Path]) -> set[str]:
+    tables: set[str] = set()
+    for path in paths:
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+            tables.update(
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            )
+    return tables
+
+
+async def _tables_staged_under_id(relational_config: Any, db_name: str) -> set[str]:
+    """The tables dlt staged into the id-keyed staging ``db_name``, in any dataset but the
+    one it stages merges in. This entry creates the database and its own table in it (in
+    ``public`` on PostgreSQL), never a dlt dataset."""
     if relational_config.db_provider == "sqlite":
         # dlt attaches a file per dataset; the name ends in the dataset id, so the prefix
         # matches no other dataset's files.
-        return any(Path(relational_config.db_path).glob(f"{db_name}__*"))
+        paths = [
+            path
+            for path in Path(relational_config.db_path).glob(f"{db_name}__*")
+            if not path.name.endswith(("-wal", "-shm", "-journal", _FROZEN_DLT_STAGING_SUFFIX))
+        ]
+        return await asyncio.to_thread(_sqlite_tables, paths)
     if not await _pg_database_exists(db_name):
-        return False
+        return set()
     from cognee.infrastructure.databases.postgres.admin import create_pg_database_engine
 
     engine = create_pg_database_engine(
@@ -188,12 +226,17 @@ async def _staged_under_id(relational_config: Any, db_name: str) -> bool:
     )
     try:
         async with engine.connect() as connection:
-            return bool(
-                await connection.scalar(
-                    text("SELECT 1 FROM information_schema.tables WHERE table_name = :table"),
-                    {"table": _FROZEN_DLT_LOADS_TABLE},
+            result = await connection.execute(
+                text(
+                    "SELECT table_schema, table_name FROM information_schema.tables "
+                    "WHERE table_schema NOT IN ('public', 'information_schema', 'pg_catalog')"
                 )
             )
+            return {
+                table_name
+                for table_schema, table_name in result
+                if not table_schema.endswith(_FROZEN_DLT_STAGING_SUFFIX)
+            }
     finally:
         await engine.dispose()
 
@@ -229,8 +272,8 @@ async def _record(
     dataset_id: UUID,
     documents: set[tuple[str, str, str]],
 ) -> None:
-    """Write the dataset's carried documents into its id-keyed staging, replacing any an
-    earlier run wrote."""
+    """Add the dataset's carried documents to its id-keyed staging, keeping any an earlier
+    run recorded (module docstring)."""
     if relational_config.db_provider == "postgres":
         from cognee.infrastructure.databases.postgres.admin import (
             create_pg_database_if_not_exists,
@@ -256,13 +299,10 @@ async def _record(
                 )
             )
             await connection.execute(
-                text(f"DELETE FROM {carried} WHERE dataset_id = :dataset"),
-                {"dataset": str(dataset_id)},
-            )
-            await connection.execute(
                 text(
                     f"INSERT INTO {carried} (dataset_id, source, table_name, external_id) "
-                    "VALUES (:dataset, :source, :table_name, :external_id)"
+                    "VALUES (:dataset, :source, :table_name, :external_id) "
+                    "ON CONFLICT DO NOTHING"
                 ),
                 [
                     {
@@ -284,26 +324,25 @@ async def _carry(
     safe_name: str,
     every_dataset: list[tuple[UUID, str]],
 ) -> None:
-    """Record the dataset's documents when it is one of several dlt owners of the name-keyed
-    staging of ``safe_name`` and has not staged under its id yet."""
+    """Record the dataset's documents of the tables it has not staged under its id, when it
+    imported into the name-keyed staging of ``safe_name`` (module docstring)."""
     sharing = [
         other for other, other_name in every_dataset if _frozen_safe_ident(other_name) == safe_name
     ]
-    owners = await _dlt_owners(sharing)
-    if len(owners) < 2 or dataset_id not in owners:
+    if dataset_id not in await _dlt_owners(sharing):
         return
     db_name = f"{_FROZEN_STAGING_DB_PREFIX}{dataset_id.hex}"
-    if await _staged_under_id(relational_config, db_name):
-        return
-    documents = await _documents(dataset_id)
+    staged_tables = await _tables_staged_under_id(relational_config, db_name)
+    documents = {
+        document for document in await _documents(dataset_id) if document[1] not in staged_tables
+    }
     if not documents:
         return
     await _record(relational_config, db_name, dataset_id, documents)
     logger.info(
-        "Dataset %s shared the dlt staging of its name with %d other dataset(s): its %d "
+        "Dataset %s imported into dlt staging of its name that it did not receive: its %d "
         "document(s) are carried until a sync stages them again.",
         dataset_id,
-        len(owners) - 1,
         len(documents),
     )
 
@@ -331,34 +370,5 @@ async def migrate(context: MigrationContext) -> None:
 
 
 async def downgrade(context: MigrationContext) -> None:
-    """Delete the carried documents of the dataset (of every dataset in global mode)."""
-    from cognee.infrastructure.databases.relational import get_relational_config
-
-    relational_config = get_relational_config()
-    if relational_config.db_provider not in ("postgres", "sqlite"):
-        return
-    for dataset_id, _ in await _datasets(context.dataset_id):
-        db_name = f"{_FROZEN_STAGING_DB_PREFIX}{dataset_id.hex}"
-        if relational_config.db_provider == "sqlite":
-            if not Path(relational_config.db_path, db_name).is_file():
-                continue
-        elif not await _pg_database_exists(db_name):
-            continue
-        schema = None if relational_config.db_provider == "sqlite" else _FROZEN_CARRIED_SCHEMA
-        engine = _carried_engine(relational_config, db_name)
-        try:
-            async with engine.begin() as connection:
-                if await connection.run_sync(_has_carried_table, schema):
-                    await connection.execute(
-                        text(
-                            f"DELETE FROM {_carried_table(relational_config)} "
-                            "WHERE dataset_id = :dataset"
-                        ),
-                        {"dataset": str(dataset_id)},
-                    )
-        finally:
-            await engine.dispose()
-
-
-def _has_carried_table(sync_connection, schema: str | None) -> bool:
-    return inspect(sync_connection).has_table(_FROZEN_CARRIED_TABLE, schema=schema)
+    """Keep the carried documents: the releases before this one do not read them, and a
+    later run could not record again those of a table staged since (module docstring)."""
