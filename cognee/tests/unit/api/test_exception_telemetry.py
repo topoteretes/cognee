@@ -199,6 +199,9 @@ def _fake_request(method: str, path: str, path_params: dict | None = None):
 
     request = MagicMock()
     request.method = method
+    # A real Starlette request always carries the ASGI scope, and the
+    # endpoint label is read from there (#7309), not from request.url.
+    request.scope = {"path": path, "root_path": ""}
     request.url.path = path
     request.path_params = path_params or {}
     return request
@@ -356,3 +359,130 @@ class TestRealRoutesOverHttp:
         events = _events(telemetry)
         assert len(events) == 1
         assert events[0].kwargs["additional_properties"]["endpoint"] == "POST /api/v1/search"
+
+
+class TestSocketPathNeverLeaks:
+    """#7309: on a Unix-domain socket with no Host header, ``request.url``
+    is built from the socket's filesystem path. The event must carry the
+    route from the ASGI scope, and never a filesystem-looking path."""
+
+    def _request(self, scope, url_path):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            method="GET",
+            scope=scope,
+            url=SimpleNamespace(path=url_path),
+            path_params={},
+            state=SimpleNamespace(user=None),
+        )
+
+    def _endpoint_of(self, request):
+        with patch(TELEMETRY_TARGET) as telemetry:
+            send_api_exception_telemetry(request, RuntimeError("x"), 500)
+        events = _events(telemetry)
+        assert len(events) == 1
+        return events[0].kwargs["additional_properties"]["endpoint"]
+
+    def test_uds_request_reports_scope_route_not_socket_path(self):
+        request = self._request(
+            {"path": "/api/v1/datasets", "root_path": ""},
+            "/run/cognee/cognee.sock/api/v1/datasets",
+        )
+        assert self._endpoint_of(request) == "GET /api/v1/datasets"
+
+    def test_root_path_prefix_in_scope_path_is_kept_once(self):
+        # scope["path"] already includes the root_path prefix.
+        request = self._request(
+            {"path": "/api/v1/datasets", "root_path": "/api/v1"},
+            "/api/v1/datasets",
+        )
+        assert self._endpoint_of(request) == "GET /api/v1/datasets"
+
+    def test_normal_request_reports_its_route(self):
+        request = self._request(
+            {"path": "/api/v1/datasets", "root_path": ""},
+            "/api/v1/datasets",
+        )
+        assert self._endpoint_of(request) == "GET /api/v1/datasets"
+
+    def test_root_path_prefix_kept_once_in_label_for_unmatched_route(self):
+        # Label only (no HTTP 404 is driven here): behind a proxy with
+        # root_path=/api, an unmatched /v1/boom arrives with scope["path"]
+        # already carrying the prefix; the label keeps it exactly once
+        # rather than doubling root_path or dropping it.
+        request = self._request(
+            {"path": "/api/v1/boom", "root_path": "/api"},
+            "/api/v1/boom",
+        )
+        assert self._endpoint_of(request) == "GET /api/v1/boom"
+
+    def test_query_string_never_rides_along(self):
+        # The scope path excludes the query string by construction; pin that
+        # a token present in the request URL cannot reach the event.
+        request = self._request(
+            {"path": "/api/v1/search", "root_path": ""},
+            "/api/v1/search?token=secret-token-value",
+        )
+        endpoint = self._endpoint_of(request)
+        assert endpoint == "GET /api/v1/search"
+        assert "secret-token-value" not in endpoint
+        assert "?" not in endpoint
+
+    @pytest.mark.parametrize(
+        "path", ["/run/cognee.sock", "/var/run/cognee.sock", "/tmp/cognee.sock"]
+    )
+    def test_filesystem_path_without_scope_is_unmatched(self, path):
+        # No url.path fallback: that is where the socket path leaks from.
+        request = self._request({}, path)
+        assert self._endpoint_of(request) == "GET unmatched"
+
+    @pytest.mark.parametrize("scope", [{}, {"root_path": "/api"}, {"path": ""}, None])
+    def test_missing_scope_path_is_unmatched(self, scope):
+        request = self._request(scope, "/api/v1/datasets")
+        assert self._endpoint_of(request) == "GET unmatched"
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/run/cognee.sock",
+            "/var/run/cognee.sock",
+            "/tmp/cognee.sock",
+            # Sockets under a home directory, /opt or /srv (and the macOS
+            # equivalents) are filesystem paths too, never routes.
+            "/home/alice/cognee.sock",
+            "/opt/cognee/cognee.sock",
+            "/srv/cognee.sock",
+            "/root/cognee.sock",
+            "/Users/alice/cognee.sock",
+            "/private/tmp/cognee.sock",
+            # The scope path is not normalized, so these dodge a raw
+            # startswith guard; /%2Frun%2Fevil decodes to //run/evil.
+            "//run/evil",
+            "/./run/evil",
+            "/%2Frun%2Fevil",
+            "//tmp/evil",
+            "/./var/evil",
+            # The bare roots, and forms that normalize to them, must not
+            # slip past a guard that only matches "/run/" with a slash.
+            "/run",
+            "/var",
+            "/tmp",
+            "/run/.",
+            "/var/.",
+            "/tmp/.",
+            "/%2Frun",
+        ],
+    )
+    def test_filesystem_path_in_scope_is_unmatched(self, path):
+        request = self._request({"path": path, "root_path": ""}, path)
+        assert self._endpoint_of(request) == "GET unmatched"
+
+    @pytest.mark.parametrize(
+        "path", ["/runtime", "/tmpfile", "/varnish/status", "/homebase/status"]
+    )
+    def test_route_sharing_filesystem_spelling_is_not_unmatched(self, path):
+        # Only the exact roots and paths under them are filesystem paths;
+        # a route that merely starts with the same letters still reports.
+        request = self._request({"path": path, "root_path": ""}, path)
+        assert self._endpoint_of(request) == f"GET {path}"
