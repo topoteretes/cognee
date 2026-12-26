@@ -15,6 +15,7 @@ from cognee.modules.retrieval.hybrid.pairs import (
 )
 from cognee.modules.retrieval.hybrid.ranking import rank_chunk_summary_pairs
 from cognee.modules.retrieval.hybrid.results import payload_matches_node_filter
+from cognee.modules.retrieval.hybrid.truth import load_truth_state_for_ids
 from cognee.modules.retrieval.utils.results import display_value, payload, result_id
 from cognee.shared.logging_utils import get_logger
 
@@ -48,6 +49,7 @@ async def retrieve_hybrid_chunks(
     personal_weights: dict | None = None,
     personal_influence: float = 0.0,
     collections: tuple[str, ...] = chunk_collections(include_dlt_rows=False),
+    graph_engine: Any = None,
 ) -> dict[str, Any]:
     candidate_limit = chunk_candidate_limit(chunks_top_k)
     summary_limit = summary_candidate_limit(chunks_top_k, text_summaries_top_k)
@@ -88,6 +90,19 @@ async def retrieve_hybrid_chunks(
         )
         attach_source_chunks(pairs, source_chunks)
 
+    if (
+        chunks_top_k > 0
+        and use_truth_weight
+        and q_coords
+        and current_truth_epoch is not None
+        and truth_state_by_id is None
+        and graph_engine is not None
+    ):
+        truth_state_by_id = await load_truth_state_for_ids(
+            graph_engine,
+            _candidate_chunk_ids(pairs),
+        )
+
     ranked_pairs = rank_chunk_summary_pairs(
         pairs,
         chunks_top_k,
@@ -111,6 +126,18 @@ async def retrieve_hybrid_chunks(
         "chunks": [pair["chunk"] for pair in ranked_pairs if pair["chunk"] is not None],
         "chunk_summaries": summary_text_by_chunk_id(ranked_pairs),
     }
+
+
+def _candidate_chunk_ids(pairs: Iterable[dict[str, Any]]) -> list[str]:
+    """Distinct chunk IDs for assembled candidate pairs that carry a chunk."""
+    return list(
+        dict.fromkeys(
+            chunk_id
+            for pair in pairs
+            if pair.get("chunk") is not None
+            and (chunk_id := display_value(pair.get("chunk_id")) or result_id(pair["chunk"]))
+        )
+    )
 
 
 def chunk_candidate_limit(chunks_top_k: int) -> int:
