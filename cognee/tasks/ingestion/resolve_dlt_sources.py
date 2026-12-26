@@ -48,10 +48,12 @@ from .dlt_utils import (
 from .ingest_dlt_source import (
     DocumentRead,
     StagedSource,
+    carried_documents,
     committed_document_loads,
     ingest_dlt_source,
     read_staged_documents,
     record_committed_document_loads,
+    release_carried_documents,
     require_valid_write_disposition,
     stage_dlt_source,
     staged_document_keys,
@@ -646,6 +648,8 @@ class _DocumentSync:
     ``loads`` are the (table, dlt load) pairs its staged rows carry, recorded once the add
     committed; None when the source staged no table, so there is nothing to record.
     ``seen`` are the ids of the source's stored documents when the sync resolved.
+    ``released`` are the (table, external id) pairs of carried documents
+    (``carried_documents``) this sync tracks as usual: staged again, or of a replaced table.
     """
 
     items: list[DataItem]
@@ -655,6 +659,7 @@ class _DocumentSync:
     staged: StagedSource
     loads: frozenset[tuple[str, str]] | None
     seen: frozenset[UUID] = frozenset()
+    released: frozenset[tuple[str, str]] = frozenset()
 
 
 async def _sync_document_source(
@@ -672,6 +677,9 @@ async def _sync_document_source(
     no stored document (forgotten here, an add that failed) or two. The rest were read
     and committed by an earlier sync. Stale: stored documents whose row left staging or
     was read again. A table holding a document with no external id is compared whole.
+    A carried document (``carried_documents``) whose row is not staged is never stale: it
+    predates this staging. It is tracked as usual once its row is staged, or when a
+    replace load stages its whole table.
     """
     source_tag = document_source_tag(dlt_item)
     staged = await stage_dlt_source(
@@ -691,6 +699,13 @@ async def _sync_document_source(
         table: None if table_keys is None else _document_read(table, table_keys, committed, stored)
         for table, table_keys in keys.items()
     }
+    carried = await carried_documents(staged, dataset_id, source_tag)
+    released = {
+        (table, key)
+        for table, key in carried
+        if write_disposition == "replace" or (keys[table] is not None and key in keys[table])
+    }
+    still_carried = carried - released
     rows = await read_staged_documents(staged, to_read, primary_key)
     # Dataset-scoped ids with the pre-scoping adoption probe: rows are
     # dataset-scoped with id as primary key, so a dataset-free
@@ -711,7 +726,8 @@ async def _sync_document_source(
     stale_ids = {
         data_id
         for (table, key), data_ids in stored.items()
-        if _replaced_or_gone(keys[table], table, key, read_keys)
+        if (table, key) not in still_carried
+        and _replaced_or_gone(keys[table], table, key, read_keys)
         for data_id in data_ids
         if data_id not in fresh_ids
     }
@@ -728,6 +744,7 @@ async def _sync_document_source(
             for _, load in table_keys.values()
         ),
         seen=frozenset(data_id for data_ids in stored.values() for data_id in data_ids),
+        released=frozenset(released),
     )
 
 
@@ -756,7 +773,9 @@ async def _settle_document_syncs(
     stale ones it forgot; otherwise another sync's sweep took one, and recording would hide
     its key from later syncs, so the pairs of the sync's tables are cleared instead. A fresh
     document that is gone needs no check: the next sync reads its key by id. Under the
-    dataset lock, so no other sweep runs between the check and the record.
+    dataset lock, so no other sweep runs between the check and the record. The carried
+    documents a sync released stop being carried first: a write that fails leaves them
+    carried and the loads unrecorded, for the next sync to decide again.
     """
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.infrastructure.locks import dataset_lock
@@ -778,6 +797,9 @@ async def _settle_document_syncs(
         for sync in syncs:
             if sync.loads is None:
                 continue
+            if sync.released:
+                (source_tag,) = {source for source, _ in sync.scopes}
+                await release_carried_documents(sync.staged, dataset_id, source_tag, sync.released)
             relied_on = sync.seen - stale_ids
             async with get_relational_engine().get_async_session() as session:
                 stored = await get_existing_data_ids(session, list(relied_on), dataset_id)

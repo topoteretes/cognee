@@ -8,7 +8,10 @@ and a real SQLite store; ``_commit`` stands in for the add pipeline and the clea
 runs once that pipeline completed is awaited after it.
 """
 
+import contextlib
 import importlib
+import shutil
+import sqlite3
 from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
@@ -29,6 +32,9 @@ from cognee.tasks.ingestion.dlt_utils import DOCUMENT_SOURCE_ATTR
 ingest = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
 resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
 unique_id_module = importlib.import_module("cognee.modules.data.methods.get_unique_data_id")
+carry = importlib.import_module(
+    "cognee.modules.migrations.versions.carry_documents_of_shared_dlt_staging"
+)
 by_ids_module = importlib.import_module("cognee.modules.data.methods.get_dataset_data_by_ids")
 
 USER = SimpleNamespace(id=UUID(int=1), tenant_id=None)
@@ -155,6 +161,7 @@ async def sync(tmp_path, monkeypatch):
     run.resource = resource
     run.sources = lambda sources: sync_sources(sources, True, DATASET)
     run.engine = engine
+    run.root = tmp_path
     run.stored = lambda dataset_id=DATASET: _stored(engine, dataset_id)
     run.names = lambda: _names(engine)
     run.forget = lambda key: _forget_key(engine, key)
@@ -702,3 +709,103 @@ async def _store_rows(engine, dataset_id, count):
         )
         await session.commit()
     return ids
+
+
+# ── documents carried from shared name-keyed staging ─────────────────────────
+
+
+def _start_staging_over(root):
+    """What a dataset that shared the staging of its name meets after the upgrade: the
+    shared staging stayed with the name, so its staging under its id starts empty."""
+    for path in root.glob(f"dlt_database_{DATASET.hex}*"):
+        path.unlink()
+    shutil.rmtree(root / "p", ignore_errors=True)
+
+
+async def _carry(root, keys, source="notes"):
+    """Record what carry_documents_of_shared_dlt_staging records for the dataset."""
+    config = SimpleNamespace(db_provider="sqlite", db_path=str(root))
+    await carry._record(
+        config, f"dlt_database_{DATASET.hex}", DATASET, {(source, "docs", key) for key in keys}
+    )
+
+
+def _carried(root):
+    with contextlib.closing(sqlite3.connect(root / f"dlt_database_{DATASET.hex}")) as conn:
+        rows = conn.execute("SELECT external_id FROM _cognee_carried_documents").fetchall()
+    return sorted(row[0] for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_without_a_carry_staging_that_starts_over_loses_what_a_sync_misses(sync):
+    """Why documents are carried: a partial sync into staging that starts empty forgets the
+    stored documents it does not stage."""
+    await sync([_row(key) for key in "abc"])
+    _start_staging_over(sync.root)
+
+    await sync([_row("d")])
+
+    assert sorted(await sync.stored()) == ["d"]
+
+
+@pytest.mark.asyncio
+async def test_a_partial_sync_keeps_the_carried_documents(sync):
+    await sync([_row(key) for key in "abc"])
+    before = await sync.stored()
+    _start_staging_over(sync.root)
+    await _carry(sync.root, "abc")
+
+    partial = await sync([_row("d")])
+
+    assert partial.forgotten == set()
+    after = await sync.stored()
+    assert sorted(after) == ["a", "b", "c", "d"]
+    assert all(after[key] == before[key] for key in "abc")
+    assert _carried(sync.root) == ["a", "b", "c"]
+
+
+@pytest.mark.asyncio
+async def test_a_carried_document_staged_again_is_tracked_as_usual(sync):
+    await sync([_row(key) for key in "abc"])
+    before = await sync.stored()
+    _start_staging_over(sync.root)
+    await _carry(sync.root, "abc")
+
+    edited = await sync([_row("a", "v2")])
+
+    assert edited.forgotten == {before["a"]}
+    assert _carried(sync.root) == ["b", "c"]
+
+    await sync([{"id": "a", "_deleted": True}])
+
+    assert sorted(await sync.stored()) == ["b", "c"]
+
+
+@pytest.mark.asyncio
+async def test_a_replace_load_stops_carrying_its_table(sync):
+    """A replace load stages the whole table: what it does not stage is gone at the source."""
+    dlt = pytest.importorskip("dlt")
+    await sync([_row(key) for key in "abc"])
+    _start_staging_over(sync.root)
+    await _carry(sync.root, "abc")
+
+    @dlt.resource(name="docs", write_disposition="replace")
+    def docs():
+        yield _row("d")
+
+    await sync.source(docs())
+
+    assert sorted(await sync.stored()) == ["d"]
+    assert _carried(sync.root) == []
+
+
+@pytest.mark.asyncio
+async def test_documents_carried_for_another_source_keep_nothing_of_this_one(sync):
+    await sync([_row(key) for key in "abc"])
+    _start_staging_over(sync.root)
+    await _carry(sync.root, "abc", source="drive")
+
+    await sync([_row("d")])
+
+    assert sorted(await sync.stored()) == ["d"]
+    assert _carried(sync.root) == ["a", "b", "c"]

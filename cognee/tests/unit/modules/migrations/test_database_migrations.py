@@ -158,6 +158,7 @@ def test_shipped_slugs_are_pinned():
         "pgvector_bit_indexes",
         "drop_name_keyed_dlt_staging",
         "drop_stale_chunk_evidence",
+        "carry_documents_of_shared_dlt_staging",
     ]
 
 

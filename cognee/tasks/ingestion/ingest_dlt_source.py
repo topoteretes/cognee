@@ -825,6 +825,13 @@ def _staging_url(relational_config, dlt_db_name: str, dataset_name: str):
         # DLT creates a separate SQLite file: {db_name}__{dataset_name}
         dlt_sqlite_db_name = f"{dlt_db_name}__{dataset_name}"
         return f"sqlite+aiosqlite:///{os.path.join(relational_config.db_path, dlt_sqlite_db_name)}"
+    return _staging_database_url(relational_config, dlt_db_name)
+
+
+def _staging_database_url(relational_config, dlt_db_name: str):
+    """The URL of the staging database itself: on SQLite the file dlt attaches its datasets to."""
+    if relational_config.db_provider == "sqlite":
+        return f"sqlite+aiosqlite:///{os.path.join(relational_config.db_path, dlt_db_name)}"
     return URL.create(
         "postgresql+asyncpg",
         username=relational_config.db_username,
@@ -844,15 +851,20 @@ def _qualified_table(relational_config, table_name: str) -> str:
 
 
 @asynccontextmanager
-async def _staging_connection(staged: StagedSource) -> AsyncIterator[Any]:
-    engine = create_async_engine(
-        _staging_url(staged.relational_config, staged.dlt_db_name, staged.dataset_name)
-    )
+async def _connection(url) -> AsyncIterator[Any]:
+    engine = create_async_engine(url)
     try:
         async with engine.begin() as conn:
             yield conn
     finally:
         await engine.dispose()
+
+
+def _staging_connection(staged: StagedSource):
+    """A transaction on the database the staged dataset's tables live in."""
+    return _connection(
+        _staging_url(staged.relational_config, staged.dlt_db_name, staged.dataset_name)
+    )
 
 
 # A document's id in its source: ``external_id`` on its Data row, the key a document
@@ -1047,6 +1059,86 @@ async def record_committed_document_loads(
                     for table_name, load_id in sorted(loads)
                 ],
             )
+
+
+# cognee's table of the documents a dataset held before it staged under its id, when
+# several datasets of its name imported into the name-keyed staging it replaced
+# (migration carry_documents_of_shared_dlt_staging). A document sync forgets a stored
+# document whose row is not staged; it never forgets a carried one for that, until the
+# row is staged again or a replace load stages its whole table. In the dataset's staging
+# database, so it goes when that is dropped, but outside dlt's dataset, whose normalized
+# name is not known before dlt first runs: in ``public`` on PostgreSQL, in the database
+# file dlt attaches its datasets to on SQLite. Only that migration writes rows.
+CARRIED_DOCUMENTS_TABLE = "_cognee_carried_documents"
+
+
+def _carried_documents_schema(relational_config) -> str | None:
+    return None if relational_config.db_provider == "sqlite" else "public"
+
+
+def _carried_documents_table(relational_config) -> str:
+    """The carried documents table for SQL: schema-qualified on PostgreSQL, bare on SQLite."""
+    schema_name = _carried_documents_schema(relational_config)
+    table = _quote_identifier(CARRIED_DOCUMENTS_TABLE)
+    return table if schema_name is None else f"{_quote_identifier(schema_name)}.{table}"
+
+
+def _staging_database_connection(staged: StagedSource):
+    """A transaction on the staging database itself (``_staging_database_url``)."""
+    return _connection(_staging_database_url(staged.relational_config, staged.dlt_db_name))
+
+
+async def carried_documents(
+    staged: StagedSource, dataset_id: UUID, source_tag: str
+) -> set[tuple[str, str]]:
+    """The (table, external id) pairs of the dataset's carried documents of ``source_tag``
+    in the tables this sync staged; empty when nothing was carried."""
+    schema_name = _carried_documents_schema(staged.relational_config)
+    async with _staging_database_connection(staged) as conn:
+        exists = await conn.run_sync(
+            lambda sync_conn: inspect(sync_conn).has_table(
+                CARRIED_DOCUMENTS_TABLE, schema=schema_name
+            )
+        )
+        if not exists:
+            return set()
+        result = await conn.execute(
+            text(
+                "SELECT table_name, external_id "
+                f"FROM {_carried_documents_table(staged.relational_config)} "
+                "WHERE dataset_id = :dataset AND source = :source AND table_name IN :tables"
+            ).bindparams(bindparam("tables", value=list(staged.schema), expanding=True)),
+            {"dataset": str(dataset_id), "source": source_tag},
+        )
+        return {(row[0], row[1]) for row in result}
+
+
+async def release_carried_documents(
+    staged: StagedSource,
+    dataset_id: UUID,
+    source_tag: str,
+    documents: frozenset[tuple[str, str]],
+) -> None:
+    """Stop carrying these (table, external id) pairs: a sync tracks them as usual now."""
+    if not documents:
+        return
+    async with _staging_database_connection(staged) as conn:
+        await conn.execute(
+            text(
+                f"DELETE FROM {_carried_documents_table(staged.relational_config)} "
+                "WHERE dataset_id = :dataset AND source = :source "
+                "AND table_name = :table_name AND external_id = :external_id"
+            ),
+            [
+                {
+                    "dataset": str(dataset_id),
+                    "source": source_tag,
+                    "table_name": table_name,
+                    "external_id": external_id,
+                }
+                for table_name, external_id in sorted(documents)
+            ],
+        )
 
 
 async def _read_rows_from_tables(
