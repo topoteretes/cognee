@@ -8,6 +8,7 @@ would corrupt the databases, not protect them.
 """
 
 import os
+import posixpath
 
 from cognee.base_config import get_base_config
 from cognee.infrastructure.files.storage.get_storage_config import get_storage_config
@@ -26,8 +27,10 @@ def _same_or_within(path: str, root: str) -> bool:
         if path_scheme != root_scheme:
             return False
         prefix = f"{path_scheme}://"
-        path_key = path[len(prefix) :].rstrip("/")
-        root_key = root[len(prefix) :].rstrip("/")
+        path_key = posixpath.normpath(path[len(prefix) :].replace("\\", "/")).rstrip("/")
+        root_key = posixpath.normpath(root[len(prefix) :].replace("\\", "/")).rstrip("/")
+        if not root_key or root_key == ".":
+            return False
         return path_key == root_key or path_key.startswith(root_key + "/")
 
     resolved_path = os.path.realpath(os.path.expanduser(get_parsed_path(path)))
