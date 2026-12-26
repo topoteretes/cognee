@@ -677,6 +677,8 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
             "/run/cognee.sock/api/v1/health",
             "/var/run/cognee.sock/api/v1/health",
             "/tmp/cognee.sock/api/v1/health",
+            "/private/var/folders/xx/cognee.sock/api/v1/health",
+            "/private/tmp/cognee.sock/api/v1/health",
         ):
             with self.subTest(model=model):
                 self.connection.execute("DELETE FROM analytics.main.pipeline_events")
