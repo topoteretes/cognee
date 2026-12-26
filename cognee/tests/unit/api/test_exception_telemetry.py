@@ -194,12 +194,34 @@ def test_parameter_value_equal_to_a_static_segment_is_not_confused():
     assert _endpoint(request) == "GET /api/v1/datasets/{dataset_id}/graph"
 
 
+def test_unix_socket_path_in_request_url_is_not_reported():
+    from cognee.api.exception_telemetry import _endpoint
+
+    route = "/api/v1/datasets/abc-123/graph"
+    request = _fake_request("GET", route, {"dataset_id": "abc-123"})
+    request.scope["root_path"] = "/gateway"
+    request.url.path = f"/run/cognee.sock/gateway{route}"
+
+    assert _endpoint(request) == "GET /gateway/api/v1/datasets/{dataset_id}/graph"
+
+
+def test_empty_scope_path_is_reported_as_unmatched_route():
+    from cognee.api.exception_telemetry import _endpoint
+
+    request = _fake_request("GET", "/api/v1/should-not-be-used")
+    request.scope["root_path"] = "/gateway"
+    request.scope["path"] = ""
+
+    assert _endpoint(request) == "GET unmatched"
+
+
 def _fake_request(method: str, path: str, path_params: dict | None = None):
     from unittest.mock import MagicMock
 
     request = MagicMock()
     request.method = method
     request.url.path = path
+    request.scope = {"root_path": "", "path": path}
     request.path_params = path_params or {}
     return request
 

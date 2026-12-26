@@ -41,7 +41,13 @@ def _endpoint(request) -> str:
     if request is None:
         return f"UNKNOWN {UNMATCHED_ROUTE}"
     method = getattr(request, "method", None) or "UNKNOWN"
-    path = getattr(getattr(request, "url", None), "path", None)
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and scope.get("path") is not None:
+        root_path = scope.get("root_path") or ""
+        scope_path = scope["path"]
+        path = f"{root_path.rstrip('/')}/{scope_path.lstrip('/')}" if scope_path else ""
+    else:
+        path = getattr(getattr(request, "url", None), "path", None)
     if not path:
         return f"{method} {UNMATCHED_ROUTE}"
     params = dict(getattr(request, "path_params", None) or {})
