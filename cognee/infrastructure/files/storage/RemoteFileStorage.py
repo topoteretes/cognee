@@ -362,20 +362,30 @@ class RemoteFileStorage(Storage, Generic[FileSystemT]):
 
             - tree_path (str): The root path of the directory tree to be removed.
         """
+        root = posixpath.normpath(self._root()).rstrip("/")
         if root_path is None:
-            root_path = posixpath.normpath(self._root()).rstrip("/")
+            target_path = root
         else:
-            root_path = self._full_path(root_path)
+            if not root_path.strip():
+                raise ValueError(
+                    "Refusing to remove_all with an empty path; pass None to clear the storage root."
+                )
+            target_path = self._full_path(root_path)
+            if target_path == root:
+                raise ValueError(
+                    "Refusing to remove_all at the storage root via a relative path; "
+                    "pass None to clear the storage root."
+                )
 
-        if "/" not in root_path.strip("/"):
+        if "/" not in target_path.strip("/"):
             # rm on a bare bucket or container deletes it too (s3fs, and adlfs through
             # delete_container), with whatever else it holds.
             raise CogneeConfigurationError(
-                f"Refusing to delete the whole bucket or container {self._uri(root_path)}.",
+                f"Refusing to delete the whole bucket or container {self._uri(target_path)}.",
                 remediation="Put the storage root under a prefix, such as "
-                f"{self._uri(root_path)}/cognee/data.",
+                f"{self._uri(target_path)}/cognee/data.",
             )
         try:
-            await self._call(self.fs.rm, root_path, recursive=True)
+            await self._call(self.fs.rm, target_path, recursive=True)
         except FileNotFoundError:
             pass

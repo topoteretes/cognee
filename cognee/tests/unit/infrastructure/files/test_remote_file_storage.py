@@ -123,6 +123,26 @@ async def test_path_traversal_and_leading_slash_are_rejected(storage, bad_path):
         await storage.remove_all(bad_path)
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "",
+        "   ",
+        ".",
+        "./",
+        "sub/..",
+    ],
+)
+@pytest.mark.asyncio
+async def test_remove_all_rejects_empty_or_root_resolving_paths(storage, bad_path):
+    await storage.store("kept/a.txt", "a")
+
+    with pytest.raises(ValueError, match="pass None to clear the storage root"):
+        await storage.remove_all(bad_path)
+
+    assert await storage.file_exists("kept/a.txt")
+
+
 def test_encryption_scope_normalizes_remote_traversal():
     from cognee.infrastructure.files.encryption.scope import _same_or_within
 
