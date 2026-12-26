@@ -37,7 +37,7 @@ class PersonModel(BaseModel):
 # ---- Helpers ----
 
 
-def _make_mock_response(content: str) -> MagicMock:
+def _make_mock_response(content: str | None) -> MagicMock:
     """Build a mock LiteLLM ``ModelResponse`` with the given message content."""
     message = MagicMock()
     message.content = content
@@ -409,15 +409,18 @@ async def test_terminal_quota_error_is_not_retried(response_model, monkeypatch):
     LLMQuotaExceededError (shared llm_retry_condition, SDK-1222)."""
     import litellm
 
-    from cognee.infrastructure.llm import overload_policy as overload_policy_module
+    from cognee.infrastructure.llm import config as llm_config_module
     from cognee.infrastructure.llm.structured_output_framework.litellm_native.native_adapter import (
         NativeLiteLLMAdapter,
     )
+    from cognee.shared.overload_policy import OverloadPolicy
 
-    # A RateLimitError opens an overload episode on the process-wide policy, which
-    # paces later tests through the shared limiter; keep that episode test-local.
+    # A RateLimitError starts throttling on the process-wide policy, which paces
+    # later tests through the shared limiter; keep that throttling test-local.
     monkeypatch.setattr(
-        overload_policy_module, "llm_overload_policy", overload_policy_module.OverloadPolicy()
+        llm_config_module,
+        "llm_overload_policy",
+        OverloadPolicy(llm_config_module.llm_pacing_budget),
     )
 
     adapter = NativeLiteLLMAdapter(
@@ -818,3 +821,82 @@ async def test_native_validation_error_routes_to_json_fallback(_clean_demotions)
     # fallback — NOT a tenacity re-send of the native request.
     assert mock_acompletion.call_count == 2
     assert mock_acompletion.call_args_list[1].kwargs["response_format"] == {"type": "json_object"}
+
+
+class _DefaultsOnlyGraph(BaseModel):
+    """Every field has a default, like KnowledgeGraph: ``{}`` validates as an empty instance."""
+
+    nodes: list[str] = []
+
+
+@pytest.mark.asyncio
+async def test_empty_native_reply_is_not_an_empty_result(_clean_demotions):
+    """No content (reasoning spent the whole output budget) is a failed call, not an empty graph."""
+    adapter = _schema_adapter()
+    mock_acompletion = AsyncMock(
+        side_effect=[_make_mock_response(None), _make_mock_response('{"nodes": ["Alice"]}')]
+    )
+    with patch("litellm.acompletion", mock_acompletion):
+        result = await adapter.acreate_structured_output(
+            text_input="Alice met Bob.",
+            system_prompt="Extract a graph.",
+            response_model=_DefaultsOnlyGraph,
+        )
+
+    assert result.nodes == ["Alice"]
+    assert mock_acompletion.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_empty_json_fallback_reply_is_retried_not_returned(_clean_demotions):
+    """An empty reply on the prompted-JSON path is retried like any invalid one, never ``{}``."""
+    adapter = _schema_adapter()
+    mock_acompletion = AsyncMock(
+        side_effect=[
+            _make_mock_response("not json"),
+            _make_mock_response(None),
+            _make_mock_response('{"nodes": ["Alice"]}'),
+        ]
+    )
+    with patch("litellm.acompletion", mock_acompletion):
+        result = await adapter.acreate_structured_output(
+            text_input="Alice met Bob.",
+            system_prompt="Extract a graph.",
+            response_model=_DefaultsOnlyGraph,
+        )
+
+    assert result.nodes == ["Alice"]
+    assert mock_acompletion.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_persistently_empty_reply_raises_a_clear_error(_clean_demotions):
+    """When every reply is empty, the error names the model and where the tokens went."""
+    from cognee.infrastructure.llm.exceptions import LLMEmptyResponseError
+
+    empty_response = _make_mock_response(None)
+    empty_response.choices[0].finish_reason = "stop"
+    empty_response.usage.completion_tokens = 23653
+    empty_response.usage.completion_tokens_details.reasoning_tokens = 23653
+    mock_acompletion = AsyncMock(return_value=empty_response)
+
+    # _acreate_structured, not the public method: its tenacity retry would
+    # repeat this for the 240s floor.
+    with patch("litellm.acompletion", mock_acompletion), pytest.raises(LLMEmptyResponseError) as e:
+        await _schema_adapter()._acreate_structured(
+            "Alice met Bob.",
+            "Extract a graph.",
+            _DefaultsOnlyGraph,
+            model="openai/gpt-5-mini",
+            api_key="test-key",
+            endpoint=None,
+            api_version=None,
+        )
+
+    assert "openai/gpt-5-mini returned an empty reply" in e.value.message
+    assert "finish_reason=stop" in e.value.message
+    assert "reasoning_tokens=23653" in e.value.message
+    # One native call, then every self-correction attempt of the JSON fallback.
+    assert mock_acompletion.call_count == 4
+    retry_prompt = mock_acompletion.call_args_list[-1].kwargs["messages"][1]["content"]
+    assert "Your previous response was empty" in retry_prompt

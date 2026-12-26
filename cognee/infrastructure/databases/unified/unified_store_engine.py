@@ -29,7 +29,7 @@ class UnifiedStoreEngine(GraphVectorStoreInterface):
     """Facade that wraps graph and vector engines with capability flags.
 
     For separate backends (e.g. Ladybug + LanceDB), holds two independent engine
-    instances.  For hybrid backends (e.g. Neptune Analytics), both properties
+    instances.  For hybrid backends (one store for both roles), both properties
     point to the same adapter object.
 
     The pipeline can check ``has_capability()`` to decide whether to optimise
@@ -80,6 +80,36 @@ class UnifiedStoreEngine(GraphVectorStoreInterface):
     @property
     def is_same_backend(self) -> bool:
         return self._graph is not None and self._graph is self._vector
+
+    async def nearest_neighbors(
+        self,
+        node_ids: list[str],
+        query_vector: list[float],
+        collections_by_type: dict[str, str],
+        limit: int,
+    ) -> list[str]:
+        """The ids of each node's graph neighbours nearest ``query_vector``, up to
+        ``limit`` of each node type, read by one store that holds both the edges and
+        the vectors.
+
+        ``collections_by_type`` maps a node type name to the vector collection its nodes
+        are scored from; a type whose collection does not exist is left out.
+        """
+        if not self.has_capability(EngineCapability.HYBRID_SEARCH):
+            raise RuntimeError(
+                "This UnifiedStoreEngine has no HYBRID_SEARCH capability. "
+                "Check has_capability(EngineCapability.HYBRID_SEARCH) before calling "
+                ".nearest_neighbors()"
+            )
+        tables = await self.vector.scoring_tables(
+            sorted(set(collections_by_type.values())), query_vector
+        )
+        tables_by_type = {
+            type_name: tables[collection]
+            for type_name, collection in collections_by_type.items()
+            if collection in tables
+        }
+        return await self.graph.nearest_neighbors(node_ids, tables_by_type, limit)
 
     def supports_graph_provenance_delete(self) -> bool:
         """Return True when this engine can perform graph-provenance delete/rollback.
@@ -165,38 +195,20 @@ class UnifiedStoreEngine(GraphVectorStoreInterface):
 
         Chunk-scoped ownership (source_ref:v2) means a document's artifacts
         may carry only their producing chunk's ref; deleting by the v1 key
-        alone would strand them. The dataset's ref maps are filtered to refs
-        whose data id is this document — any version — and the planner
-        deletes what is left unowned, detaching shared output.
+        alone would strand them. The graph is asked for the refs whose data id
+        is this document — any version — and the planner deletes what is left
+        unowned, detaching shared output. Asking for the whole dataset's refs
+        and filtering them here made one document's delete cost what the
+        dataset holds.
         """
         if not self.supports_graph_provenance_delete():
             raise UnsupportedProvenanceCapability()
-        from cognee.infrastructure.databases.provenance import parse_source_ref_key
 
         graph = self.graph
         vector = self.vector
 
-        def _document_refs(refs) -> list:
-            selected = []
-            for ref in refs:
-                try:
-                    parsed = parse_source_ref_key(ref)
-                except ValueError:
-                    continue
-                if str(parsed.data_id) == str(data_id):
-                    selected.append(ref)
-            return selected
-
-        refs_by_node = {
-            node_id: document_refs
-            for node_id, refs in (await graph.find_node_source_refs_by_dataset(dataset_id)).items()
-            if (document_refs := _document_refs(refs))
-        }
-        refs_by_edge = {
-            edge: document_refs
-            for edge, refs in (await graph.find_edge_source_refs_by_dataset(dataset_id)).items()
-            if (document_refs := _document_refs(refs))
-        }
+        refs_by_node = await graph.find_node_source_refs_by_data(dataset_id, data_id)
+        refs_by_edge = await graph.find_edge_source_refs_by_data(dataset_id, data_id)
 
         node_data = await graph.get_node_delete_data(list(refs_by_node.keys()))
         edge_data = await graph.get_edge_delete_data(list(refs_by_edge.keys()))

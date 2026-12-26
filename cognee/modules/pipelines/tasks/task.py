@@ -10,7 +10,9 @@ class BoundTask:
 
     Created by calling a TaskSpec. The first positional argument (pipeline data)
     is supplied at execution time by run_pipeline; all other kwargs are captured
-    at definition time.
+    at definition time. run_pipeline merges the captured kwargs into the inner
+    Task (``Task.with_config``), so the same TaskSpec can be bound differently in
+    several steps or pipelines.
 
     Example::
 
@@ -36,7 +38,11 @@ class TaskSpec:
     """Callable wrapper returned by @task.
 
     Calling a TaskSpec does NOT execute the function — it returns a BoundTask
-    that captures kwargs for later execution by run_pipeline.
+    that captures kwargs for later execution by run_pipeline. That runner
+    executes the steps through the same ``run_tasks_base`` engine as cognify, so
+    a custom step gets streaming between steps, batching, ``Drop`` filtering,
+    ``ctx`` injection, provenance stamping and per-task telemetry without extra
+    code. The function's name and docstring are copied onto the TaskSpec.
 
     Supports three usage patterns::
 
@@ -82,11 +88,13 @@ class TaskSpec:
     def __call__(self, **kwargs) -> BoundTask:
         """Create a BoundTask with pre-bound kwargs.
 
-        Special kwargs:
+        Special kwargs (``None`` keeps the TaskSpec's value):
             batch_size: Override the Task's batch_size for this pipeline step.
             enriches: Override the enriches flag for this pipeline step.
+            needs_llm: Override whether this step counts as calling the LLM.
 
-        All other kwargs are passed to the underlying function at execution time.
+        All other kwargs are passed to the underlying function at execution time,
+        overriding defaults given to ``task()`` with the same name.
         """
         batch_size = kwargs.pop("batch_size", None)
         enriches = kwargs.pop("enriches", None)
@@ -145,6 +153,18 @@ def task(fn=None, *, batch_size=None, enriches=False, needs_llm=True, **default_
         ], data=input_data)
 
     To call the function directly (testing): extract.direct(chunks, graph_model=KG)
+
+    Args:
+        fn: Plain function, coroutine function, generator function or async
+            generator function. Anything else raises ``ValueError``.
+        batch_size: How many results of a *previous* generator step are grouped
+            into one call of this step (see ``Task``). Defaults to 1.
+        enriches: Set for plain or coroutine functions that mutate their input
+            and return ``None``; the input then flows on to the next step.
+        needs_llm: Set ``False`` when the function never calls the LLM. Leaving
+            it ``True`` is the safe default.
+        **default_params: Keyword defaults passed on every call; kwargs bound
+            later with the same name win.
     """
 
     def decorator(func):
@@ -186,6 +206,35 @@ def task_summary(template: str):
 
 
 class Task:
+    """Runtime unit of a Cognee pipeline: one callable plus its bound arguments.
+
+    ``cognify``, ``improve``/``memify`` and custom pipelines are lists of Tasks
+    executed by ``run_tasks_base``. Wrapping a callable in a Task is how it joins
+    that flow: each result streams straight into the rest of the chain, and the
+    runner adds logging, telemetry, a tracing span and, unless provenance is
+    disabled, provenance stamping on the DataPoints it emits.
+
+    The executable may be a plain function, coroutine function, generator
+    function or async generator function; anything else raises ``ValueError``.
+    Generators can emit many results, which are grouped by the *next* task's
+    ``batch_size``. Functions and coroutines emit their single return value.
+    Returning or yielding ``Drop`` removes that item from the stream.
+
+    Args:
+        executable: The callable to run. Pipeline data, when not ``None``,
+            arrives as its first positional argument. If it declares a parameter
+            named ``ctx``, the runner passes the run's ``PipelineContext`` when
+            the run has one.
+        *args, **kwargs: Arguments bound for every call.
+        task_config: Optional config dict; ``batch_size`` defaults to 1.
+        batch_size: How many results of a previous generator task are grouped
+            into one call of this task. Overrides ``task_config``.
+        enriches: When the function or coroutine returns ``None``, pass its input
+            on unchanged, for tasks that mutate their input in place.
+        needs_llm: Whether the callable calls the LLM. The full ``run_pipeline``
+            runs its first-use LLM connection probe only when a task needs it.
+    """
+
     executable: (
         Callable[..., Any]
         | Callable[..., Coroutine[Any, Any, Any]]
@@ -274,7 +323,11 @@ class Task:
         )
 
     def run(self, *args, **kwargs):
-        """Execute the underlying task with given arguments."""
+        """Execute the underlying task with given arguments.
+
+        Call-time positional args come before the bound ones, so pipeline data,
+        when given, is first; call-time kwargs override bound kwargs.
+        """
         combined_args = args + self.default_params["args"]
         combined_kwargs = {**self.default_params["kwargs"], **kwargs}
 
@@ -334,7 +387,12 @@ class Task:
         yield task_result
 
     async def execute(self, args, kwargs, next_batch_size=None):
-        """Execute the task based on its type and yield results with the next task's batch size."""
+        """Execute the task based on its type and yield results with the next task's batch size.
+
+        Generator tasks yield lists of up to ``next_batch_size`` items (default 1);
+        function and coroutine tasks yield their single result. ``Drop`` results
+        are skipped.
+        """
         batch_size = next_batch_size if next_batch_size is not None else 1
 
         async for result in self._execute_method(args, kwargs, batch_size):

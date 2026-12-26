@@ -18,7 +18,8 @@ class SessionQAVector(DataPoint):
     """Vector index row for one cached QA turn."""
 
     text: str
-    metadata: dict = {"index_fields": ["text"]}
+    # MetaData validation would drop custom keys and require index_fields.
+    metadata: dict = {"index_fields": ["text"]}  # ty: ignore[incompatible-attribute-override]
 
 
 def session_scope_tag(user_id: str, session_id: str) -> str:
@@ -97,6 +98,7 @@ async def index_session_qa(
     qa_id: str,
     question: str,
     answer: str,
+    strict: bool = False,
 ) -> None:
     """Index one cached QA turn for vector-engine-backed session recall. Fail-open."""
     text = qa_vector_text(question, answer)
@@ -113,6 +115,8 @@ async def index_session_qa(
         )
         await index_data_points([point])
     except Exception as error:
+        if strict:
+            raise
         logger.warning("Session QA vector indexing failed open: %s", error, exc_info=True)
 
 

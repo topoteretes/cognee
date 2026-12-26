@@ -35,23 +35,39 @@ def _postgres_graph_url_from_env():
 
 
 async def _make_postgres_adapter():
-    """Fresh-schema Postgres graph adapter, or skip when ``.env`` isn't postgres."""
+    """Fresh-schema Postgres graph adapter, or skip when ``.env`` isn't postgres.
+
+    The schema is dropped when the adapter is closed.
+    """
     url = _postgres_graph_url_from_env()
     if not url:
         pytest.skip("postgres graph backend not configured (set GRAPH_DATABASE_PROVIDER=postgres)")
 
-    from cognee.infrastructure.databases.graph.postgres_demo.adapter import PostgresDemoAdapter
-    from cognee.infrastructure.databases.graph.postgres_demo.tables import _meta
+    from uuid import uuid4
 
-    adapter = PostgresDemoAdapter(url)
+    from sqlalchemy import text
+
+    from cognee.infrastructure.databases.graph.postgres_demo.adapter import PostgresDemoAdapter
+
+    schema = f"graph_contract_{uuid4().hex[:12]}"
+    adapter = PostgresDemoAdapter(url, schema=schema)
     try:
         async with adapter.engine.begin() as conn:
-            await conn.run_sync(_meta.drop_all)
+            await conn.execute(text(f"CREATE SCHEMA {schema}"))
         await adapter.initialize()
     except Exception as exc:  # pragma: no cover - environment dependent
         logger.debug("Ignoring exception in _make_postgres_adapter", exc_info=True)
         await adapter.close()
         pytest.skip(f"postgres graph backend not reachable: {exc}")
+
+    close = adapter.close
+
+    async def close_and_drop_schema():
+        async with adapter.engine.begin() as conn:
+            await conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        await close()
+
+    adapter.close = close_and_drop_schema
     return adapter
 
 

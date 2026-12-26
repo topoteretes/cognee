@@ -21,6 +21,10 @@ from cognee.infrastructure.session.session_node_set import (
 )
 from cognee.memory.entries import QAEntry, TraceEntry
 
+# Datasets in this module are stand-ins that exist in no database; entering their
+# database context (which remember's session writes now do) is stubbed.
+pytestmark = pytest.mark.usefixtures("stub_dataset_context")
+
 remember_module = sys.modules["cognee.api.v1.remember.remember"]
 
 
@@ -35,6 +39,8 @@ def test_openapi_advertises_node_set_on_qa_and_trace_entries():
 
     assert "node_set" in schemas["QAEntry"]["properties"]
     assert "node_set" in schemas["TraceEntry"]["properties"]
+    mode = schemas["TraceEntry"]["properties"]["distillation_mode"]
+    assert mode["anyOf"][0]["enum"] == ["default", "coding"]
 
 
 def _session_manager(pinned: list[str] | None = None) -> MagicMock:
@@ -125,13 +131,15 @@ async def test_first_qa_entry_with_a_node_set_pins_the_session_then_stores(dispa
 async def test_trace_entry_with_the_pinned_set_stores_without_adding_a_pin(dispatch):
     manager = _session_manager(pinned=["project-a"])
 
-    result = await dispatch(TraceEntry(origin_function="f", node_set=["project-a"]), manager)
+    entry = TraceEntry(origin_function="f", node_set=["project-a"], distillation_mode="coding")
+    result = await dispatch(entry, manager)
 
     assert result.status == "session_stored"
     manager.create_session_context_entry.assert_not_awaited()
     # The matching repeat only refreshes the pin row's expiry.
     manager.update_session_context_entry.assert_awaited_once()
     manager.add_agent_trace_step.assert_awaited_once()
+    assert manager.add_agent_trace_step.await_args.kwargs["distillation_mode"] == "coding"
 
 
 @pytest.mark.asyncio
@@ -373,6 +381,7 @@ async def test_plain_text_refuses_an_invalid_node_set_and_writes_nothing(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("stub_session_dataset")
 async def test_plain_text_tagging_each_turn_differently_is_refused_on_the_second_turn(
     monkeypatch,
 ):
@@ -499,3 +508,18 @@ def test_a_node_set_conflict_is_a_named_409_on_both_routes(http_client, post):
 
     assert response.status_code == 409
     assert "[SessionNodeSetConflictError]" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_the_global_handler_gives_a_node_set_conflict_a_stable_code():
+    """A client tells this permanent 409 from a retryable one by ``code``."""
+    import json
+
+    from cognee.api.client import exception_handler
+
+    response = await exception_handler(
+        None, SessionNodeSetConflictError(("project-a",), ["project-b"])
+    )
+
+    assert response.status_code == 409
+    assert json.loads(response.body)["code"] == "session_node_set_conflict"

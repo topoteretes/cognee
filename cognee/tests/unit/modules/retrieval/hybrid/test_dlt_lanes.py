@@ -154,7 +154,6 @@ async def test_a_dataset_without_dlt_rows_searches_only_the_document_collections
         "DocumentChunk_text",
         "TextSummary_text",
         "Entity_name",
-        "EdgeType_relationship_name",
     }
 
 

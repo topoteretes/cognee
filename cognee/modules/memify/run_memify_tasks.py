@@ -38,7 +38,10 @@ async def run_memify_tasks(
         enrichment_tasks: Tasks that write the enrichment.
         data: Seed forwarded to the first extraction task. ``None`` becomes
             ``[{}]``, a placeholder for tasks that read what they need from the
-            graph; any other value, an empty list included, is passed as given.
+            graph; any other value, an empty list included, is passed as given
+            to the pipeline run. There a ``Data`` row or a ``UUID`` selects that
+            row of the dataset, and a ``UUID`` that names no row of it raises
+            ``CogneeValidationError`` (see ``get_selected_dataset_data``).
         dataset: Dataset name or UUID to process.
         user: User context for authentication and data access. Uses default if None.
         vector_db_config: Vector database override for the pipeline run.

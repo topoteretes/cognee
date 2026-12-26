@@ -6,10 +6,7 @@ import pytest
 @pytest.mark.asyncio
 async def test_embed_text_emits_genai_embeddings_span(monkeypatch):
     monkeypatch.setenv("MOCK_EMBEDDING", "true")
-    try:
-        import opentelemetry
-    except ImportError:
-        pytest.skip("opentelemetry-sdk not installed")
+    pytest.importorskip("opentelemetry.sdk.trace")
 
     from cognee.infrastructure.databases.vector.embeddings.LiteLLMEmbeddingEngine import (
         LiteLLMEmbeddingEngine,

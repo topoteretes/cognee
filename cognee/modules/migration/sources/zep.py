@@ -5,7 +5,19 @@ Reads a JSON export of a Zep or Graphiti (OSS) knowledge graph and yields:
 - episodes (verbatim ingested content) -> :class:`COGXEpisode`
 - entity nodes                          -> :class:`COGXEntity`
 - relation edges ("facts")              -> :class:`COGXFact` carrying the
-  bi-temporal ``valid_at``/``invalid_at``/``expired_at`` fields
+  bi-temporal ``valid_at``/``invalid_at`` fields (``expired_at`` is read as
+  ``invalid_at`` when ``invalid_at`` is absent)
+
+Pass a source to ``cognee.remember()`` to move a Zep or Graphiti memory into Cognee
+through the shared migration loader. In ``preserve`` and ``hybrid`` mode, the exported
+entities and facts are written straight into the graph with no LLM calls. Each entity
+gets the id that Cognee's own extraction would give it (``Entity.id_for(name)``), so
+same-named entities merge and later cognified content connects to the same nodes. Fact
+validity lands on the edge as ``valid_at``/``invalid_at`` properties. Episodes become
+timestamped transcripts, and ``hybrid`` mode cognifies them. Memory identifiers derive
+from the source system and record id, so importing the same export again reports
+unchanged records as ``unchanged`` instead of duplicating them, and a changed record
+replaces the item imported before.
 
 Expected shape (tolerant of key-name variants)::
 
@@ -55,6 +67,35 @@ def _first_list(container: dict[str, Any], *keys: str) -> list[dict[str, Any]]:
 
 
 class ZepSource(MemorySource):
+    """Memory source for a Zep or Graphiti knowledge-graph export.
+
+    Example::
+
+        await cognee.remember(ZepSource("graphiti_dump.json"))
+
+    Args:
+        data: Path to the JSON export, or the already-parsed export object. A path is
+            read through the local-path allowlist (``COGNEE_ALLOWED_LOCAL_FILE_ROOTS``).
+        mode: Import mode (see :class:`MemorySource`). Defaults to ``"hybrid"``, which
+            keeps Zep's derived graph and also cognifies the verbatim episodes.
+            ``"preserve"`` stores episodes without cognify; ``"re-derive"`` renders
+            entity descriptions and facts as text digests and cognifies them with the
+            episodes, so Cognee extracts its own graph.
+
+    Records that cannot be mapped are skipped: episodes without text content,
+    entities without a name, and facts without both endpoints. The first label
+    other than ``"Entity"`` becomes the entity type, which the loader stores as an
+    ``EntityType`` node in ``preserve`` and ``hybrid`` mode. ``group_id`` (or
+    ``session_id``) is kept as the record scope. The edge ``episodes`` list is
+    copied to ``COGXFact.provenance``; the loader does not write it to the graph.
+
+    Raises:
+        ValueError: At construction, if ``mode`` is unknown. While iterating
+            ``records()``, if the export is not valid JSON, is not a JSON object,
+            or its path is outside ``COGNEE_ALLOWED_LOCAL_FILE_ROOTS``.
+        FileNotFoundError: While iterating ``records()``, if the export path does not exist.
+    """
+
     source_system = "zep"
 
     def __init__(self, data: str | Path | dict[str, Any], mode: str = "hybrid"):

@@ -286,10 +286,7 @@ class TestTracingLifecycle:
         assert not is_tracing_enabled()
 
     def test_enable_disable(self):
-        try:
-            import opentelemetry
-        except ImportError:
-            pytest.skip("opentelemetry-sdk not installed")
+        pytest.importorskip("opentelemetry.sdk.trace")
 
         enable_tracing()
         assert is_tracing_enabled()
@@ -312,10 +309,7 @@ class TestTracingLifecycle:
         clear_traces()
 
     def test_full_lifecycle(self):
-        try:
-            import opentelemetry
-        except ImportError:
-            pytest.skip("opentelemetry-sdk not installed")
+        pytest.importorskip("opentelemetry.sdk.trace")
 
         enable_tracing()
         tracer = get_tracer()
@@ -347,28 +341,19 @@ class TestSetupTracing:
         shutdown_tracing()
 
     def test_setup_returns_tracer(self):
-        try:
-            import opentelemetry
-        except ImportError:
-            pytest.skip("opentelemetry-sdk not installed")
+        pytest.importorskip("opentelemetry.sdk.trace")
 
         tracer = setup_tracing()
         assert tracer is not None
 
     def test_setup_with_console(self):
-        try:
-            import opentelemetry
-        except ImportError:
-            pytest.skip("opentelemetry-sdk not installed")
+        pytest.importorskip("opentelemetry.sdk.trace")
 
         tracer = setup_tracing(console_output=True)
         assert tracer is not None
 
     def test_exporter_available_after_setup(self):
-        try:
-            import opentelemetry
-        except ImportError:
-            pytest.skip("opentelemetry-sdk not installed")
+        pytest.importorskip("opentelemetry.sdk.trace")
 
         setup_tracing()
         assert get_exporter() is not None

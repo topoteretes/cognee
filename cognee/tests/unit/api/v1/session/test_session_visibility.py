@@ -60,13 +60,24 @@ async def parent_and_agent_sessions():
                 last_activity_at=now,
             )
         )
+        # The same id under both the agent and the parent, the agent's row first.
+        for owner_id in (agent_id, parent_id):
+            session.add(
+                SessionRecord(
+                    session_id="shared-session",
+                    user_id=owner_id,
+                    status="running",
+                    started_at=now,
+                    last_activity_at=now,
+                )
+            )
         await session.commit()
 
     yield {"parent_id": parent_id, "agent_id": agent_id, "other_id": other_id}
 
     # Cleanup
     async with engine.get_async_session() as session:
-        for sid in ("parent-session", "agent-session", "other-session"):
+        for sid in ("parent-session", "agent-session", "other-session", "shared-session"):
             row = await session.get(SessionRecord, (sid, parent_id))
             if row:
                 await session.delete(row)
@@ -143,3 +154,26 @@ class TestGetSessionRowUserIds:
             user_ids=[ids["parent_id"], ids["agent_id"]],
         )
         assert row is None
+
+    @pytest.mark.asyncio
+    async def test_an_id_under_both_owners_returns_the_callers_own_row(
+        self, parent_and_agent_sessions
+    ):
+        ids = parent_and_agent_sessions
+        visible = [ids["parent_id"], ids["agent_id"]]
+        for caller in visible:
+            row = await get_session_row(
+                session_id="shared-session", user_id=caller, user_ids=visible
+            )
+            assert row.user_id == caller
+
+    @pytest.mark.asyncio
+    async def test_prefer_other_owner_returns_the_other_owners_row(self, parent_and_agent_sessions):
+        ids = parent_and_agent_sessions
+        row = await get_session_row(
+            session_id="shared-session",
+            user_id=ids["parent_id"],
+            user_ids=[ids["parent_id"], ids["agent_id"]],
+            prefer_other_owner=True,
+        )
+        assert row.user_id == ids["agent_id"]

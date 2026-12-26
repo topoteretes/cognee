@@ -85,9 +85,13 @@ class CacheDBInterface(ABC):
         used_graph_element_ids: dict | None = None,
         memify_metadata: dict | None = None,
         used_session_context_ids: list | None = None,
+        time: str | None = None,
+        prompt_time: str | None = None,
     ) -> None:
         """
-        Add a Q/A/context triplet to a cache session.
+        Add a Q/A/context triplet to a cache session. ``time`` is the entry's event
+        time (ISO-8601, aware); None means the store time. ``prompt_time`` is the
+        turn's start when the client sent it.
         Uses the same QA fields as update_qa_entry for consistent structure.
         used_graph_element_ids: Optional dict with keys "node_ids" and "edge_ids" (lists of str).
         memify_metadata: Optional dict with status keys (e.g. "feedback_weights_applied") and bool values.
@@ -117,6 +121,32 @@ class CacheDBInterface(ABC):
         """
         Retrieve all Q/A/context triplets for the given session.
         """
+
+    async def get_qa_count(self, user_id: str, session_id: str) -> int:
+        """Count live QAs. Backends with indexed storage override this read."""
+        return len(await self.get_all_qa_entries(user_id, session_id))
+
+    async def get_qa_entries_range(
+        self, user_id: str, session_id: str, start: int, end: int
+    ) -> list[SessionQAEntry]:
+        """Read live positions [start, end), in the same order as get_all_qa_entries."""
+        return (await self.get_all_qa_entries(user_id, session_id))[start:end]
+
+    async def get_unapplied_feedback_entries(
+        self, user_id: str, session_id: str, applied_key: str, implicit_qa_ids: list[str]
+    ) -> list[SessionQAEntry]:
+        """Read rated QAs not marked fully applied, including implicit ratings by ID.
+
+        Partial per-element application metadata is preserved for safe retries.
+        List/file backends scan locally; SQL filters before transferring payloads.
+        """
+        implicit_ids = set(implicit_qa_ids)
+        return [
+            entry
+            for entry in await self.get_all_qa_entries(user_id, session_id)
+            if (entry.memify_metadata or {}).get(applied_key) is not True
+            and (entry.feedback_score is not None or entry.qa_id in implicit_ids)
+        ]
 
     async def get_qa_entries_since(
         self, user_id: str, session_id: str, since: datetime, lead_in: int = 0
@@ -265,17 +295,31 @@ class CacheDBInterface(ABC):
         method_return_value=None,
         error_message: str = "",
         session_feedback: str = "",
+        time: str | None = None,
     ) -> None:
         """
-        Append one agent trace step to the session-scoped trace list.
+        Append one agent trace step to the session-scoped trace list. ``time`` is the
+        step's event time (ISO-8601, aware); None means the store time.
         """
 
     @abstractmethod
     async def get_agent_trace_session(
-        self, user_id: str, session_id: str, last_n: int | None = None
+        self,
+        user_id: str,
+        session_id: str,
+        last_n: int | None = None,
+        start: int | None = None,
+        end: int | None = None,
     ) -> list[SessionAgentTraceEntry]:
         """
-        Retrieve agent trace steps for the given session.
+        Retrieve agent trace steps for the given session: the last ``last_n``, or the
+        steps at positions ``start`` to ``end`` (exclusive, oldest first), or all.
+
+        Positions count live steps only, as ``get_agent_trace_count`` does. A range is
+        read by position because a tail read shifts when steps are appended after the
+        count; ``last_n`` is for showing the newest steps. ``SessionManager`` checks
+        the arguments (``start`` and ``end`` together, ``0 <= start < end``, not with
+        ``last_n``); adapters assume they hold.
         """
 
     @abstractmethod

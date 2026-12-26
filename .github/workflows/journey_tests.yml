@@ -35,9 +35,18 @@ env:
 
 jobs:
   journeys-mock:
-    name: Product Journeys (mock LLM)
+    name: Product Journeys (mock LLM) (${{ matrix.shard }}/3)
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    strategy:
+      matrix:
+        # pytest-split across three jobs: the journeys run one after another,
+        # and as one job they reached the 30-minute limit. Every journey
+        # builds its own empty stores (clean_env), so a shard needs nothing
+        # from another. There is no durations file: the journeys take about
+        # the same time each, and least_duration then deals them out in turn.
+        shard: [1, 2, 3]
+      fail-fast: false
     container: ${{ inputs.ci-image != '' && fromJSON(format('{{"image":"{0}","credentials":{{"username":"{1}","password":"{2}"}}}}', inputs.ci-image, github.actor, github.token)) || null }}
     steps:
       - name: Check out repository
@@ -53,6 +62,7 @@ jobs:
       - name: Memory correctness, sessions, lifecycle, idempotency, HTTP API
         run: |
           uv run pytest cognee/tests/journeys -m "journey and not quickstart" \
+            --splits 3 --group "${{ matrix.shard }}" --splitting-algorithm least_duration \
             -v --timeout=1500 -p no:cacheprovider -W ignore
 
   quickstart-mock:

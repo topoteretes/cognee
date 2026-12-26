@@ -96,6 +96,8 @@ class TestExecute:
             "s1",
             "--feedback-alpha",
             "0.2",
+            "--distillation-mode",
+            "default",
             "--build-global-context-index",
             "--build-truth-subspace",
             "--review-conflicts",
@@ -106,6 +108,7 @@ class TestExecute:
         assert kwargs["dataset"] == dataset_id
         assert kwargs["session_ids"] == ["s1"]
         assert kwargs["feedback_alpha"] == 0.2
+        assert kwargs["distillation_mode"] == "default"
         assert kwargs["build_global_context_index"] is True
         assert kwargs["build_truth_subspace"] is True
         assert kwargs["review_conflicts"] is True
@@ -122,6 +125,7 @@ class TestExecute:
     def test_omitted_alpha_is_not_forwarded(self):
         improve, _ = self._execute(_parse(), _result(StageResult.completed("global_context_index")))
         assert "feedback_alpha" not in improve.call_args.kwargs
+        assert "distillation_mode" not in improve.call_args.kwargs
 
     def test_prints_one_line_per_stage(self):
         result = _result(

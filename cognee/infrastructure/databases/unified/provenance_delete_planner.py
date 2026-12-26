@@ -188,10 +188,13 @@ async def _cleanup_orphaned_edge_types(
     only orphaned when no surviving edge in the graph still uses that text. We
     delete the graph node and the vector point together, off the same orphaned-
     text set, so a relationship that another edge still uses keeps both.
-    """
-    if not unowned_edges:
-        return
 
+    Without the collection there is nothing to prune, and the graph is not asked
+    which texts are still in use (a read that grows with the graph).
+
+    The graph delete is done by now, so nothing here may fail it: its caller needs the
+    deleted ids, and a retry would no longer find them.
+    """
     deleted_edge_texts: set[str] = set()
     for edge in unowned_edges:
         data = edge_data[edge]
@@ -203,13 +206,11 @@ async def _cleanup_orphaned_edge_types(
         return
 
     try:
-        _, remaining_edges = await graph_engine.get_graph_data()
-        remaining_edge_texts: set[str] = set()
-        for edge in remaining_edges:
-            properties = edge[3] if len(edge) > 3 and isinstance(edge[3], dict) else {}
-            edge_text = get_edge_retrieval_text(properties.get("edge_text"), edge[2])
-            if edge_text:
-                remaining_edge_texts.add(edge_text)
+        if not await vector_engine.has_collection("EdgeType_relationship_name"):
+            return
+        # Only the deleted texts are asked about: reading every remaining edge to
+        # collect all texts made each delete cost what the whole graph holds.
+        remaining_edge_texts = await graph_engine.find_edge_texts_in_use(sorted(deleted_edge_texts))
 
         orphaned_edge_texts = [
             edge_text for edge_text in deleted_edge_texts if edge_text not in remaining_edge_texts

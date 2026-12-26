@@ -20,7 +20,8 @@ class FunctionDefinition(DataPoint):
     end_point: tuple
     source_code: str
     file_path: str | None = None
-    metadata: dict = {"index_fields": ["source_code"]}
+    # MetaData validation would drop custom keys and require index_fields.
+    metadata: dict = {"index_fields": ["source_code"]}  # ty: ignore[incompatible-attribute-override]
 
 
 class ClassDefinition(DataPoint):
@@ -29,7 +30,8 @@ class ClassDefinition(DataPoint):
     end_point: tuple
     source_code: str
     file_path: str | None = None
-    metadata: dict = {"index_fields": ["source_code"]}
+    # MetaData validation would drop custom keys and require index_fields.
+    metadata: dict = {"index_fields": ["source_code"]}  # ty: ignore[incompatible-attribute-override]
 
 
 class CodeFile(DataPoint):
@@ -41,20 +43,23 @@ class CodeFile(DataPoint):
     depends_on: list["ImportStatement"] | None = []
     provides_function_definition: list["FunctionDefinition"] | None = []
     provides_class_definition: list["ClassDefinition"] | None = []
-    metadata: dict = {"index_fields": ["name"]}
+    # MetaData validation would drop custom keys and require index_fields.
+    metadata: dict = {"index_fields": ["name"]}  # ty: ignore[incompatible-attribute-override]
 
 
 class CodePart(DataPoint):
     file_path: str
     source_code: str | None = None
-    metadata: dict = {"index_fields": []}
+    # MetaData validation would drop custom keys and require index_fields.
+    metadata: dict = {"index_fields": []}  # ty: ignore[incompatible-attribute-override]
 
 
 class SourceCodeChunk(DataPoint):
     code_chunk_of: CodePart | None = None
     source_code: str | None = None
     previous_chunk: "SourceCodeChunk | None" = None
-    metadata: dict = {"index_fields": ["source_code"]}
+    # MetaData validation would drop custom keys and require index_fields.
+    metadata: dict = {"index_fields": ["source_code"]}  # ty: ignore[incompatible-attribute-override]
 
 
 CodeFile.model_rebuild()

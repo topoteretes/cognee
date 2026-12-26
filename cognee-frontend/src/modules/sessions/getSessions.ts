@@ -123,7 +123,7 @@ const CHANNEL_DEFS: Array<{ name: string; prefixes: string[] }> = [
   { name: "Claude Desktop", prefixes: ["claude_desktop_"] },
   { name: "Claude Code", prefixes: ["claude_", "cc_"] },
   { name: "Codex", prefixes: ["codex_"] },
-  // cognee's KNOWN_PLUGINS ships an `opencode` key; without an entry here an
+  // cognee's BUILTIN_PLUGINS ships an `opencode` key; without an entry here an
   // opencode_ session fell through to "API" while the roster said "Opencode".
   { name: "OpenCode", prefixes: ["opencode_"] },
   { name: "OpenClaw", prefixes: ["openclaw_"] },

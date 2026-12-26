@@ -60,7 +60,7 @@ async def test_default_is_lenient_and_drops_unknown_names(owned, user):
 
 
 @pytest.mark.asyncio
-async def test_strict_raises_naming_only_the_misses(owned, user):
+async def test_strict_names_misses_and_available_owned_datasets(owned, user):
     owned.append(dataset("real"))
 
     with pytest.raises(DatasetNotFoundError) as error:
@@ -68,7 +68,7 @@ async def test_strict_raises_naming_only_the_misses(owned, user):
 
     assert "'typo'" in error.value.message
     assert "'gone'" in error.value.message
-    assert "'real'" not in error.value.message
+    assert "Available dataset names: 'real'." in error.value.message
     assert error.value.message.count("'typo'") == 1
     assert error.value.status_code == 404
 
@@ -79,6 +79,25 @@ async def test_strict_treats_another_tenants_dataset_as_missing(owned, user):
 
     with pytest.raises(DatasetNotFoundError, match="'shared'"):
         await get_dataset_ids(["shared"], user, strict=True)
+
+
+@pytest.mark.asyncio
+async def test_available_names_exclude_other_tenants_and_are_sorted(owned, user):
+    owned.extend([dataset("zeta"), dataset("alpha"), dataset("secret", tenant_id=uuid4())])
+    with pytest.raises(DatasetNotFoundError) as error:
+        await get_dataset_ids(["main_dataset"], user, strict=True)
+    assert "Available dataset names: 'alpha', 'zeta'." in error.value.message
+    assert "secret" not in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_missing_name_explains_empty_owned_scope(owned, user):
+    owned.append(dataset("secret", tenant_id=uuid4()))
+    with pytest.raises(DatasetNotFoundError) as error:
+        await get_dataset_ids(["main_dataset"], user, strict=True)
+    assert "You own no datasets in the current tenant." in error.value.message
+    assert "secret" not in error.value.message
+    assert "dataset_ids" in error.value.message
 
 
 @pytest.mark.asyncio

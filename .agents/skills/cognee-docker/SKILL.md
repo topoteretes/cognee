@@ -65,8 +65,9 @@ Data lives inside the container by default. To persist it, set
 ## Full stack from the repo
 
 The repository's `docker-compose.yml` builds from source and adds opt-in
-profiles. From the repo root (needs a `.env` with at least `LLM_API_KEY`;
-copy `.env.template`):
+profiles. From the repo root (copy `.env.template` to `.env`; set
+`DEFAULT_USER_PASSWORD` in it first, compose does not start without it, and
+`LLM_API_KEY` for a hosted model):
 
 ```bash
 docker compose up                                  # API server only, port 8000

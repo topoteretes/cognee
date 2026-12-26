@@ -26,12 +26,13 @@ import asyncio
 
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.unified import get_unified_engine
+from cognee.modules.retrieval.exceptions.exceptions import QueryValidationError
 from cognee.modules.retrieval.hybrid.candidates import HybridCandidates
 from cognee.modules.retrieval.hybrid.chunks import chunk_collections, dlt_rows_indexed
 from cognee.modules.retrieval.hybrid.results import empty_hybrid_result
 from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
 from cognee.modules.retrieval.temporal_hybrid.expansion import (
-    attached_node_ids,
+    attached_in_window,
     retrieve_in_collections,
 )
 from cognee.modules.retrieval.temporal_hybrid.matching import (
@@ -42,6 +43,7 @@ from cognee.modules.retrieval.temporal_hybrid.matching import (
     to_epoch_ms,
     window_span_ms,
 )
+from cognee.modules.retrieval.utils.document_sources import name_chunk_documents
 from cognee.modules.retrieval.utils.results import result_id
 from cognee.modules.retrieval.utils.validate_queries import validate_retriever_input
 from cognee.shared.logging_utils import get_logger
@@ -70,7 +72,9 @@ class TemporalHybridRetriever(HybridRetriever):
         if candidate_top_k is None:
             candidate_top_k = top_k * 4
         if top_k <= 0 or candidate_top_k < top_k:
-            raise ValueError("limits must be positive with top_k <= candidate_top_k")
+            raise QueryValidationError(
+                message="limits must be positive with top_k <= candidate_top_k"
+            )
         super().__init__(
             chunks_top_k=candidate_top_k,
             entities_top_k=candidate_top_k,
@@ -88,13 +92,7 @@ class TemporalHybridRetriever(HybridRetriever):
         self.last_baseline = empty_hybrid_result()
 
     def _finalize(self, candidates: HybridCandidates) -> dict:
-        # The fetch sized the no-entity fact budget for candidate_top_k entities;
-        # this view shows top_k, so the budget follows top_k too.
-        return candidates.finalize(
-            chunks_limit=self.top_k,
-            entities_limit=self.top_k,
-            entity_edge_budget=self.top_k * max(0, self.max_edges_per_entity),
-        )
+        return candidates.finalize(chunks_limit=self.top_k, entities_limit=self.top_k)
 
     async def _anchors(self, start, end, candidates: HybridCandidates) -> dict:
         """Which candidate chunks and entities are attached to a time in the window."""
@@ -136,12 +134,7 @@ class TemporalHybridRetriever(HybridRetriever):
         # Tightest timestamps first: a bare year that also overlaps the window
         # must not spend the budget before the day the question names.
         timestamps = tightest_first(timestamps)
-        neighborhood = await graph.get_neighborhood([str(ts["id"]) for ts in timestamps], depth=1)
-        attached = [
-            node_id
-            for node_id in attached_node_ids(timestamps, neighborhood)
-            if node_id not in known
-        ][: self.chunks_top_k]
+        attached = await attached_in_window(graph, timestamps, known, self.chunks_top_k)
         if not attached:
             return candidates
         vector = self._unified_engine.vector
@@ -153,13 +146,16 @@ class TemporalHybridRetriever(HybridRetriever):
             self.node_name_filter_operator,
         )
         self.last_expansion = {result_id(chunk) for chunk in chunks}
+        if self.include_references:
+            await name_chunk_documents(chunks)
         return candidates.extend(chunks)
 
     async def get_retrieved_objects(self, query=None, query_batch=None) -> dict:
         if query_batch:
             raise NotImplementedError("TemporalHybridRetriever answers one query at a time")
-        if not str(query or "").strip():
-            raise ValueError("query must not be blank")
+        # The checks HybridRetriever.get_retrieved_objects runs before its fetch,
+        # ahead of the empty-graph return so a blank query is still refused there.
+        validate_retriever_input(query, query_batch, self._use_session_cache())
         self._reset_diagnostics()
 
         # Duplicates super()'s emptiness check on purpose: returning here keeps
@@ -169,8 +165,6 @@ class TemporalHybridRetriever(HybridRetriever):
             self.last_reason = "empty_graph"
             return empty_hybrid_result()
 
-        # The checks HybridRetriever.get_retrieved_objects runs before its fetch.
-        validate_retriever_input(query, query_batch, self._use_session_cache())
         candidates, (start, end, reason) = await asyncio.gather(
             self._fetch_candidates(query),
             extract_query_interval(query),

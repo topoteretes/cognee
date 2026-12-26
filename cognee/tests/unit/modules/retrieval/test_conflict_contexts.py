@@ -192,7 +192,10 @@ async def test_graph_family_uses_chunk_conflict_block_with_lazy_engine(
 
 
 @pytest.mark.asyncio
-async def test_graph_context_survives_engine_failure(monkeypatch):
+async def test_graph_context_fails_when_the_engine_holding_user_decisions_is_unavailable(
+    monkeypatch,
+):
+    """User explanations are read through the same engine, so no engine is an error."""
     monkeypatch.setattr(
         "cognee.modules.retrieval.graph_completion_retriever.get_unified_engine",
         AsyncMock(side_effect=RuntimeError("unavailable")),
@@ -202,8 +205,8 @@ async def test_graph_context_survives_engine_failure(monkeypatch):
         Node("acme", {"name": "Acme"}),
         attributes={"relationship_name": "contains"},
     )
-    context = await GraphCompletionRetriever().resolve_edges_to_text([edge])
-    assert "Connections:" in context and "## Fact conflicts" not in context
+    with pytest.raises(RuntimeError, match="unavailable"):
+        await GraphCompletionRetriever().resolve_edges_to_text([edge])
 
 
 @pytest.mark.asyncio

@@ -193,4 +193,19 @@ async def fetch_node_embeddings(
             unmapped_types or "none",
         )
 
-    return embeddings
+    return _one_length(embeddings)
+
+
+def _one_length(embeddings: dict[str, list[float]]) -> dict[str, list[float]]:
+    """Every vector cut to the shortest one's length, so they can be projected together.
+
+    A collection may keep shorter vectors than the model's (``VECTOR_COLLECTION_DIMENSIONS``),
+    which are the first numbers of the model's vector made unit length again; cutting the
+    others the same way puts every vector in that shorter space.
+    """
+    if not embeddings:
+        return embeddings
+    from cognee.infrastructure.databases.vector.collection_vector_length import shorten_vector
+
+    length = min(len(vector) for vector in embeddings.values())
+    return {node_id: list(shorten_vector(vector, length)) for node_id, vector in embeddings.items()}

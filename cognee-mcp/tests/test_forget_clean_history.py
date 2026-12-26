@@ -38,7 +38,7 @@ async def test_forget_defaults_to_keeping_history(monkeypatch):
     fake = SimpleNamespace(forget=AsyncMock(return_value={"status": "success"}))
     monkeypatch.setattr(server, "cognee_client", fake)
 
-    await server.forget(dataset="docs")
+    await server.forget(dataset_id=str(uuid4()))
 
     assert fake.forget.call_args.kwargs["clean_history"] is False
 

@@ -14,7 +14,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from cognee.api.v1.improve.routers.get_improve_router import get_improve_router
+from cognee.api.v1.improve.routers.get_improve_router import (
+    ImprovePayloadDTO,
+    get_improve_router,
+)
 from cognee.modules.improve import ImproveResult, StageResult
 from cognee.modules.pipelines.models import PipelineRunCompleted
 from cognee.modules.users.methods import get_authenticated_user
@@ -86,6 +89,7 @@ def test_response_is_the_improve_result_with_one_entry_per_stage(client, improve
         "counts": {},
         "duration_ms": 0,
         "run": None,
+        "lessons": None,
     }
     assert body["stages"][1]["counts"] == {"entries": 3}
     # A pipeline-backed stage carries its run info.
@@ -104,18 +108,27 @@ def test_forwards_every_option_to_improve(client, improve_stub):
             "buildTruthSubspace": True,
             "reviewConflicts": True,
             "feedbackAlpha": 0.25,
+            "reviewConflictsConfig": {"concurrent_batches": 4, "evidence_rows_per_batch": 500},
+            "distillationMode": "coding",
             "runInBackground": True,
+            "checkout": "/work/shop",
         },
     )
 
     assert resp.status_code == 200
     kwargs = improve_stub.call_args.kwargs
+    assert kwargs["checkout"] == "/work/shop"
     assert kwargs["dataset"] == DATASET_ID
     assert kwargs["session_ids"] == ["s1", "s2"]
     assert kwargs["build_global_context_index"] is True
     assert kwargs["build_truth_subspace"] is True
     assert kwargs["review_conflicts"] is True
     assert kwargs["feedback_alpha"] == 0.25
+    assert kwargs["review_conflicts_config"] == {
+        "concurrent_batches": 4,
+        "evidence_rows_per_batch": 500,
+    }
+    assert kwargs["distillation_mode"] == "coding"
     assert kwargs["run_in_background"] is True
     assert kwargs["user"] is MOCK_USER
 
@@ -128,6 +141,9 @@ def test_defaults_leave_feedback_alpha_to_the_server_config(client, improve_stub
     assert resp.status_code == 200
     kwargs = improve_stub.call_args.kwargs
     assert "feedback_alpha" not in kwargs
+    # No key given: every one is left to the server's IMPROVE_REVIEW_* settings.
+    assert kwargs["review_conflicts_config"] == {}
+    assert "distillation_mode" not in kwargs
     assert not {"data", "node_name", "extraction_tasks", "enrichment_tasks"} & set(kwargs)
     # None, not False: the server's IMPROVE_GLOBAL_CONTEXT_INDEX decides.
     assert kwargs["build_global_context_index"] is None
@@ -176,12 +192,65 @@ def test_null_deprecated_fields_are_not_forwarded(client, improve_stub):
     )
 
 
+def test_openapi_advertises_both_distillation_modes(client):
+    schemas = client.get("/openapi.json").json()["components"]["schemas"]
+    field = schemas["ImprovePayloadDTO"]["properties"]["distillationMode"]
+    assert field["anyOf"][0]["enum"] == ["default", "coding"]
+
+
+def test_distillation_mode_validates_snake_case_input(client, improve_stub):
+    payload = {"dataset_name": "docs", "distillation_mode": "codign"}
+    assert client.post("/improve", json=payload).status_code == 422
+    improve_stub.assert_not_called()
+
+    payload["distillation_mode"] = "default"
+    assert client.post("/improve", json=payload).status_code == 200
+    assert improve_stub.call_args.kwargs["distillation_mode"] == "default"
+
+
 @pytest.mark.parametrize("alpha", [0, -0.1, 1.5])
 def test_rejects_feedback_alpha_outside_unit_interval(client, improve_stub, alpha):
     resp = client.post("/improve", json={"datasetName": "docs", "feedbackAlpha": alpha})
 
     assert resp.status_code == 422
     improve_stub.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        0,
+        "",
+        [],
+        {"concurrent_batches": 0},
+        {"evidence_rows_per_batch": -2},
+        {"concurrent_batches": "4"},
+        {"batches": 4},  # a misspelled key is refused, not ignored
+        {"concurrentBatches": 4},  # the keys inside the object are snake_case only
+    ],
+)
+def test_rejects_a_review_conflicts_config_it_cannot_apply(client, improve_stub, config):
+    resp = client.post("/improve", json={"datasetName": "docs", "reviewConflictsConfig": config})
+
+    assert resp.status_code == 422
+    improve_stub.assert_not_called()
+
+
+def test_review_conflicts_config_takes_one_key_and_is_in_the_schema(client, improve_stub):
+    resp = client.post(
+        "/improve",
+        json={"datasetName": "docs", "review_conflicts_config": {"evidence_rows_per_batch": 250}},
+    )
+
+    assert resp.status_code == 200
+    assert improve_stub.call_args.kwargs["review_conflicts_config"] == {
+        "evidence_rows_per_batch": 250
+    }
+    field = ImprovePayloadDTO.model_json_schema()["properties"]["reviewConflictsConfig"]
+    assert "snake_case" in field["description"]
+    schema = ImprovePayloadDTO.model_json_schema()["$defs"]["ReviewConflictsConfig"]
+    assert sorted(schema["properties"]) == ["concurrent_batches", "evidence_rows_per_batch"]
+    assert schema["additionalProperties"] is False
 
 
 def test_non_fatal_stage_error_is_reported_in_the_body(client, monkeypatch):
@@ -320,3 +389,27 @@ def test_fatal_stage_stopped_on_the_budget_returns_402_with_the_partial_result(c
     stages = body["improve_result"]["stages"]
     assert [stage["status"] for stage in stages] == ["completed", "errored", "skipped"]
     assert stages[2]["reason"] == "budget_exhausted"
+
+
+def test_index_config_reaches_improve_and_a_bad_one_is_a_422(client, improve_stub):
+    resp = client.post(
+        "/improve",
+        json={"datasetName": "docs", "globalContextIndexConfig": {"documents_per_page": 200}},
+    )
+
+    assert resp.status_code == 200
+    kwargs = improve_stub.call_args.kwargs
+    assert kwargs["global_context_index_config"] == {"documents_per_page": 200}
+
+    improve_stub.reset_mock()
+    assert client.post("/improve", json={"datasetName": "docs"}).status_code == 200
+    # No key given: every one is left to the server's IMPROVE_INDEX_* settings.
+    assert improve_stub.call_args.kwargs["global_context_index_config"] == {}
+
+    improve_stub.reset_mock()
+    resp = client.post(
+        "/improve",
+        json={"datasetName": "docs", "globalContextIndexConfig": {"documents_per_page": 0}},
+    )
+    assert resp.status_code == 422
+    improve_stub.assert_not_called()

@@ -9,8 +9,10 @@ from cognee import __version__ as cognee_version
 from cognee.api.DTO import InDTO
 from cognee.exceptions import CogneeApiError
 from cognee.modules.improve import ImproveResult
+from cognee.modules.improve.config import GlobalContextIndexConfig, ReviewConflictsConfig
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
+from cognee.shared.distillation import DistillationMode
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.usage_logger import log_usage
 from cognee.shared.utils import send_telemetry
@@ -34,17 +36,43 @@ class ImprovePayloadDTO(InDTO):
     run_in_background: bool | None = Field(default=False)
     # None follows the server's IMPROVE_GLOBAL_CONTEXT_INDEX (default true).
     build_global_context_index: bool | None = Field(default=None)
+    # How much one step of the index build reads and writes. A key left out, or
+    # the whole object, means the server's IMPROVE_INDEX_* setting applies.
+    global_context_index_config: GlobalContextIndexConfig | None = Field(
+        default=None,
+        examples=[{"documents_per_page": 50, "rows_per_write": 100}],
+        description=(
+            "How much one step of the index build holds. The keys inside are snake_case, "
+            "'documents_per_page' and 'rows_per_write', as in the SDK; each an integer "
+            "of at least 1."
+        ),
+    )
     build_truth_subspace: bool | None = Field(default=False)
     review_conflicts: bool | None = None
+    distillation_mode: DistillationMode | None = None
     # Learning rate for the feedback-weight stage. Omitted (None) means the
     # server's IMPROVE_FEEDBACK_ALPHA applies; the stage's formula is fixed,
     # only the rate is tunable.
     feedback_alpha: float | None = Field(default=None, gt=0, le=1)
+    # How much conflict review reads and runs at once. A key left out, or the
+    # whole object, means the server's IMPROVE_REVIEW_* setting applies.
+    review_conflicts_config: ReviewConflictsConfig | None = Field(
+        default=None,
+        examples=[{"evidence_rows_per_batch": 1000, "concurrent_batches": 1}],
+        description=(
+            "How much conflict review reads and runs at once. The keys inside are snake_case, "
+            "'evidence_rows_per_batch' and 'concurrent_batches', as in the SDK; each an "
+            "integer of at least 1."
+        ),
+    )
     # Session IDs to bridge into the permanent graph. Without them the
     # session-kind stages (feedback weights, Q&A / trace persistence,
     # distillation, preferences, truth subspace) are skipped with
     # ``no_session_ids`` and only the graph-kind stages can run.
     session_ids: list[str] | None = Field(default=None, examples=[[]])
+    # Path of the project's checkout folder on the server, for the quality gate of
+    # coding lessons. Read only when the server accepts local file paths.
+    checkout: str | None = Field(default=None, examples=[None])
 
 
 def get_improve_router() -> APIRouter:
@@ -60,13 +88,15 @@ def get_improve_router() -> APIRouter:
         """
         Run the self-improvement loop over a dataset and report what each stage did.
 
-        The nine stages run in a fixed order; each first *gates* (declines work it
+        The ten stages run in a fixed order; each first *gates* (declines work it
         cannot do under the current settings, with no LLM calls) and only then runs:
         `feedback_weights`, `persist_session_qa`, `persist_agent_traces`,
         `extract_agent_context`, `distill_sessions`, `update_user_preferences`,
-        `build_truth_subspace`, `review_conflicts`, `global_context_index`.
-        Stages 1-7 need `sessionIds`; stage 7 is opt-in via `build_truth_subspace`; stages 8
-        and 9 run by default and can be switched off per call.
+        `build_truth_subspace`, `judge_stored_lessons`, `review_conflicts`,
+        `global_context_index`.
+        Stages 1-8 need `sessionIds`; stage 7 is opt-in via `build_truth_subspace`; stage 8
+        needs `checkout` and coding distillation; stages 9 and 10 run by default and can be
+        switched off per call.
 
         ## Request Parameters
         - **dataset_name** (Optional[str]): Dataset name.
@@ -80,6 +110,14 @@ def get_improve_router() -> APIRouter:
         - **build_global_context_index** (Optional[bool]): Build the global context index.
           Omitted or null follows the server's `IMPROVE_GLOBAL_CONTEXT_INDEX` (default: true);
           false skips the stage for this call.
+        - **global_context_index_config** (Optional[object]): How much one step of the
+          index build holds, each an integer of at least 1. `documents_per_page`:
+          documents one graph read covers (`IMPROVE_INDEX_DOCUMENTS_PER_PAGE`, default
+          50). `rows_per_write`: index nodes one write holds and routing rows one step
+          copies (`IMPROVE_INDEX_ROWS_PER_WRITE`, default 100). Larger values use more
+          memory and make fewer reads and writes; the index stored is the same. A key
+          left out takes the server's setting. The keys inside the object are snake_case,
+          also when the body is camelCase.
         - **review_conflicts** (Optional[bool]): Review conflicts using source documents and
           dates. Omitted or null follows `IMPROVE_REVIEW_CONFLICTS` (default true); skipped
           without an LLM.
@@ -88,8 +126,23 @@ def get_improve_router() -> APIRouter:
           backend with truth state).
         - **feedback_alpha** (Optional[float]): Learning rate in (0, 1] for the
           feedback-weight stage. Omitted means the server's `IMPROVE_FEEDBACK_ALPHA`.
+        - **review_conflicts_config** (Optional[object]): How much conflict review reads
+          and runs at once, each an integer of at least 1. `evidence_rows_per_batch`:
+          evidence rows one batch reads, so about how many facts are in memory at once
+          (`IMPROVE_REVIEW_EVIDENCE_ROWS_PER_BATCH`, default 1000).
+          `concurrent_batches`: batches in flight at once; their LLM calls wait together
+          and the stored result is the same (`IMPROVE_REVIEW_CONCURRENT_BATCHES`,
+          default 1). A key left out takes the server's setting. The keys inside the
+          object are snake_case, also when the body is camelCase.
         - **sessionIds** (Optional[List[str]]): Session identifiers whose cached memory
           is bridged into the permanent graph.
+        - **distillation_mode** (Optional[str]): Choose `coding` or `default` for this run.
+          Omitted or null follows the server's `DISTILLATION_MODE`.
+        - **checkout** (Optional[str]): Path of the project's checkout folder on the server.
+          In coding mode, when enola can read it, the lessons of the run
+          are held to the quality gate and stored with stamps of the code they name, and
+          the `distill_sessions` stage reports the stored and rejected lessons in `lessons`.
+          Ignored when the server does not accept local file paths.
 
         Either dataset_name or dataset_id must be provided.
 
@@ -134,6 +187,8 @@ def get_improve_router() -> APIRouter:
             improve_kwargs = {}
             if payload.feedback_alpha is not None:
                 improve_kwargs["feedback_alpha"] = payload.feedback_alpha
+            if payload.distillation_mode is not None:
+                improve_kwargs["distillation_mode"] = payload.distillation_mode
 
             # model_dump, not attribute access: reading a deprecated field warns.
             legacy = {
@@ -152,8 +207,11 @@ def get_improve_router() -> APIRouter:
                 dataset=payload.dataset_id if payload.dataset_id else payload.dataset_name,
                 session_ids=payload.session_ids,
                 build_global_context_index=payload.build_global_context_index,
+                global_context_index_config=payload.global_context_index_config or {},
                 build_truth_subspace=bool(payload.build_truth_subspace),
                 review_conflicts=payload.review_conflicts,
+                review_conflicts_config=payload.review_conflicts_config or {},
+                checkout=payload.checkout,
                 user=user,
                 run_in_background=bool(payload.run_in_background),
                 **improve_kwargs,

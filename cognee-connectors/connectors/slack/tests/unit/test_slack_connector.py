@@ -93,6 +93,7 @@ def test_descriptor_identity_and_endpoints():
     assert DESCRIPTOR.authorize_url == AUTHORIZE_URL == "https://slack.com/oauth/v2/authorize"
     assert DESCRIPTOR.token_url == ACCESS_URL == "https://slack.com/api/oauth.v2.access"
     assert DESCRIPTOR.scopes == BOT_SCOPES
+    assert "channels:join" in BOT_SCOPES.split(",")
     assert DESCRIPTOR.signature_scheme is SignatureScheme.SLACK_V0
     assert DESCRIPTOR.signature_header == "x-slack-signature"
     assert DESCRIPTOR.signature_timestamp_header == "x-slack-request-timestamp"
@@ -336,10 +337,12 @@ async def test_handle_webhook_routes_an_events_api_envelope_by_team_and_event_id
 
 
 @pytest.mark.asyncio
-async def test_handle_webhook_drops_a_form_encoded_slash_command():
-    # Slash commands and interactive payloads are form-encoded and go through
-    # the host's own /commands and /interactive routes.
-    dispatch = await CONNECTOR.handle_webhook(b"command=%2Fcognee-ask&team_id=T123", {})
+async def test_handle_webhook_drops_a_form_encoded_interactive_payload():
+    # Interactive payloads are form-encoded and go through the host's own
+    # /interactive route.
+    dispatch = await CONNECTOR.handle_webhook(
+        b"payload=%7B%22type%22%3A%22message_action%22%7D&team_id=T123", {}
+    )
 
     assert dispatch.provider_account_id is None
 

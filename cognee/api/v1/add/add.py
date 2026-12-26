@@ -3,6 +3,7 @@ from uuid import UUID
 
 from fastapi import UploadFile
 
+from cognee.exceptions import CogneeValidationError
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.llm.config import LLMConfig
 from cognee.modules.data.constants import DEFAULT_DATASET_NAME
@@ -25,8 +26,16 @@ from cognee.modules.pipelines.models.PipelineRunInfo import (
     PipelineRunAlreadyCompleted,
     PipelineRunCompleted,
 )
+from cognee.modules.pipelines.operations.reserve_pipeline_run import ReservedPipelineRun
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.pipeline_names import ADD_PIPELINE_NAME
+from cognee.tasks.code_graph.config import (
+    CodeGraphConfig,
+    add_codegraph_options,
+    apply_branch_argument,
+    validate_codegraph_config,
+)
 from cognee.tasks.ingestion import ingest_data, resolve_data_directories
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.dlt_config import resolve_dlt_options, with_csv_loader_options
@@ -34,6 +43,7 @@ from cognee.tasks.ingestion.refuse_changed_existing_documents import (
     refuse_changed_existing_documents,
 )
 from cognee.tasks.ingestion.resolve_dlt_sources import resolve_dlt_sources
+from cognee.tasks.ingestion.screen_server_paths import screen_server_paths
 from cognee.tasks.ingestion.utils import materialize_stream_for_background
 
 logger = get_logger()
@@ -47,7 +57,9 @@ async def add(
     vector_db_config: dict | None = None,
     graph_db_config: dict | None = None,
     dataset_id: UUID | None = None,
-    preferred_loaders: list[str | dict[str, dict[str, Any]]] | None = None,
+    preferred_loaders: dict[str, dict[str, Any]]
+    | list[str | dict[str, dict[str, Any]]]
+    | None = None,
     dlt_config: dict | None = None,
     incremental_loading: bool = True,
     data_per_batch: int | None = 20,
@@ -57,20 +69,54 @@ async def add(
     embedding_config: EmbeddingConfig | None = None,
     data_cache: bool = True,
     skip_connection_test: bool = False,
+    codegraph_config: CodeGraphConfig | None = None,
     branch: str | None = None,
+    reserved_run: ReservedPipelineRun | None = None,
     **kwargs,
 ):
     """
-    Add data to Cognee for knowledge graph processing.
+    Ingest data into a dataset, ready for cognify() to turn into memory.
 
-    This is the first step in the Cognee workflow - it ingests raw data and prepares it
-    for processing. The function accepts text, file paths, URLs and file uploads, then
-    stores them in a specified dataset for further processing.
+    add() is the staging step of the memory API: one call takes text, files, folders,
+    uploads, web pages, code repositories or database tables, and leaves each one as a
+    stored document in the dataset, with its original, its text, its metadata and a
+    stable ``data_id``. It builds no graph and computes no embeddings; ``cognify()``
+    does that over what add() stored, and ``remember()`` runs add() + cognify() (and
+    improve()) in one call. Reach for add() directly to stage data before a separate
+    cognify(), or for the options remember() does not forward (``skip_connection_test``,
+    the dlt option ``column_value_columns``).
 
-    Prerequisites:
-        - **LLM_API_KEY**: Must be set in environment variables for content processing
-        - **Database Setup**: Relational and vector databases must be configured
-        - **User Authentication**: Uses default user if none provided (created automatically)
+    What add() handles for you:
+        - **Dataset and permissions**: the dataset is looked up among the user's own
+          datasets by name (or by ``dataset_id``, which also reaches a dataset shared
+          with the user) and must grant the user write permission. A name that does not
+          exist yet creates the dataset and gives its creator read, write, delete and
+          share permission on it.
+        - **Loading**: folders are expanded (subfolders included) and every item is
+          handed to the loader registered for its type, so the dataset holds the item's
+          text next to its original; ``preferred_loaders`` steers that choice.
+        - **Storage and identity**: originals and text are stored under cognee's data
+          root (local or S3). Items are matched by content hash within the dataset, so
+          adding the same content again returns the stored document's ``data_id``
+          instead of duplicating it.
+        - **Run tracking**: ingestion is a pipeline run on the dataset (``add_pipeline``),
+          recorded and reported like cognify's runs, and it takes the same per-dataset
+          lock, so within one process add, cognify and forget on one dataset run one
+          after another.
+
+    What you must provide:
+        - An LLM key only for images, audio and video: their loaders need an LLM to
+          describe or transcribe them, and they raise when none is configured. Otherwise
+          add() makes no LLM call and validates only the embedding side of the provider
+          config, so text, documents, code, web pages and databases ingest on a keyless
+          install.
+        - A ``user`` when acting for someone; without one the default user is used
+          (created on first use).
+        - Then ``cognify()`` (or ``remember()``) to make the data searchable.
+
+    While connected to a running instance through ``cognee.serve()``, add() forwards
+    only ``data``, ``dataset_name`` and ``codegraph_config`` (its branch included) to
+    that server, and the other options are not sent.
 
     add() creates documents; it never updates one. A file that already exists in
     the dataset (the same path, or the same filename for an upload) with different
@@ -79,22 +125,30 @@ async def add(
     and its graph is replaced in place. Re-adding identical content is a no-op.
 
     Supported Input Types:
-        - **Text strings**: Direct text content (str) - any string not starting with "/" or "file://"
-        - **File paths**: Local file paths as strings in these formats:
+        - **Text strings**: any string that is not a path, URL or connection string is
+          stored as a text document
+        - **File paths and folders**: local paths as strings in these formats:
             * Absolute paths: "/path/to/document.pdf"
             * File URLs: "file:///path/to/document.pdf" or "file://relative/path.txt"
             * S3 paths: "s3://bucket-name/path/to/file.pdf"
+          Paths are read with the server's own access, so API requests refuse them
+          unless ``ACCEPT_LOCAL_FILE_PATH=true``; the SDK and CLI accept them by default.
         - **File uploads**: FastAPI ``UploadFile`` objects, which is what ``POST /api/v1/add``
           hands in for its multipart ``data`` field; each is stored under its upload
           filename. Plain open file objects (``open(path, "rb")``, ``BytesIO``) are not
           accepted: pass the file's path instead.
-        - **Web URLs**: "https://example.com/page" is fetched and ingested as a page
+        - **Web URLs**: "https://example.com/page" is fetched and ingested as a page,
+          through Tavily when ``TAVILY_API_KEY`` is set, else Keenable when
+          ``KEENABLE_API_KEY`` is set, else the built-in crawler. API calls need
+          ``ALLOW_HTTP_REQUESTS=true`` on the server; the refusal comes before any work
+          starts, also with ``run_in_background=True``.
         - **Code repository URLs**: "https://github.com/<owner>/<repo>" (or a gitlab.com
           project, or any URL ending in .git) is shallow-cloned and ingested as ONE
           code-repo item that cognify runs through the enola code graph pipeline
           (cross-file edges), plus the repo's documents; same as adding a local code
-          project directory. Requires ALLOW_HTTP_REQUESTS and git on PATH. Pass
-          ``branch`` to clone a branch other than the remote's default.
+          project directory. Requires git on PATH, and ALLOW_HTTP_REQUESTS=true on
+          the server for API calls. Pass ``codegraph_config={"branch": ...}`` to
+          clone a branch other than the remote's default.
         - **Database connection strings**: "postgresql://...", "mysql://...",
           "sqlite:///path/to/file.db" and the other schemes in
           ``create_dlt_source.DB_CONNECTION_PATTERNS`` are read through dlt, with
@@ -102,24 +156,35 @@ async def add(
           made from the machine running cognee: the SDK, CLI and MCP server ingest a
           database by default, the API server refuses it (422
           ``DatabaseIngestionDisabled``) unless ``ALLOW_DATABASE_INGESTION=true``, and
-          ``false`` refuses it everywhere. Cognee's own databases are refused whatever
-          the setting, and a sqlite:/// path must be an existing file.
+          ``false`` refuses it everywhere. A network caller (the API, MCP over sse /
+          http) may reach only a database on a public server, or also one on a
+          private address with ``ALLOW_PRIVATE_DATABASE_HOSTS=true``; the SDK, CLI and
+          MCP over stdio always reach ``localhost`` and private addresses. Cognee's own databases
+          are refused whatever the setting, and a sqlite:/// path must be an existing
+          file.
         - **Lists**: Multiple files or text strings in a single call
 
     Supported File Formats:
-        - Text files (.txt, .md, .csv)
+        - Text files (.txt, .md); CSV files are read through dlt as table rows
         - PDFs (.pdf)
-        - Images (.png, .jpg, .jpeg) - extracted via OCR/vision models
-        - Audio files (.mp3, .wav) - transcribed to text
-        - Code files (.py, .js, .ts, etc.) - parsed for structure and content
-        - Office documents (.docx, .pptx)
+        - Images (.png, .jpg, .jpeg) - described by the configured LLM's vision model
+        - Audio files (.mp3, .wav) - transcribed by the configured LLM provider
+        - Code files (.py, .js, .ts, etc.) - stored as code, so cognify builds a code
+          graph from them without an LLM; ``preferred_loaders=["text_loader"]`` treats
+          one as a plain document instead
+        - Office documents (.docx, .pptx) - with the ``docs`` or ``docling`` extra
 
-            Workflow:
-        1. **Data Resolution**: Resolves file paths and validates accessibility
-        2. **Content Extraction**: Extracts text content from various file formats
-        3. **Dataset Storage**: Stores processed content in the specified dataset
-        4. **Metadata Tracking**: Records file metadata, timestamps, and user permissions
-        5. **Permission Assignment**: Grants user read/write/delete/share permissions on dataset
+    Workflow:
+        1. **Checks before any write**: remote-fetch permission, server-path screening,
+           provider config, and the dataset's write permission (creating it if new).
+        2. **Source expansion**: database connection strings and dlt resources become
+           individual items.
+        3. **Changed-file check**: a file the dataset holds with other content refuses
+           the whole call (see above), before any item is written; folders are checked
+           file by file.
+        4. **Ingestion**: the pipeline expands folders, repository URLs and CSV files,
+           then each item is loaded, stored and recorded as a ``Data`` row of the
+           dataset, tagged with ``node_set`` and ``importance_weight``.
 
     Args:
         data: The data to ingest. Can be:
@@ -132,17 +197,27 @@ async def add(
             - url: A web link url (https or http); a GitHub/GitLab repository URL is
               cloned and indexed as a code graph instead of fetched as a page
         dataset_name: Name of the dataset to store data in. Defaults to "main_dataset".
-                    Create separate datasets to organize different knowledge domains.
+                    A dataset is the unit of permissions, of cognify() runs and, with
+                    backend access control on, of isolated graph and vector stores, so
+                    separate datasets keep different knowledge domains apart.
         user: User object for authentication and permissions. Uses default user if None.
               Default user: "default_user@example.com" (created automatically on first use).
-              Users can only access datasets they have permissions for.
-        node_set: Optional list of node identifiers used to organize and filter data points
-                 in the knowledge graph. Not an access-control mechanism.
+        node_set: Optional NodeSet names to tag these documents with. cognify() links
+                 their documents and chunks to those NodeSet nodes, so
+                 ``recall(node_name=...)`` / ``search(node_name=...)`` can scope retrieval
+                 to them. Not an access-control mechanism. Re-adding an existing document
+                 without ``node_set`` keeps its stored tags; ``[]`` clears them.
         vector_db_config: Optional configuration for vector database (for custom setups).
         graph_db_config: Optional configuration for graph database (for custom setups).
-        dataset_id: Optional specific dataset UUID to use instead of dataset_name.
+        dataset_id: Optional specific dataset UUID to use instead of dataset_name; the
+                    way to write to a dataset another user shared with you. An id that
+                    matches no dataset raises ``DatasetNotFoundError``.
         preferred_loaders: Loader names to try first, each optionally with that loader's
-                           options: ``["csv_loader"]`` or ``[{"dlt_csv_loader": {...}}]``.
+                           options, as a dict ``{"dlt_csv_loader": {...}}`` or a list
+                           ``["csv_loader"]`` / ``[{"dlt_csv_loader": {...}}]`` (strings and
+                           dicts may be mixed; a loader named twice keeps its last options).
+                           Web-page extraction rules go here too, with the ``scraping``
+                           extra: ``{"beautiful_soup_loader": {"extraction_rules": ...}}``.
         dlt_config: Options that apply only to dlt sources (connection strings, dlt
                     resources, CSV files): ``primary_key``, ``write_disposition``,
                     ``query``, ``max_rows_per_table``, ``column_value_columns``,
@@ -153,15 +228,47 @@ async def add(
                            DLT orphan cleanup is skipped; propagating upstream deletions
                            requires a successful foreground sync.
                            If False (default), waits for completion before returning.
-        extraction_rules: Optional dictionary of rules (e.g., CSS selectors, XPath) for extracting specific content from web pages using BeautifulSoup
-        tavily_config: Optional configuration for Tavily API, including API key and extraction settings
-        soup_crawler_config: Optional configuration for BeautifulSoup crawler, specifying concurrency, crawl delay, and extraction rules.
-        branch: Branch to clone for the GitHub/GitLab repository URL(s) in ``data``, instead of
-                the remote's default. Each branch is cloned into its own directory, so adds on
-                different branches never touch each other's clone. A dataset holds one branch of
-                a URL at a time: adding it on another branch re-indexes the code graph, but the
-                documents ingested from the previous branch stay. A missing branch raises
-                ``CodeRepositoryError``; not supported while connected to a remote instance.
+        codegraph_config: Options for code repositories (``CodeGraphConfig``).
+                 ``repo_credentials``: a token used to clone private GitHub/GitLab
+                 repository URLs in ``data``. It reaches git only through environment
+                 config, never the URL or the stored rows. ``branch``: the branch to
+                 clone for the repository URLs in ``data`` instead of the remote's
+                 default; each branch gets its own clone directory. A dataset holds one
+                 branch of a URL at a time: adding it on another branch re-indexes the
+                 code graph, but documents from the previous branch stay. A missing
+                 branch raises ``CodeRepositoryError``; a local path rejects it.
+                 ``include_documents``
+                 (default True): set it False to index a repository's code graph
+                 only, leaving its README and docs un-ingested. ``repo_credentials``
+                 or ``include_documents=False`` requires ``data`` to hold a
+                 repository, and the repository is then
+                 cloned before add() returns, also with ``run_in_background=True``.
+                 ``treat_as_repository`` (default False): every item in ``data`` is a
+                 repository spec, cloned or used in place without detection. Use it
+                 for what detection cannot see: a Bitbucket or self-hosted forge URL
+                 without ``.git``, an ssh remote (``git@host:owner/repo``), or a
+                 source tree with no build manifest and no ``.git``. An item that is
+                 neither a directory nor a git remote raises. While connected to a
+                 remote instance the options are sent to it, and declared
+                 repositories travel as specs the server clones or reads itself. The
+                 keys ``cognify()`` reads are accepted and ignored.
+        importance_weight: The documents' importance, 0 to 1 (default 0.5). It is stored
+                           on each document and carried to its chunks, and the hybrid
+                           retriever (the default search type) scales a chunk's ranking
+                           score by a factor from 0.75 (weight 0) to 1.25 (weight 1).
+        extraction_rules / tavily_config / soup_crawler_config: accepted and ignored.
+                           Pass extraction rules through ``preferred_loaders`` (above);
+                           Tavily is configured by ``TAVILY_API_KEY``.
+        branch: Deprecated: pass ``codegraph_config={"branch": ...}``. Still accepted, with a
+                ``FutureWarning``, and acts exactly as that key, except that in-process
+                a local directory in ``data`` is read from its current checkout with a
+                warning, as before, instead of raising; passing both raises.
+        reserved_run: An add run recorded as started before this call
+                (``reserve_pipeline_run``), which this call's run continues instead of
+                starting its own, under the same run id and ownership lock. ``remember()``
+                reserves it so the dataset's status shows the run from the moment it
+                answers. It must be reserved for the dataset this call writes; not supported
+                while connected to a remote instance.
 
     Returns:
         PipelineRunInfo: Information about the ingestion pipeline execution including:
@@ -218,13 +325,15 @@ async def add(
         # Add a single file
         await cognee.add("/home/user/documents/analysis.pdf")
 
-        # Add a single url and bs4 extract ingestion method
+        # Add a single url with BeautifulSoup extraction rules (needs the scraping extra)
         extraction_rules = {
-            "title": "h1",
-            "description": "p",
-            "more_info": "a[href*='more-info']"
+            "title": {"selector": "title"},
+            "paragraphs": {"selector": "p", "all": True},
         }
-        await cognee.add("https://example.com",extraction_rules=extraction_rules)
+        await cognee.add(
+            "https://example.com",
+            preferred_loaders=[{"beautiful_soup_loader": {"extraction_rules": extraction_rules}}],
+        )
 
         # Add a single url and tavily extract ingestion method
         Make sure to set TAVILY_API_KEY = YOUR_TAVILY_API_KEY as a environment variable
@@ -240,12 +349,13 @@ async def add(
         ```
 
     Environment Variables:
-        - LLM_API_KEY: API key for your LLM provider (OpenAI, Anthropic, etc.). When
-          unset, ingestion runs on local models (GLiNER extraction, fastembed embeddings).
+        - LLM_API_KEY: API key for your LLM provider (OpenAI, Anthropic, etc.). add()
+          needs it only for images, audio and video; when unset, the cognify() that
+          follows runs on local models (GLiNER extraction, fastembed embeddings).
 
         Optional:
         - LLM_PROVIDER: "openai" (default), "anthropic", "gemini", "ollama", "mistral", "bedrock"
-        - LLM_MODEL: Model name (default: "openai/gpt-5.6-luna")
+        - LLM_MODEL: Model name (default: "openai/gpt-6-luna")
         - DEFAULT_USER_EMAIL: Custom default user email
         - DEFAULT_USER_PASSWORD: Custom default user password
         - VECTOR_DB_PROVIDER: "lancedb" (default), "pgvector"
@@ -257,28 +367,62 @@ async def add(
     # Route to remote instance if connected via serve()
     from cognee.api.v1.serve.state import get_remote_client
 
+    # The deprecated branch argument becomes codegraph_config["branch"]; nothing
+    # below reads the argument. Validation also checks the name, before git sees it.
+    codegraph_config = validate_codegraph_config(apply_branch_argument(codegraph_config, branch))
+    repo_branch = codegraph_config.get("branch")
+
     client = get_remote_client()
+    if repo_branch is not None:
+        from cognee.tasks.code_graph.code_repo import refuse_branch_for_local_directories
+
+        # A local directory is read from its checkout, so the branch cannot apply.
+        # Only the deprecated argument, in-process, keeps doing that, with a warning:
+        # connected, the client refused any branch until now.
+        refuse_branch_for_local_directories(data, warn_only=branch is not None and client is None)
     if client is not None:
-        if branch is not None:
-            # client.add() sends only the data and the dataset name, so the remote would
-            # clone the default branch instead.
+        if reserved_run is not None:
             raise ValueError(
-                "branch is not supported while connected to a remote Cognee instance. "
-                "Call cognee.disconnect() to clone the branch locally."
+                "reserved_run is not supported while connected to a remote Cognee instance: "
+                "the remote runs the pipeline and records its own run."
             )
-        result = await client.add(data, dataset_name)
+        # Only what add would do differently (a branch included): the client refuses a server that
+        # predates the field, which a config restating the defaults (or holding
+        # only cognify()'s keys) must not trip.
+        result = await client.add(
+            data, dataset_name, codegraph_config=add_codegraph_options(codegraph_config)
+        )
         # Wrap in a simple namespace so callers expecting .model_dump() still work
         from types import SimpleNamespace
 
         return SimpleNamespace(**result)
 
-    if branch is not None:
-        from cognee.tasks.code_graph.resolve_repo import check_branch_name
+    from cognee.tasks.web_scraper.ssrf_protection import require_http_requests_allowed_for
 
-        # Before anything is written, and before the name can reach git.
-        check_branch_name(branch)
+    # Before any work starts: with run_in_background the fetch runs after this call
+    # has returned, where its refusal would never reach the caller.
+    require_http_requests_allowed_for(data)
+
+    # With the server-path gate closed, decide here, once, what each caller
+    # string is: before anything is written (a refused call leaves no dataset
+    # behind) and before anything below (CSV detection, the changed-document
+    # check, the pipeline) could look it up on disk.
+    # Declared repository specs are not screened as text or paths: an ssh remote
+    # is not a server path. Their own gate refuses the local ones here, like the
+    # screen does: before anything is written, so a refused call leaves no
+    # dataset behind.
+    if codegraph_config.get("treat_as_repository"):
+        from cognee.tasks.code_graph.code_repo import require_access_for_declared_repositories
+
+        require_access_for_declared_repositories(data)
+    else:
+        data = screen_server_paths(data)
 
     if preferred_loaders is not None:
+        # A dict is one entry mapping loader names to their options; iterating it
+        # directly would yield only the names and drop the options.
+        if isinstance(preferred_loaders, dict):
+            preferred_loaders = [preferred_loaders]
         transformed = {}
         for item in preferred_loaders:
             if isinstance(item, dict):
@@ -336,7 +480,7 @@ async def add(
         Task(
             resolve_data_directories,
             include_subdirectories=True,
-            branch=branch,
+            branch=repo_branch,
             needs_llm=False,
         ),
         Task(
@@ -351,11 +495,48 @@ async def add(
         ),
     ]
 
+    # The pipeline runner resolves directories and repository URLs itself, but with
+    # the defaults: no credentials, documents included. A call that sets a
+    # codegraph_config option runs the same resolver here first, with the options; the
+    # runner and the task above then see already-resolved items and pass them through.
+    include_documents = codegraph_config.get("include_documents", True)
+    treat_as_repository = codegraph_config.get("treat_as_repository", False)
+    if codegraph_config.get("repo_credentials") or not include_documents or treat_as_repository:
+        data = await resolve_data_directories(
+            data,
+            include_subdirectories=True,
+            user=user,
+            dataset_id=authorized_dataset.id,
+            credentials=codegraph_config.get("repo_credentials"),
+            include_documents=include_documents,
+            treat_as_repository=treat_as_repository,
+            branch=repo_branch,
+        )
+        repositories = [
+            item
+            for item in data
+            if isinstance(item, DataItem)
+            and (item.system_metadata or {}).get("source") == "code_repo"
+        ]
+        if not repositories:
+            raise CogneeValidationError(
+                "codegraph_config applies to repositories, but nothing in data is one: pass a "
+                "GitHub/GitLab repository URL or a local code project directory."
+            )
+        if codegraph_config.get("repo_credentials") and any(
+            "repo_url" not in item.system_metadata for item in repositories
+        ):
+            raise CogneeValidationError(
+                "repo_credentials applies to repository URLs, not to a local directory, "
+                "which is read in place."
+            )
+
     # Expand DLT resources (and auto-detected CSV/connection strings) into
     # standard DataItems before the pipeline sees them. orphan_cleanup (when
-    # not None) deletes dlt rows no longer present in the source; it is
-    # deferred until after the fresh rows are committed to avoid a data-loss
-    # window on a mid-ingest failure.
+    # not None) deletes dlt rows no longer present in the source and records
+    # the dlt loads each document source committed; it is deferred until after
+    # the fresh rows are committed to avoid a data-loss window on a mid-ingest
+    # failure.
     # The dataset's stored name, not the caller's argument: a DLT manifest's
     # identity is seeded from (dataset name, source name), and update()'s
     # rebuild re-adds by dataset_id alone. Passing None there would mint a
@@ -380,8 +561,9 @@ async def add(
         # Never delete the previous data without proof its replacement succeeded.
         if orphan_cleanup is not None:
             logger.warning(
-                "Skipping DLT orphan cleanup for background ingestion; "
-                "reload the affected source in the foreground to propagate upstream deletions."
+                "Skipping DLT orphan cleanup for background ingestion: upstream deletions are "
+                "not propagated and document syncs record no committed loads, so the next sync "
+                "reads every staged row again; reload the affected source in the foreground."
             )
             orphan_cleanup = None
         data = await materialize_stream_for_background(data)
@@ -394,7 +576,7 @@ async def add(
         datasets=[authorized_dataset.id],
         data=data,
         user=user,
-        pipeline_name="add_pipeline",
+        pipeline_name=ADD_PIPELINE_NAME,
         vector_db_config=vector_db_config,
         graph_db_config=graph_db_config,
         incremental_loading=incremental_loading,
@@ -403,8 +585,9 @@ async def add(
         embedding_config=embedding_config,
         data_cache=data_cache,
         skip_connection_test=skip_connection_test,
+        reserved_run=reserved_run,
         # run_tasks resolves repository URLs itself, before this task list runs.
-        extras={"repo_branch": branch},
+        extras={"repo_branch": repo_branch},
     )
 
     # run_pipeline_blocking returns {dataset_id: PipelineRunInfo} but callers

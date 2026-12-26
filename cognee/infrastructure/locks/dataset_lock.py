@@ -28,7 +28,7 @@ cross-process mechanism (e.g. DB-backed lock) later.
 """
 
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from uuid import UUID
@@ -108,7 +108,7 @@ async def get_dataset_lock(dataset_id: UUID) -> DatasetLock:
 
 
 @asynccontextmanager
-async def dataset_lock(dataset_id: UUID) -> AsyncIterator[None]:
+async def dataset_lock(dataset_id: UUID) -> AsyncGenerator[None]:
     """Hold the per-dataset lock for the duration of the block.
 
     Re-entrant per execution context: when the current execution already holds

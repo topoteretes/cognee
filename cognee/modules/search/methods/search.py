@@ -11,6 +11,7 @@ from cognee.context_global_variables import (
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.llm.config import LLMConfig
+from cognee.infrastructure.llm.pipeline_stage import caller_scope
 from cognee.modules.data.methods.get_authorized_existing_datasets import (
     get_authorized_existing_datasets,
 )
@@ -76,6 +77,7 @@ async def search(
     include_references: bool = False,
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
+    max_routed_datasets: int | None = None,
 ) -> list[SearchResult]:
     """Run one search type over the datasets a user may read and return per-dataset results.
 
@@ -104,8 +106,8 @@ async def search(
         user: The requesting user; drives permission filtering and history.
         system_prompt_path: Prompt template file for completion-style types.
         system_prompt: Inline system prompt; overrides ``system_prompt_path``.
-        top_k: Maximum retrieved objects per dataset (default 15). Hybrid caps
-            its per-lane ``top_k`` unless overridden via ``retriever_specific_config``.
+        top_k: Maximum retrieved objects per dataset (default 15). Hybrid gives it to
+            each lane that ``retriever_specific_config`` does not size.
         node_type: What ``node_name`` names (default ``NodeSet``): node-set tags, else
             the graph nodes of that type and their one-hop neighbours. See
             ``node_name_scope`` for which search types honour each.
@@ -139,6 +141,8 @@ async def search(
             (edge evidence, source chunks) to completions that support them.
         llm_config, embedding_config: Per-call provider overrides applied inside
             each dataset context.
+        max_routed_datasets: How many datasets an unscoped search is routed to, for
+            this call only; ``None`` uses ``DATASET_ROUTING_TOP_K``. Validated by the caller.
 
     Returns:
         One ``SearchResult`` per dataset that produced output. ``search_result``
@@ -195,6 +199,7 @@ async def search(
             include_references=include_references,
             llm_config=llm_config,
             embedding_config=embedding_config,
+            max_routed_datasets=max_routed_datasets,
         )
 
         span.set_attribute("cognee.search.result_count", len(search_results))
@@ -239,6 +244,7 @@ async def authorized_search(
     include_references: bool = False,
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
+    max_routed_datasets: int | None = None,
 ) -> list[SearchResultPayload]:
     """
     Verifies access for provided datasets or uses all datasets user has read access for and performs search per dataset.
@@ -251,36 +257,44 @@ async def authorized_search(
 
     async def _search(datasets: list[Dataset], widening: bool = False) -> list[SearchResultPayload]:
         # Searches all provided datasets and handles setting up of appropriate database context based on permissions
-        return await search_in_datasets_context(
-            search_datasets=datasets,
-            widening=widening,
-            query_type=query_type,
-            query_text=query_text,
-            user=user,
-            system_prompt_path=system_prompt_path,
-            system_prompt=system_prompt,
-            top_k=top_k,
-            node_type=node_type,
-            node_name=node_name,
-            node_name_filter_operator=node_name_filter_operator,
-            only_context=only_context,
-            session_id=session_id,
-            wide_search_top_k=wide_search_top_k,
-            triplet_distance_penalty=triplet_distance_penalty,
-            feedback_influence=feedback_influence,
-            retriever_specific_config=retriever_specific_config,
-            neighborhood_depth=neighborhood_depth,
-            neighborhood_seed_top_k=neighborhood_seed_top_k,
-            include_references=include_references,
-            llm_config=llm_config,
-            embedding_config=embedding_config,
-        )
+        with caller_scope("search_in_datasets_context"):
+            return await search_in_datasets_context(
+                search_datasets=datasets,
+                widening=widening,
+                query_type=query_type,
+                query_text=query_text,
+                user=user,
+                system_prompt_path=system_prompt_path,
+                system_prompt=system_prompt,
+                top_k=top_k,
+                node_type=node_type,
+                node_name=node_name,
+                node_name_filter_operator=node_name_filter_operator,
+                only_context=only_context,
+                session_id=session_id,
+                wide_search_top_k=wide_search_top_k,
+                triplet_distance_penalty=triplet_distance_penalty,
+                feedback_influence=feedback_influence,
+                retriever_specific_config=retriever_specific_config,
+                neighborhood_depth=neighborhood_depth,
+                neighborhood_seed_top_k=neighborhood_seed_top_k,
+                include_references=include_references,
+                llm_config=llm_config,
+                embedding_config=embedding_config,
+            )
 
-    routed_datasets = await _route_datasets(query_text, dataset_ids, search_datasets)
+    routed_datasets = await _route_datasets(
+        query_type, query_text, dataset_ids, search_datasets, max_routed_datasets
+    )
     if routed_datasets is None:
         return await _search(search_datasets)
+    if len(routed_datasets) == len(search_datasets):
+        # Every readable dataset is routed, so nothing is left to widen to:
+        # this is the one search of all of them, best match first.
+        return await _search(routed_datasets)
 
-    # Routed: the best-scoring datasets plus every unindexed one. Retrieving
+    # Routed: the best-scoring datasets only; datasets with no routing row wait
+    # for the widening pass below, with the other skipped ones. Retrieving
     # nothing there (judged on the retrieval context, since a completion is
     # written even over an empty one) widens the search to the datasets
     # routing skipped, searched as the rest of this one search, so the routed
@@ -288,14 +302,10 @@ async def authorized_search(
     # retrieving would repeat those calls) and the merged list reads as one
     # fan-out over every readable dataset. Only datasets without searchable
     # memory (an unscoped search raises that only when every dataset lacks
-    # it), or a CODE seed the routed dataset alone cannot resolve (the fan-out
-    # softens a seed miss per dataset only when it searches several), fail
-    # before any retrieval, so there the whole set is searched as one.
-    from cognee.modules.retrieval.code_retriever import CodeSeedNotFoundError
-
+    # it) fail before any retrieval, so there the whole set is searched as one.
     try:
         search_results = await _search(routed_datasets)
-    except (NoDataError, CodeSeedNotFoundError) as error:
+    except NoDataError as error:
         logger.info(
             "Dataset routing picked datasets that cannot answer (%s); "
             "searching every readable dataset.",
@@ -319,24 +329,48 @@ async def authorized_search(
 
 
 async def _route_datasets(
-    query_text: str, dataset_ids: list[UUID] | None, search_datasets: list[Dataset]
+    query_type: SearchType,
+    query_text: str,
+    dataset_ids: list[UUID] | None,
+    search_datasets: list[Dataset],
+    max_routed_datasets: int | None = None,
 ) -> list[Dataset] | None:
     """The datasets an unscoped search covers after routing, or None to cover them all.
 
+    ``max_routed_datasets`` replaces the configured ``top_k`` for this one search.
+
+    The routed datasets come best match first, also when routing leaves none
+    out, so the caller's results are in that order. None means no dataset was
+    routed and there is no order to give.
+
     Routing applies only when the caller named no dataset, more than one is
-    readable, and backend access control gives each its own store. The decision keeps every dataset with no routing rows, so a dataset
-    never searched by the global context index is never dropped.
+    readable, backend access control gives each its own store, and the search
+    is not CODE. A code dataset has no chunks, so it never gets routing rows,
+    and a CODE operation over a dataset without a code graph returns an empty
+    result rather than nothing: routed elsewhere, a CODE search would never
+    reach the code dataset. A dataset
+    with no routing rows is not searched next to a routed one: it is covered
+    by the widening pass when the routed datasets retrieve nothing, so a
+    backlog of datasets the global context index never saw does not turn every
+    unscoped search into a search of all of them. With no dataset routed, every
+    readable dataset is searched.
     """
     from cognee.modules.search.dataset_routing import get_dataset_routing_config, route_datasets
 
-    if dataset_ids is not None or len(search_datasets) < 2 or not backend_access_control_enabled():
+    if (
+        query_type is SearchType.CODE
+        or dataset_ids is not None
+        or len(search_datasets) < 2
+        or not backend_access_control_enabled()
+    ):
         return None
 
     config = get_dataset_routing_config()
+    top_k = max_routed_datasets if max_routed_datasets is not None else config.top_k
     decision = await route_datasets(
         query_text,
         [dataset.id for dataset in search_datasets],
-        config.top_k,
+        top_k,
         config.distance_cutoff,
         config.tie_margin,
     )
@@ -364,6 +398,8 @@ async def _route_datasets(
             len(decision.unindexed),
             f"; {distances}" if distances else "",
         )
+        if decision.routed:
+            return [by_id[dataset_id] for dataset_id in decision.routed]
         return None
 
     routed = [by_id[dataset_id] for dataset_id in decision.dataset_ids]
@@ -373,10 +409,13 @@ async def _route_datasets(
         ", ".join(f"'{by_id[dataset_id].name}'" for dataset_id in decision.routed),
         "match"
         if len(decision.routed) == 1
-        else ("matches, tied" if len(decision.routed) > config.top_k else "matches"),
+        else ("matches, tied" if len(decision.routed) > top_k else "matches"),
         len(search_datasets),
         distances,
-        f", plus {len(decision.unindexed)} without a routing index" if decision.unindexed else "",
+        f"; {len(decision.unindexed)} without a routing index are searched only if "
+        f"{'it retrieves' if len(decision.routed) == 1 else 'they retrieve'} nothing"
+        if decision.unindexed
+        else "",
     )
     return routed
 
@@ -452,14 +491,13 @@ async def search_in_datasets_context(
                 data_item_count = None
                 if is_empty:
                     # TODO: we can log here, but not all search types use graph. Still keeping this here for reviewer input
-                    from cognee.modules.data.methods import get_dataset_data
+                    from cognee.modules.data.methods import count_dataset_data
 
-                    dataset_data = await get_dataset_data(dataset.id)
-                    data_item_count = len(dataset_data)
+                    data_item_count = await count_dataset_data(dataset.id)
 
-                    if len(dataset_data) > 0:
+                    if data_item_count > 0:
                         logger.warning(
-                            f"Dataset '{dataset.name}' has {len(dataset_data)} data item(s) but the knowledge graph is empty. "
+                            f"Dataset '{dataset.name}' has {data_item_count} data item(s) but the knowledge graph is empty. "
                             "Please run cognify to process the data before searching."
                         )
                     else:
@@ -517,13 +555,10 @@ async def search_in_datasets_context(
             # completion marker is the shape this case shipped with and stays
             # for callers that already parse it, plus the error's stable code
             # (not_found, ambiguous, no_code_graph, feature_unavailable).
-            completion = {"seed_not_found": True, "error": str(error), "code": error.error_code}
-            if error.error_param:
-                completion["param"] = error.error_param
             return SearchResultPayload(
                 result_object=None,
                 context=None,
-                completion=completion,
+                completion=error.marker(),
                 error=str(error),
                 search_type=query_type,
                 only_context=False,
@@ -612,10 +647,38 @@ async def search_in_datasets_context(
                 try:
                     return await get_retriever_output(**retriever_kwargs)
                 except NoDataError as error:
-                    if dataset is None:
-                        # Shared single-tenant graph, no dataset to name.
-                        raise
-                    raise DatasetNoDataError(dataset, error) from error
+                    # Every dataset reads the one shared graph, so its emptiness is
+                    # each searched dataset's. This branch never widens, so the
+                    # error is final here, as _collect_dataset_results would raise.
+                    graph_is_empty = await (await get_graph_engine()).is_empty()
+                    if not search_datasets:
+                        # A fresh install, or every dataset deleted. Only an empty
+                        # graph is "no memory"; a populated one keeps the retriever's
+                        # own error, since low-level pipelines search it without any
+                        # dataset.
+                        if not graph_is_empty:
+                            raise
+                        raise NoSearchableMemoryError([]) from error
+                    from cognee.modules.data.methods import count_datasets_data
+
+                    # One query for all of them: an unscoped search names every
+                    # dataset the user can read.
+                    data_item_counts = (
+                        await count_datasets_data([searched.id for searched in search_datasets])
+                        if graph_is_empty
+                        else {}
+                    )
+                    raise NoSearchableMemoryError(
+                        [
+                            DatasetNoDataError(
+                                searched,
+                                error,
+                                graph_is_empty=graph_is_empty,
+                                data_item_count=data_item_counts.get(searched.id),
+                            )
+                            for searched in search_datasets
+                        ]
+                    ) from error
 
         tasks.append(_search_without_context())
 
@@ -631,8 +694,8 @@ async def search_in_datasets_context(
 class DatasetNoDataError(NoDataError):
     """A retriever's NoDataError, tagged with the dataset it was searching.
 
-    Raised only inside the per-dataset fan-out and consumed by
-    ``_collect_dataset_results``; it never leaves ``search_in_datasets_context``.
+    Raised only inside the per-dataset fan-out; it leaves
+    ``search_in_datasets_context`` only inside ``NoSearchableMemoryError.dataset_errors``.
     """
 
     def __init__(
@@ -644,11 +707,58 @@ class DatasetNoDataError(NoDataError):
         data_item_count: int | None = None,
     ):
         self.dataset = dataset
+        self.graph_is_empty = graph_is_empty
+        self.data_item_count = data_item_count
+        # recall retries a routed guess on some retriever errors (BroadNoTextError).
+        self.retriever_error = error
         self.reason = _no_data_reason(error, graph_is_empty, data_item_count)
         super().__init__(
             message=f"Dataset '{dataset.name}' (id: {dataset.id}): {self.reason}",
             status_code=error.status_code,
         )
+
+
+class NoSearchableMemoryError(NoDataError):
+    """No searched dataset has searchable memory: one NoDataError (404) naming each.
+
+    Keeps the per-dataset errors, so a caller can tell knowledge graphs that are
+    empty from a populated graph its retriever could not search without reading
+    the message. ``dataset_errors`` is empty only when access control is off, the
+    user has no dataset and the shared graph is empty. ``name`` stays
+    ``NoDataError`` for the REST detail; recorders that store the class name
+    (operation rows, telemetry) see ``NoSearchableMemoryError``.
+    """
+
+    def __init__(self, dataset_errors: list[DatasetNoDataError]):
+        self.dataset_errors = dataset_errors
+        if not dataset_errors:
+            super().__init__(
+                message=(
+                    "No searchable memory: there is no dataset to search; "
+                    "add data and run cognify before searching."
+                )
+            )
+            return
+        if len(dataset_errors) == 1:
+            only = dataset_errors[0]
+            message = (
+                f"No searchable memory in dataset '{only.dataset.name}' "
+                f"(id: {only.dataset.id}): {only.reason}"
+            )
+        else:
+            lines = "\n".join(
+                f"- '{error.dataset.name}' (id: {error.dataset.id}): {error.reason}"
+                for error in dataset_errors
+            )
+            message = (
+                f"No searchable memory in any of the {len(dataset_errors)} searched "
+                f"datasets:\n{lines}"
+            )
+        super().__init__(message=message, status_code=dataset_errors[0].status_code)
+
+    @property
+    def every_graph_is_empty(self) -> bool:
+        return all(error.graph_is_empty for error in self.dataset_errors)
 
 
 def _no_data_reason(error: NoDataError, graph_is_empty: bool, data_item_count: int | None) -> str:
@@ -691,25 +801,7 @@ def _collect_dataset_results(
 
     no_data = [outcome for outcome in outcomes if isinstance(outcome, DatasetNoDataError)]
     if no_data and len(no_data) == len(outcomes) and not widening:
-        if len(no_data) == 1:
-            only = no_data[0]
-            raise NoDataError(
-                message=(
-                    f"No searchable memory in dataset '{only.dataset.name}' "
-                    f"(id: {only.dataset.id}): {only.reason}"
-                ),
-                status_code=only.status_code,
-            )
-        lines = "\n".join(
-            f"- '{error.dataset.name}' (id: {error.dataset.id}): {error.reason}"
-            for error in no_data
-        )
-        raise NoDataError(
-            message=(
-                f"No searchable memory in any of the {len(no_data)} searched datasets:\n{lines}"
-            ),
-            status_code=no_data[0].status_code,
-        )
+        raise NoSearchableMemoryError(no_data)
 
     payloads: list[SearchResultPayload] = []
     for outcome in outcomes:

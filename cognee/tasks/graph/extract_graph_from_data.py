@@ -8,6 +8,7 @@ from cognee.infrastructure.databases.provenance import EdgeIdentity
 from cognee.infrastructure.engine import DataPoint
 from cognee.infrastructure.llm.extraction import extract_content_graph
 from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
+from cognee.infrastructure.utils.run_cpu_bound import run_cpu_bound
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
 from cognee.modules.engine.utils.temporal_hints import (
     chunk_temporal_hints,
@@ -19,6 +20,7 @@ from cognee.modules.graph.utils import (
     construct_data_points_and_edges,
     find_existing_edge_identities,
 )
+from cognee.modules.observability.llm_calls import chunk_scope
 from cognee.modules.ontology.base_ontology_resolver import BaseOntologyResolver
 from cognee.modules.ontology.construct_data_points_and_edges_with_ontology import (
     construct_data_points_and_edges_with_ontology,
@@ -62,7 +64,7 @@ def _remove_duplicate_extracted_nodes_by_id(
             extracted_graph.nodes = list(nodes_by_id.values())
 
 
-def _temporal_hints_for(data_chunks: list) -> list[list[str]]:
+async def _temporal_hints_for(data_chunks: list) -> list[list[str]]:
     """The date hints extraction renders for each chunk of ``data_chunks``.
 
     The pipeline's chunker attaches them per document (``attach_temporal_hints``),
@@ -79,7 +81,10 @@ def _temporal_hints_for(data_chunks: list) -> list[list[str]]:
         by_document.setdefault(id(getattr(chunk, "is_part_of", None)), []).append(index)
     computed: list = list(attached)
     for indexes in by_document.values():
-        hints = document_temporal_hints([data_chunks[index].text for index in indexes])
+        # dateparser's search is CPU-bound, so it runs on the shared CPU worker.
+        hints = await run_cpu_bound(
+            document_temporal_hints, [data_chunks[index].text for index in indexes]
+        )
         for index, lines in zip(indexes, hints):
             if computed[index] is None:
                 computed[index] = lines
@@ -257,17 +262,22 @@ async def extract_graph_from_data(
         extracted = calculate_chunk_graphs(data_chunks, graph_model, custom_prompt, **kwargs)
         chunk_graphs = await extracted if inspect.isawaitable(extracted) else extracted
     else:
-        temporal_hints = _temporal_hints_for(data_chunks)
+        temporal_hints = await _temporal_hints_for(data_chunks)
+
+        async def extract_chunk_graph(chunk, hints):
+            with chunk_scope(chunk.id):
+                return await extract_content_graph(
+                    chunk.text,
+                    graph_model,
+                    custom_prompt=custom_prompt,
+                    temporal_hints=hints,
+                    **kwargs,
+                )
+
         with pipeline_stage("extraction"):
             chunk_graphs = await asyncio.gather(
                 *[
-                    extract_content_graph(
-                        chunk.text,
-                        graph_model,
-                        custom_prompt=custom_prompt,
-                        temporal_hints=hints,
-                        **kwargs,
-                    )
+                    extract_chunk_graph(chunk, hints)
                     for chunk, hints in zip(data_chunks, temporal_hints)
                 ]
             )

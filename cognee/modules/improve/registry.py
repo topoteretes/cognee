@@ -17,6 +17,7 @@ from .stages import (
     ExtractAgentContextStage,
     FeedbackWeightsStage,
     GlobalContextIndexStage,
+    JudgeStoredLessonsStage,
     PersistAgentTracesStage,
     PersistSessionQAStage,
     ReviewConflictsStage,
@@ -31,6 +32,7 @@ DEFAULT_STAGES: list[BaseStage] = [
     DistillSessionsStage(),
     UpdateUserPreferencesStage(),
     BuildTruthSubspaceStage(),
+    JudgeStoredLessonsStage(),
     ReviewConflictsStage(),
     GlobalContextIndexStage(),
 ]

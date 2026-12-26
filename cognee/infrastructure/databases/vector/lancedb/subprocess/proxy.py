@@ -37,6 +37,7 @@ from cognee_db_workers.lancedb_protocol import (
     OP_TABLE_QUERY_EXECUTE,
     OP_TABLE_RELEASE,
     OP_TABLE_SCHEMA,
+    OP_TABLE_SHORTEN_VECTORS,
     OP_TABLE_TO_ARROW,
     OP_TABLE_VECTOR_SEARCH_EXECUTE,
 )
@@ -263,9 +264,14 @@ class RemoteLanceDBTable:
         except Exception:
             logger.debug("Ignoring exception in RemoteLanceDBTable.__del__", exc_info=True)
 
-    async def count_rows(self) -> int:
+    async def count_rows(self, filter: str | None = None) -> int:
+        """Mirrors ``lancedb.AsyncTable.count_rows`` (an optional SQL filter)."""
         resp = await self._session.call_async(
-            Request(op=OP_TABLE_COUNT_ROWS, handle_id=self.handle_id)
+            Request(
+                op=OP_TABLE_COUNT_ROWS,
+                handle_id=self.handle_id,
+                args=() if filter is None else (filter,),
+            )
         )
         return int(resp.result)
 
@@ -378,6 +384,17 @@ class RemoteLanceDBTable:
         )
         return resp.result
 
+    async def shorten_vectors(self, dimensions: int) -> None:
+        """Shorten vectors on the worker, waiting for the table rewrite to finish."""
+        await self._session.call_async(
+            Request(
+                op=OP_TABLE_SHORTEN_VECTORS,
+                handle_id=self.handle_id,
+                args=(dimensions,),
+            ),
+            timeout=None,
+        )
+
     async def prune_versions(self, *, retention_seconds: int, max_versions: int) -> dict:
         resp = await self._session.call_async(
             Request(
@@ -433,10 +450,17 @@ class RemoteLanceDBConnection:
     API used by cognee's LanceDBAdapter is exposed.
     """
 
-    def __init__(self, session: LanceDBSubprocessSession, url: str, api_key: str | None):
+    def __init__(
+        self,
+        session: LanceDBSubprocessSession,
+        url: str,
+        api_key: str | None,
+        storage_options: dict[str, str] | None = None,
+    ):
         self._session = session
         self._url = url
         self._api_key = api_key
+        self._storage_options = storage_options
         self._connected = False
         # Serializes first-time connects so concurrent callers (e.g. via
         # ``asyncio.gather`` over multiple adapter operations) don't both
@@ -457,9 +481,7 @@ class RemoteLanceDBConnection:
         async with self._connect_lock:
             if self._connected:
                 return
-            await self._session.call_async(
-                Request(op=OP_CONNECT, kwargs={"url": self._url, "api_key": self._api_key})
-            )
+            await self._session.call_async(self._connect_request())
             self._connected = True
             # Replay step: on worker respawn, re-establish the underlying
             # lancedb connection before any other op fires. Registered
@@ -467,13 +489,19 @@ class RemoteLanceDBConnection:
             # idempotent against future flows that flip ``_connected``
             # back to False (none today, but defensive).
             if self._connect_replay_step is None:
-                self._connect_replay_step = ReplayStep(
-                    make_request=lambda: Request(
-                        op=OP_CONNECT,
-                        kwargs={"url": self._url, "api_key": self._api_key},
-                    ),
-                )
+                self._connect_replay_step = ReplayStep(make_request=self._connect_request)
                 self._session.add_replay_step(self._connect_replay_step)
+
+    def _connect_request(self) -> Request:
+        """The worker's connect request, sent on first use and replayed after a respawn."""
+        return Request(
+            op=OP_CONNECT,
+            kwargs={
+                "url": self._url,
+                "api_key": self._api_key,
+                "storage_options": self._storage_options,
+            },
+        )
 
     async def _ensure_connected(self) -> None:
         if not self._connected:

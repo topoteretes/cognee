@@ -1,4 +1,4 @@
-import { CogneeInstance } from "@/modules/instances/types";
+import type { CogneeInstance } from "@/modules/instances/types";
 
 export interface InferSchemaResult {
   graphSchema: Record<string, unknown>;
@@ -37,8 +37,9 @@ export async function downloadRawData(
     throw new Error(`Failed to download file: ${resp.status}`);
   }
   const disposition = resp.headers.get("Content-Disposition") ?? "";
+  const encodedName = disposition.match(/(?:^|;)\s*filename\*=UTF-8''([^;\s]+)/i)?.[1];
   const match = disposition.match(/filename="?([^"]+)"?/);
-  const filename = match?.[1] ?? dataId;
+  const filename = encodedName ? decodeURIComponent(encodedName) : (match?.[1] ?? dataId);
   const blob = await resp.blob();
   return { blob, filename };
 }

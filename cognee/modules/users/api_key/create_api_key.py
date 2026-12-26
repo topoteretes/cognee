@@ -16,7 +16,7 @@ logger = get_logger(__name__)
 
 
 class ApiKeySettings(BaseSettings):
-    max_user_api_keys: int = 10
+    max_user_api_keys: int = 100
 
     model_config = SettingsConfigDict(extra="allow")
 

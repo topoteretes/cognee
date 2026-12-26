@@ -1,12 +1,13 @@
 import argparse
 import asyncio
-from typing import Any, Optional
+from typing import Any, Optional, get_args
 
 import cognee.cli.echo as fmt
 from cognee.cli import DEFAULT_DOCS_URL
 from cognee.cli.exceptions import CliCommandException, CliCommandInnerException
 from cognee.cli.reference import SupportsCliCommand
 from cognee.modules.data.constants import DEFAULT_DATASET_NAME
+from cognee.shared.distillation import DistillationMode
 
 
 def _field(obj: Any, key: str, default: Any = None) -> Any:
@@ -67,10 +68,13 @@ class ImproveCommand(SupportsCliCommand):
     description = """
 Enrich and improve the knowledge graph.
 
-Runs the self-improvement loop over a dataset: nine stages in a fixed order,
+Runs the self-improvement loop over a dataset: ten stages in a fixed order,
 each of which first declines work it cannot do (no LLM calls) and then runs.
-Stages 1-7 (feedback weights, session Q&A / trace persistence, agent context,
-distillation, user preferences, truth subspace) need --session-ids. The truth
+Stages 1-8 (feedback weights, session Q&A / trace persistence, agent context,
+distillation, user preferences, truth subspace, judging stored coding lessons)
+need --session-ids. Judging stored coding lessons also needs the project's
+checkout, which only the SDK and the HTTP API take (improve(checkout=...)); from
+this command the stage is skipped with no_checkout. The truth
 subspace is an opt-in flag; conflict review runs by default
 (--no-review-conflicts turns it off) and is skipped without an LLM, and the
 global context index runs by default (IMPROVE_GLOBAL_CONTEXT_INDEX). The
@@ -98,6 +102,11 @@ result prints one line per stage.
             "-s",
             nargs="+",
             help="Session IDs whose feedback and Q&A content should be bridged into the permanent graph",
+        )
+        parser.add_argument(
+            "--distillation-mode",
+            choices=get_args(DistillationMode),
+            help="Override DISTILLATION_MODE for all sessions in this run",
         )
         parser.add_argument(
             "--feedback-alpha",
@@ -171,6 +180,8 @@ result prints one line per stage.
                     improve_kwargs = {}
                     if feedback_alpha is not None:
                         improve_kwargs["feedback_alpha"] = feedback_alpha
+                    if getattr(args, "distillation_mode", None) is not None:
+                        improve_kwargs["distillation_mode"] = args.distillation_mode
 
                     result = await cognee.improve(
                         dataset=dataset_arg,

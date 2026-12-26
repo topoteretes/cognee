@@ -67,7 +67,8 @@ def guess_file_type(file: BinaryIO, name: str | None = None) -> filetype.Type:
     if ext in [".csv"]:
         return Type("text/csv", "csv")
 
-    if ext in [".md", ".markdown"]:
+    # MDX is markdown with JSX components; it is read and cut as markdown.
+    if ext in [".md", ".markdown", ".mdx"]:
         return Type("text/markdown", "md")
 
     if ext in [".json"]:

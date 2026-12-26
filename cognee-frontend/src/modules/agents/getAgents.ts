@@ -41,7 +41,8 @@ export function agentDisplayName(agentType: string): string {
  * LIVE/INACTIVE/NEVER_CONNECTED status. Mirrors getDatasets.ts.
  *
  * `agent_type` arrives lowercase — the endpoint builds it by de-slugging the
- * local part of the agent's `{slug}+{parent_uuid}@cognee.agent` address
+ * local part of the agent's `{slug}+{parent_uuid}@cognee.agent` address, or
+ * `{slug}+plugin.{parent_uuid}@cognee.agent` for a provisioned plugin
  * (`display_name.replace("-", " ").replace("_", " ")`), so an agent that
  * calls itself Claude Code is `"claude code"` here. Use agentDisplayName
  * before rendering it.

@@ -1,5 +1,8 @@
 """Unit tests for the UnifiedStoreEngine and EngineCapability."""
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
 from cognee.infrastructure.databases.unified.capabilities import EngineCapability
@@ -80,6 +83,11 @@ class TestUnifiedStoreEngineSeparateBackends:
     def test_is_same_backend_false(self):
         assert not self.engine.is_same_backend
 
+    @pytest.mark.asyncio
+    async def test_nearest_neighbors_needs_the_hybrid_search_capability(self):
+        with pytest.raises(RuntimeError, match="HYBRID_SEARCH"):
+            await self.engine.nearest_neighbors(["node"], [1.0], {"Entity": "Entity_name"}, 5)
+
 
 # ---------------------------------------------------------------------------
 # UnifiedStoreEngine tests with a single hybrid engine
@@ -118,6 +126,28 @@ class TestUnifiedStoreEngineHybridBackend:
 
     def test_is_same_backend_true(self):
         assert self.engine.is_same_backend
+
+
+@pytest.mark.asyncio
+async def test_nearest_neighbors_scores_each_type_from_its_existing_collection():
+    """The vector side names the tables of the collections that exist; the graph side
+    joins its edges to them, for the node types that have one."""
+    entity_table = ('"Entity_name"', "HALFVEC(8)", [1.0])
+    vectors = SimpleNamespace(scoring_tables=AsyncMock(return_value={"Entity_name": entity_table}))
+    graph = SimpleNamespace(nearest_neighbors=AsyncMock(return_value=["near"]))
+    engine = UnifiedStoreEngine(
+        graph,
+        vectors,
+        EngineCapability.GRAPH | EngineCapability.VECTOR | EngineCapability.HYBRID_SEARCH,
+    )
+
+    found = await engine.nearest_neighbors(
+        ["hub"], [1.0], {"Entity": "Entity_name", "DltRow": "DltRow_text"}, 5
+    )
+
+    assert found == ["near"]
+    vectors.scoring_tables.assert_awaited_once_with(["DltRow_text", "Entity_name"], [1.0])
+    graph.nearest_neighbors.assert_awaited_once_with(["hub"], {"Entity": entity_table}, 5)
 
 
 # ---------------------------------------------------------------------------

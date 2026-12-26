@@ -6,7 +6,6 @@ from uuid import NAMESPACE_OID, uuid4, uuid5
 
 import pytest
 
-from cognee.modules.retrieval.code_retriever import CodeSeedNotFoundError
 from cognee.modules.retrieval.exceptions.exceptions import NoDataError
 from cognee.modules.search.dataset_routing import DatasetRoutingConfig, DatasetRoutingDecision
 from cognee.modules.search.models.SearchResultPayload import SearchResultPayload
@@ -77,7 +76,7 @@ def lane(monkeypatch):
 
 async def _search(lane, **kwargs):
     return await lane.search_mod.authorized_search(
-        query_type=SearchType.CHUNKS,
+        query_type=kwargs.pop("query_type", SearchType.CHUNKS),
         query_text="q",
         user=types.SimpleNamespace(id=uuid4(), tenant_id=None),
         **kwargs,
@@ -89,6 +88,14 @@ def _narrowed(lane):
     return DatasetRoutingDecision(candidates=(a, b), routed=(b,), unindexed=(), scores={b: 0.1})
 
 
+def _all_routed(lane):
+    """Both datasets are within the cutoff; b is the better match."""
+    a, b = (dataset.id for dataset in lane.readable)
+    return DatasetRoutingDecision(
+        candidates=(a, b), routed=(b, a), unindexed=(), scores={a: 0.6, b: 0.2}
+    )
+
+
 @pytest.mark.asyncio
 async def test_unscoped_search_covers_only_the_routed_dataset(lane):
     lane.decision = _narrowed(lane)
@@ -97,9 +104,47 @@ async def test_unscoped_search_covers_only_the_routed_dataset(lane):
 
     out = await _search(lane)
 
-    assert lane.route_calls == [("q", [a.id, b.id], 1, 0.8, 0.001)]
+    assert lane.route_calls == [("q", [a.id, b.id], 3, 0.8, 0.001)]
     assert lane.fan_out_calls == [[b.id]]
     assert [payload.dataset_id for payload in out] == [b.id]
+
+
+@pytest.mark.asyncio
+async def test_datasets_that_are_all_routed_are_searched_best_match_first(lane):
+    """Routing leaves no dataset out: one search of all of them, in routing order."""
+    lane.decision = _all_routed(lane)
+    a, b = lane.readable
+    lane.responses = [[_payload(b, ["hit"]), _payload(a, ["hit"])]]
+
+    out = await _search(lane)
+
+    assert lane.fan_out_calls == [[b.id, a.id]]
+    assert lane.widening_flags == [False]
+    assert [payload.dataset_id for payload in out] == [b.id, a.id]
+
+
+@pytest.mark.asyncio
+async def test_datasets_that_are_all_routed_and_find_nothing_are_searched_once(lane):
+    """Nothing is left to widen to, so there is no second pass."""
+    lane.decision = _all_routed(lane)
+    a, b = lane.readable
+    lane.responses = [[_payload(b), _payload(a)]]
+
+    out = await _search(lane)
+
+    assert lane.fan_out_calls == [[b.id, a.id]]
+    assert [payload.dataset_id for payload in out] == [b.id, a.id]
+
+
+@pytest.mark.asyncio
+async def test_datasets_that_are_all_routed_without_memory_raise_after_one_search(lane):
+    lane.decision = _all_routed(lane)
+    lane.responses = [NoDataError("nothing here")]
+
+    with pytest.raises(NoDataError):
+        await _search(lane)
+
+    assert len(lane.fan_out_calls) == 1
 
 
 @pytest.mark.asyncio
@@ -112,6 +157,26 @@ async def test_top_k_cutoff_and_margin_come_from_config(lane):
     await _search(lane)
 
     assert lane.route_calls[0][2:] == (2, 0.6, 0.01)
+
+
+@pytest.mark.asyncio
+async def test_a_per_call_max_routed_datasets_replaces_the_config_top_k(lane):
+    lane.decision = _narrowed(lane)
+    lane.config = DatasetRoutingConfig(_env_file=None, top_k=2)
+
+    await _search(lane, max_routed_datasets=1)
+
+    assert lane.route_calls[0][2:] == (1, 0.8, 0.001)
+
+
+@pytest.mark.asyncio
+async def test_no_per_call_max_routed_datasets_keeps_the_config_top_k(lane):
+    lane.decision = _narrowed(lane)
+    lane.config = DatasetRoutingConfig(_env_file=None, top_k=2)
+
+    await _search(lane, max_routed_datasets=None)
+
+    assert lane.route_calls[0][2] == 2
 
 
 @pytest.mark.asyncio
@@ -170,7 +235,8 @@ async def test_an_unnarrowed_decision_keeps_every_dataset(lane):
 
 
 @pytest.mark.asyncio
-async def test_routed_datasets_come_best_first_then_unindexed(lane):
+async def test_an_unindexed_dataset_is_not_searched_when_the_routed_one_finds_something(lane):
+    """SDK-1516: the routed dataset answers, so the unindexed one is never searched."""
     lane.readable = [_dataset("a"), _dataset("b"), _dataset("c")]
     a, b, c = (dataset.id for dataset in lane.readable)
     lane.decision = DatasetRoutingDecision(
@@ -180,7 +246,28 @@ async def test_routed_datasets_come_best_first_then_unindexed(lane):
 
     await _search(lane)
 
-    assert lane.fan_out_calls == [[c, a]]
+    assert lane.fan_out_calls == [[c]]
+
+
+@pytest.mark.asyncio
+async def test_an_unindexed_dataset_is_searched_when_the_routed_one_finds_nothing(lane):
+    """The answer may live only in a dataset the index never saw: the widening
+    pass reaches it, with every other dataset routing skipped."""
+    lane.readable = [_dataset("a"), _dataset("b"), _dataset("c")]
+    a, b, c = lane.readable
+    lane.decision = DatasetRoutingDecision(
+        candidates=(a.id, b.id, c.id),
+        routed=(c.id,),
+        unindexed=(a.id,),
+        scores={c.id: 0.1, b.id: 0.5},
+    )
+    lane.responses = [[_payload(c)], [_payload(a, ["only here"]), _payload(b)]]
+
+    out = await _search(lane)
+
+    assert lane.fan_out_calls == [[c.id], [a.id, b.id]]
+    assert lane.widening_flags == [False, True]
+    assert [payload.dataset_id for payload in out] == [a.id, b.id, c.id]
 
 
 @pytest.mark.asyncio
@@ -267,20 +354,6 @@ async def test_a_completion_over_an_empty_context_counts_as_nothing_found(lane):
 
 
 @pytest.mark.asyncio
-async def test_a_session_turn_acknowledgement_does_not_widen(lane):
-    """A turn that only set guidance ran no retrieval: no context, no error, an
-    acknowledgement as the completion. Widening would replay it on every dataset."""
-    lane.decision = _narrowed(lane)
-    _, b = lane.readable
-    lane.responses = [[_payload(b, context=None, completion=["Noted."])]]
-
-    out = await _search(lane)
-
-    assert lane.fan_out_calls == [[b.id]]
-    assert [payload.dataset_id for payload in out] == [b.id]
-
-
-@pytest.mark.asyncio
 async def test_a_dataset_that_could_not_be_searched_counts_as_nothing_found(lane):
     lane.decision = _narrowed(lane)
     a, b = lane.readable
@@ -323,17 +396,17 @@ async def test_an_empty_row_result_without_a_context_counts_as_nothing_found(lan
 
 
 @pytest.mark.asyncio
-async def test_a_code_seed_the_routed_dataset_cannot_resolve_widens(lane):
-    """The fan-out softens a seed miss per dataset only when it searches several;
-    routed to one, the miss escapes and must widen rather than fail the call."""
+async def test_a_code_search_is_never_routed(lane):
+    """A code dataset never gets routing rows, and CODE over a dataset without a
+    code graph returns an empty result, not nothing: routed to a document
+    dataset, the search would never reach the code dataset."""
     lane.decision = _narrowed(lane)
     a, b = lane.readable
-    lane.responses = [CodeSeedNotFoundError("no such symbol"), [_payload(a, ["fact"])]]
 
-    out = await _search(lane)
+    await _search(lane, query_type=SearchType.CODE)
 
-    assert lane.fan_out_calls == [[b.id], [a.id, b.id]]
-    assert [payload.dataset_id for payload in out] == [a.id]
+    assert lane.route_calls == []
+    assert lane.fan_out_calls == [[a.id, b.id]]
 
 
 @pytest.mark.asyncio
@@ -350,7 +423,7 @@ async def test_no_data_anywhere_still_raises(lane):
 def test_routing_defaults():
     config = DatasetRoutingConfig(_env_file=None)
     assert not hasattr(config, "enabled"), "routing has no off switch: it is always on"
-    assert config.top_k == 1
+    assert config.top_k == 3
     assert config.distance_cutoff == 0.8
     assert config.tie_margin == 0.001
     with pytest.raises(ValueError):
@@ -381,9 +454,7 @@ def test_retrieved_nothing_reads_the_context_not_the_completion():
     # Any context: a hit, even with no completion.
     assert _payload(dataset, ["x"]).retrieved_nothing() is False
     assert _payload(dataset, context="passage").retrieved_nothing() is False
-    # No context and a completion: nothing was retrieved (an acknowledgement), not a miss.
-    assert _payload(dataset, context=None, completion=["Noted."]).retrieved_nothing() is False
-    # No context and no completion: a row-reporting retriever; its rows decide.
+    # No context: a row-reporting retriever; its rows decide.
     assert _payload(dataset, context=None).retrieved_nothing() is True
     assert _payload(dataset, ["row"], context=None).retrieved_nothing() is False
     # An error always is a miss.

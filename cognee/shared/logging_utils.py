@@ -71,13 +71,13 @@ def configure_external_library_logging() -> None:
     # This avoids a ~900ms cold import just to set verbose=False.
     litellm = sys.modules.get("litellm")
     if litellm is not None:
-        litellm.set_verbose = False  # ty:ignore[unresolved-attribute]
+        litellm.set_verbose = False  # ty:ignore[missing-attribute]
         if hasattr(litellm, "suppress_debug_info"):
-            litellm.suppress_debug_info = True  # ty:ignore[unresolved-attribute]
+            litellm.suppress_debug_info = True  # ty:ignore[missing-attribute]
         if hasattr(litellm, "turn_off_message"):
-            litellm.turn_off_message = True  # ty:ignore[unresolved-attribute]
+            litellm.turn_off_message = True  # ty:ignore[missing-attribute]
         if hasattr(litellm, "_turn_on_debug"):
-            litellm._turn_on_debug = False  # ty:ignore[unresolved-attribute]
+            litellm._turn_on_debug = False  # ty:ignore[missing-attribute]
 
 
 # Export common log levels

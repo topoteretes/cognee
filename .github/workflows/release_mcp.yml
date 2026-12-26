@@ -70,8 +70,8 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
-            echo "::error::release_mcp.yml publishes and tags permanently; run it from main (got ${GITHUB_REF})."
+          if [ "${GITHUB_REF}" != "refs/heads/main" ] && [ "${GITHUB_REF}" != "refs/heads/dev" ]; then
+            echo "::error::release_mcp.yml publishes and tags permanently; run it from main or dev (got ${GITHUB_REF})."
             exit 1
           fi
           # PyPI versions are immutable: a second upload of the same version is

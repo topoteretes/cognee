@@ -2,4 +2,5 @@ from .log_pipeline_run_start import log_pipeline_run_start
 from .log_pipeline_run_complete import log_pipeline_run_complete
 from .log_pipeline_run_error import log_pipeline_run_error
 from .log_pipeline_run_progress import log_pipeline_run_progress
+from .reserve_pipeline_run import ReservedPipelineRun, fail_unstarted_runs, reserve_pipeline_run
 from .pipeline import run_pipeline

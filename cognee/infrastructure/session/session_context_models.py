@@ -1,10 +1,20 @@
 from enum import Enum
-from typing import Annotated, Literal
+from typing import Annotated, Generic, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+from typing_extensions import TypeVar
+
+SectionT = TypeVar("SectionT", bound=str, default=str)
 
 VALID_RATINGS = {"helpful", "harmful"}
 MAX_CONTEXT_CONTENT_CHARS = 280
+
+
+def clip_text(text: str, limit: int) -> str:
+    """``text`` on one line, cut to ``limit`` characters with a trailing ``…``."""
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
 
 # One threshold, declared once here with the models it gates: a candidate must
 # clear it to be stored, and a stored entry must clear it to be served,
@@ -115,10 +125,10 @@ class ServedContextRating(BaseModel):
         return normalized
 
 
-class CandidateContextUpdate(BaseModel):
+class CandidateContextUpdate(BaseModel, Generic[SectionT]):
     """A proposed new active session-context guidance entry emitted by feedback detection."""
 
-    section: str = Field(
+    section: SectionT = Field(
         description=(
             "One of goals, rules, preferences, or lessons_learned. Choose by whether the "
             "content is an objective, a constraint, presentation guidance, or durable knowledge."
@@ -168,7 +178,7 @@ class CandidateContextUpdate(BaseModel):
         return max(0.0, min(1.0, value))
 
 
-class CandidateGoalUpdate(CandidateContextUpdate):
+class CandidateGoalUpdate(CandidateContextUpdate[Literal["goals"]]):
     """Candidate update for the user's broader session objective."""
 
     section: Literal["goals"] = Field(
@@ -183,7 +193,7 @@ class CandidateGoalUpdate(CandidateContextUpdate):
     )
 
 
-class CandidateRuleUpdate(CandidateContextUpdate):
+class CandidateRuleUpdate(CandidateContextUpdate[Literal["rules"]]):
     """Candidate update for substantive instructions future answers must follow."""
 
     section: Literal["rules"] = Field(
@@ -199,7 +209,7 @@ class CandidateRuleUpdate(CandidateContextUpdate):
     )
 
 
-class CandidatePreferenceUpdate(CandidateContextUpdate):
+class CandidatePreferenceUpdate(CandidateContextUpdate[Literal["preferences"]]):
     """Candidate update for presentation and communication preferences."""
 
     section: Literal["preferences"] = Field(
@@ -215,7 +225,7 @@ class CandidatePreferenceUpdate(CandidateContextUpdate):
     )
 
 
-class CandidateLessonLearnedUpdate(CandidateContextUpdate):
+class CandidateLessonLearnedUpdate(CandidateContextUpdate[Literal["lessons_learned"]]):
     """Candidate update for session knowledge future answers should reason from."""
 
     section: Literal["lessons_learned"] = Field(
@@ -241,11 +251,15 @@ CandidateContextUpdateVariant = Annotated[
 ]
 
 
-class AgentCandidateContextUpdate(CandidateContextUpdate):
+class AgentCandidateContextUpdate(CandidateContextUpdate[SectionT], Generic[SectionT]):
     """A proposed new agent-profile session-context lesson (tool/workflow guidance)."""
 
     context_profile: Literal["agent"] = ContextProfile.AGENT.value
-    section: str = Field(
+    # No max_length: one long support string would fail the whole batch's validation.
+    # The applier clips both when it stores the entry.
+    reason: str = Field(default="", description="Why this project fact matters.")
+    evidence: str = Field(default="", description="Supporting trace observation.")
+    section: SectionT = Field(
         description=(
             "One of tool_rules, workflow_state, success_patterns, failure_lessons, or "
             "environment_facts. Choose by what kind of tool/workflow lesson the content is."
@@ -263,7 +277,7 @@ class AgentCandidateContextUpdate(CandidateContextUpdate):
         return normalized
 
 
-class CandidateToolRuleUpdate(AgentCandidateContextUpdate):
+class CandidateToolRuleUpdate(AgentCandidateContextUpdate[Literal["tool_rules"]]):
     """Candidate update for a reusable tool constraint or safe-invocation pattern."""
 
     section: Literal["tool_rules"] = Field(
@@ -278,7 +292,7 @@ class CandidateToolRuleUpdate(AgentCandidateContextUpdate):
     )
 
 
-class CandidateWorkflowStateUpdate(AgentCandidateContextUpdate):
+class CandidateWorkflowStateUpdate(AgentCandidateContextUpdate[Literal["workflow_state"]]):
     """Candidate update for where the current task stands."""
 
     section: Literal["workflow_state"] = Field(
@@ -293,7 +307,7 @@ class CandidateWorkflowStateUpdate(AgentCandidateContextUpdate):
     )
 
 
-class CandidateSuccessPatternUpdate(AgentCandidateContextUpdate):
+class CandidateSuccessPatternUpdate(AgentCandidateContextUpdate[Literal["success_patterns"]]):
     """Candidate update for an approach worth repeating."""
 
     section: Literal["success_patterns"] = Field(
@@ -305,7 +319,7 @@ class CandidateSuccessPatternUpdate(AgentCandidateContextUpdate):
     )
 
 
-class CandidateFailureLessonUpdate(AgentCandidateContextUpdate):
+class CandidateFailureLessonUpdate(AgentCandidateContextUpdate[Literal["failure_lessons"]]):
     """Candidate update for something to avoid next time."""
 
     section: Literal["failure_lessons"] = Field(
@@ -319,7 +333,7 @@ class CandidateFailureLessonUpdate(AgentCandidateContextUpdate):
     )
 
 
-class CandidateEnvironmentFactUpdate(AgentCandidateContextUpdate):
+class CandidateEnvironmentFactUpdate(AgentCandidateContextUpdate[Literal["environment_facts"]]):
     """Candidate update for a discovered environment fact."""
 
     section: Literal["environment_facts"] = Field(
@@ -374,6 +388,48 @@ class AgentContextExtraction(BaseModel):
         return normalized
 
 
+class CodingCandidateLesson(BaseModel):
+    """One lesson of a coding extraction with the turn it was learned in (SDK-1335)."""
+
+    turn: int = Field(
+        description=(
+            "The number of the turn the lesson was learned in, as the TRACES and FINAL "
+            "MESSAGE sections number them (1-based)."
+        ),
+    )
+    lesson: AgentCandidateContextUpdateVariant
+
+
+class CodingAgentContextExtraction(BaseModel):
+    """LLM output of the coding extraction: agent lessons, each tied to its turn.
+
+    A separate model so the default extraction's schema (``AgentContextExtraction``)
+    does not change with the mode.
+    """
+
+    lessons: list[CodingCandidateLesson] = Field(
+        default_factory=list,
+        description=(
+            "Reusable agent/tool lessons drawn from the traces, each with the number of "
+            "the turn it comes from."
+        ),
+    )
+
+    @field_validator("lessons", mode="before")
+    @classmethod
+    def normalize_lessons(cls, value):
+        if not isinstance(value, list):
+            return []
+        normalized = []
+        for item in value:
+            if isinstance(item, dict) and isinstance(item.get("lesson"), dict):
+                item = dict(item)
+                (lesson,) = AgentContextExtraction.normalize_lessons([item["lesson"]])
+                item["lesson"] = lesson
+            normalized.append(item)
+        return normalized
+
+
 class SessionContextEntry(BaseModel):
     """A stored active session-context lesson, tagged by profile (qa or agent)."""
 
@@ -386,10 +442,16 @@ class SessionContextEntry(BaseModel):
     created_at: str
     source_feedback_ids: list[str] = Field(default_factory=list)
     source_trace_ids: list[str] = Field(default_factory=list)
+    # The Q&A rows (turns) a coding lesson was learned in; the distillation judges
+    # the lesson against those turns' requests and answers.
+    source_qa_ids: list[str] = Field(default_factory=list)
     helpful_count: int = 0
     harmful_count: int = 0
     priority: int = 0
     last_served_at: str | None = None
+    reason: str = ""
+    evidence: str = ""
+    expired_at: str | None = None
     embedding: list[float] | None = None
     kind: Literal["context"] = "context"
 
@@ -461,7 +523,7 @@ class SessionContextEntry(BaseModel):
             raise ValueError("count must be >= 0")
         return v
 
-    @field_validator("source_feedback_ids", "source_trace_ids")
+    @field_validator("source_feedback_ids", "source_trace_ids", "source_qa_ids")
     @classmethod
     def source_id_lists_only_strings(cls, v: list[str]) -> list[str]:
         if not isinstance(v, list):

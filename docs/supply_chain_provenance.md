@@ -58,8 +58,8 @@ per workflow: two on `cognee` and one on the separate `cognee-mcp` project.
 
 3. Save all three publishers.
 
-Release MCP by running `release_mcp.yml` from the `main` branch in the Actions
-tab. Other refs fail explicitly. The workflow reads the version from
+Release MCP by running `release_mcp.yml` from the `main` or `dev` branch in the
+Actions tab. Other refs fail explicitly. The workflow reads the version from
 `cognee-mcp/pyproject.toml`, refuses to run if that version is already on PyPI,
 uploads it, and tags the commit `cognee-mcp-v<version>` (its own namespace,
 since cognee-mcp versions independently of the library).

@@ -1,10 +1,12 @@
-"""Stage-owned improve watermarks, read from succeeded operation rows.
+"""Stage-owned improve watermarks, read from the operation rows that carry them.
 
 A stage stamps its own START time, not the row's ``ended_at``: stages take the
 dataset pipeline lock separately, so a write can land between a stage finishing
 and its run record closing — against ``ended_at`` that write would be invisible
-forever. Only ``succeeded`` operations count; a failed run may not have done its
-work, and a ``noop`` row (a lost lock claim, an all-skipped run) did none.
+forever. A stage stamps only after its own work completed, so its stamp counts
+whatever the run's outcome: a later stage that fails does not undo this one's
+work, and discarding the stamp would make the next run repeat it in full. A
+``noop`` row (a lost lock claim, an all-skipped run) ran no stage and has no stamp.
 Stamp filtering happens in SQL, so a stage that rarely runs survives a long
 history of runs in which it was disabled. Missing or malformed stamps mean
 rerun: being conservative costs extra work, never lost work.
@@ -36,7 +38,7 @@ GLOBAL_CONTEXT_WATERMARK_KEY = "global_context_index"
 
 
 class StageWatermark(NamedTuple):
-    """The newest succeeded improve row carrying one stage's stamp."""
+    """The newest finished improve row carrying one stage's stamp."""
 
     operation_id: UUID
     started_at: datetime
@@ -66,16 +68,19 @@ def _stamped_stage_start(run_info, key: str) -> datetime | None:
 async def last_improve_watermark(
     dataset_id: UUID, key: str, *, exclude_operation_id: UUID | None = None
 ) -> StageWatermark | None:
-    """Read the newest succeeded operation carrying this stage's stamp."""
+    """Read the newest finished operation carrying this stage's stamp.
+
+    A ``failed`` row counts like a ``succeeded`` one: the stamp is the stage's own
+    record that it completed, and another stage's error is what failed the run."""
     from sqlalchemy import select
 
     from cognee.infrastructure.databases.relational import get_relational_engine
-    from cognee.modules.pipelines.models import PipelineRun
+    from cognee.modules.pipelines.models import OperationOutcome, PipelineRun
 
     conditions = [
         PipelineRun.dataset_id == dataset_id,
         PipelineRun.operation_name == IMPROVE_OPERATION_NAME,
-        PipelineRun.outcome == "succeeded",
+        PipelineRun.outcome.in_((OperationOutcome.SUCCEEDED.value, OperationOutcome.FAILED.value)),
         PipelineRun.status.is_(None),
         PipelineRun.run_info[key].as_string().is_not(None),
     ]

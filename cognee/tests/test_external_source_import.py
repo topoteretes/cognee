@@ -84,11 +84,12 @@ def build_zep_export(path: pathlib.Path) -> tuple[str, str, str]:
 async def _assert_zep_origins_exported(ada_id: str, babbage_id: str, collaboration_id: str):
     """A cognee export of the Zep import still names each memory's Zep origin."""
     from cognee.modules.migration.cogx import COGXOrigin, read_archive
+    from cognee.modules.migration.omp_bundle import GRAPH_DIRECTORY
 
     with tempfile.TemporaryDirectory() as directory:
         archive = pathlib.Path(directory) / "zep_cogx"
         await cognee.export("zep_import", format="cogx", destination=archive)
-        records = list(read_archive(archive))
+        records = list(read_archive(archive / GRAPH_DIRECTORY))
     origins = {
         (record.kind, getattr(record, "name", None) or getattr(record, "predicate", None)): (
             record.origin
@@ -113,23 +114,25 @@ async def _wipe_store():
     migrations_startup._startup_migrations_done = False
 
 
-def _document_origins(archive: pathlib.Path) -> set[tuple[str, str]]:
-    from cognee.modules.migration.cogx import read_archive
+def _memory_origins(bundle: pathlib.Path) -> set[tuple[str, str]]:
+    """``(origin, id in that system)`` of every memory an export carries."""
+    from cognee.modules.migration.loader import EXTERNAL_ID_FIELD
+    from cognee.modules.migration.sources.omp import OMPSource
 
+    source = OMPSource(bundle)
     return {
-        (record.origin.system, record.origin.id)
-        for record in read_archive(archive)
-        if record.kind == "document"
+        (memory.origin or source.origin, (memory.model_extra or {}).get(EXTERNAL_ID_FIELD))
+        for memory in source.payload.memories()
     }
 
 
 async def _check_mem0_roundtrip():
     """Mem0 -> cognee (re-derive, the default) -> COGX -> fresh cognee -> COGX:
-    the chunk cognified from each Mem0 memory keeps that memory's Mem0 origin."""
-    from cognee.modules.migration.sources.cogx_archive import COGXArchiveSource
+    each Mem0 memory is exported as a memory that keeps its Mem0 origin and id."""
     from cognee.modules.migration.sources.mem0 import Mem0Source
+    from cognee.modules.migration.sources.omp import open_archive_source
 
-    expected = {("mem0", memory["id"]) for memory in MEM0_MEMORIES}
+    expected = {("source:mem0", memory["id"]) for memory in MEM0_MEMORIES}
     await _wipe_store()
     result = await cognee.remember(Mem0Source(MEM0_MEMORIES), dataset_name="mem0_import")
     assert result.status == "completed", f"Mem0 import did not complete: {result.status!r}"
@@ -137,13 +140,13 @@ async def _check_mem0_roundtrip():
     with tempfile.TemporaryDirectory() as directory:
         first = pathlib.Path(directory) / "mem0_cogx"
         await cognee.export("mem0_import", format="cogx", destination=first)
-        assert _document_origins(first) == expected, "Chunks lost their Mem0 origin."
+        assert _memory_origins(first) == expected, "Memories lost their Mem0 origin."
 
         await _wipe_store()
-        await cognee.remember(COGXArchiveSource(first), dataset_name="mem0_import")
+        await cognee.remember(open_archive_source(first), dataset_name="mem0_import")
         second = pathlib.Path(directory) / "mem0_cogx_again"
         await cognee.export("mem0_import", format="cogx", destination=second)
-        assert _document_origins(second) == expected, "A cognee copy lost the Mem0 origin."
+        assert _memory_origins(second) == expected, "A cognee copy lost the Mem0 origin."
 
 
 async def main():

@@ -9,9 +9,9 @@ documented symbol, its text starting with ``file:line``.
 
 Coverage is what the Python reader finds in the source, plus the Enola
 fallback for symbols whose facts carry a ``doc`` prop: the first paragraph of
-the doc comment, cut at 300 bytes, which enola 0.4.30 (the pinned release)
+the doc comment, cut at 300 bytes, which enola 0.5.1 (the pinned release)
 emits for Python, Go and TypeScript/JavaScript symbols; snapshots written by
-older releases carry none. On this repository the fallback supplied the
+releases older than 0.4.30 carry none. On this repository the fallback supplied the
 frontend's TS/JS docstrings and the few Python symbols the source matcher did
 not place. A full docstring for another language needs a reader in
 ``docstrings.READERS``.
@@ -48,6 +48,7 @@ from cognee.infrastructure.engine.models.DataPoint import DataPoint
 from cognee.modules.chunking.chunk_id import chunk_content_hash, content_chunk_id
 from cognee.modules.chunking.external_metadata import normalize_external_metadata
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
+from cognee.modules.cognify.config import get_cognify_config
 from cognee.modules.engine.models.node_set import NodeSet
 from cognee.modules.pipelines.tasks.task import task_summary
 from cognee.shared.logging_utils import get_logger
@@ -193,11 +194,13 @@ def _token_counter() -> Callable[[str], int]:
 
 
 async def _default_chunk_budget() -> int:
-    """The chunk size cognify runs with, else FALLBACK_MAX_CHUNK_TOKENS."""
+    """The chunk size cognify runs with (resolve_chunk_size), else FALLBACK_MAX_CHUNK_TOKENS."""
+    # Outside the try: an invalid DEFAULT_CHUNK_SIZE must raise, not use the fallback.
+    get_cognify_config()
     try:
-        from cognee.infrastructure.llm.utils import get_max_chunk_tokens
+        from cognee.infrastructure.llm.utils import resolve_chunk_size
 
-        budget = await get_max_chunk_tokens()
+        budget = await resolve_chunk_size(None)
         if isinstance(budget, int) and budget > 0:
             return budget
     except Exception:

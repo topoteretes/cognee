@@ -119,7 +119,6 @@ async def clean_environment(tmp_path, monkeypatch):
         return None
 
     monkeypatch.setattr(add_data_points_module, "index_data_points", _noop_index)
-    monkeypatch.setattr(add_data_points_module, "index_graph_edges", _noop_index)
     monkeypatch.setattr(LLMGateway, "acreate_structured_output", _mock_structured_output)
 
     async def _mock_embed_text(self, text):

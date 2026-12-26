@@ -97,7 +97,7 @@ def test_free_mcp_port_preserves_all_three_services(launch):
     assert callbacks[1:] == [101, 102]
     launch.docker.assert_called_once()
     assert launch.popen.call_args_list[0].args[0][:2] == ["docker", "run"]
-    assert "8001:8000" in launch.popen.call_args_list[0].args[0]
+    assert "127.0.0.1:8001:8000" in launch.popen.call_args_list[0].args[0]
 
 
 def test_docker_unavailable_preserves_ui_and_backend(launch):
@@ -120,3 +120,49 @@ def test_disabled_mcp_never_checks_its_port_or_docker(launch):
     assert [call.args[0] for call in launch.ports.call_args_list] == [3000, 8000]
     launch.docker.assert_not_called()
     launch.run.assert_not_called()
+
+
+def _mcp_command(launch):
+    return next(call.args[0] for call in launch.popen.call_args_list if call.args[0][0] == "docker")
+
+
+@pytest.mark.parametrize("start_backend", [True, False])
+def test_mcp_port_is_published_on_loopback_only(launch, start_backend):
+    """The MCP server serves this machine only, like the backend next to it."""
+    ui.start_ui(
+        lambda _: None,
+        start_backend=start_backend,
+        start_mcp=True,
+        mcp_port=18001,
+        open_browser=False,
+    )
+
+    command = _mcp_command(launch)
+    assert command[command.index("-p") + 1] == "127.0.0.1:18001:8000"
+
+
+def test_direct_mode_mcp_is_told_its_public_address(launch):
+    """Without a backend the MCP server signs callers in itself, and sends the
+    browser back to the address it is published at."""
+    ui.start_ui(
+        lambda _: None, start_backend=False, start_mcp=True, mcp_port=18001, open_browser=False
+    )
+
+    assert "MCP_BASE_URL=http://localhost:18001" in _mcp_command(launch)
+
+
+def test_api_mode_mcp_gets_no_public_address(launch):
+    """With a backend the callers authenticate with the API's own credentials."""
+    ui.start_ui(lambda _: None, start_backend=True, start_mcp=True, open_browser=False)
+
+    assert not any(arg.startswith("MCP_BASE_URL=") for arg in _mcp_command(launch))
+
+
+@pytest.mark.parametrize("start_backend", [True, False])
+def test_api_mode_mcp_forwards_api_keys_where_the_api_reads_them(launch, start_backend):
+    """The cognee API reads API keys only from X-Api-Key; sent as a Bearer token
+    a key is refused. Direct mode checks keys itself and gets no scheme."""
+    ui.start_ui(lambda _: None, start_backend=start_backend, start_mcp=True, open_browser=False)
+
+    has_scheme = "COGNEE_API_AUTH_SCHEME=x-api-key" in _mcp_command(launch)
+    assert has_scheme is start_backend

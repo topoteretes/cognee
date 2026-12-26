@@ -1,4 +1,5 @@
 import functools
+import inspect
 
 from cognee.base_config import get_base_config
 from cognee.shared.logging_utils import get_logger
@@ -225,9 +226,7 @@ def _wrap_with_otel(inner_decorator):
                             _set_generation_output(span, result)
                         return result
 
-                import asyncio
-
-                if asyncio.iscoroutinefunction(func):
+                if inspect.iscoroutinefunction(func):
                     return async_wrapper
                 return sync_wrapper
 
@@ -269,9 +268,7 @@ def _wrap_with_otel(inner_decorator):
             with tracer.start_as_current_span(f"cognee.observe.{func.__name__}"):
                 return wrapped(*args, **kwargs)
 
-        import asyncio
-
-        if asyncio.iscoroutinefunction(func):
+        if inspect.iscoroutinefunction(func):
             return async_wrapper
         return sync_wrapper
 

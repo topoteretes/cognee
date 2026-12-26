@@ -13,7 +13,7 @@ existing points to the new ids.
 Vector-only: EdgeType never becomes a graph node and is absent from the
 relational ledger, so there is no cross-store ordering to worry about. The
 source of truth for which points exist is the GRAPH's edges (mirroring how
-``index_graph_edges`` creates the points), so points whose edges were deleted
+``index_graph_edges`` created the points), so points whose edges were deleted
 out-of-band are left behind — same graph-driven limitation as the entity
 migration, and harmless (orphaned points were already unreachable by id).
 

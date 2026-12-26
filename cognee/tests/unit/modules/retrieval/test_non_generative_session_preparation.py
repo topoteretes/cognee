@@ -83,9 +83,7 @@ async def _search_with(retriever, search_type):
     Returns the mock standing in for `prepare_session_turn_for_retrieval`, so a test can
     assert whether the pre-retrieval LLM analysis ran.
     """
-    prepare = AsyncMock(
-        return_value=SessionTurnPreparation(should_answer=True, effective_query="q")
-    )
+    prepare = AsyncMock(return_value=SessionTurnPreparation(effective_query="q"))
     with (
         patch.object(type(retriever), "prepare_session_turn_for_retrieval", prepare),
         patch.object(type(retriever), "get_retrieved_objects", _stub_retrieved_objects),
@@ -129,8 +127,7 @@ async def test_lexical_chunks_search_does_not_prepare_a_session_turn():
 
 @pytest.mark.asyncio
 async def test_natural_language_search_does_not_prepare_a_session_turn():
-    """The caller gets graph rows, so an analysis could only rewrite the question or
-    answer it with an acknowledgement in place of the rows."""
+    """The caller gets graph rows, so an analysis could only rewrite the question."""
     prepare = await _search_with(NaturalLanguageRetriever(), SearchType.NATURAL_LANGUAGE)
     prepare.assert_not_awaited()
 

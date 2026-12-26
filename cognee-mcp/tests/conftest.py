@@ -22,6 +22,10 @@ import functools
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
 
 MCP_ROOT = Path(__file__).resolve().parents[1]  # cognee-mcp/
 if str(MCP_ROOT) not in sys.path:
@@ -101,3 +105,45 @@ def pytest_sessionfinish(session, exitstatus):
     uncovered = set(server.registry.tags) - _called - _uninstrumented
     if uncovered:
         session.exitstatus = 1
+
+
+@pytest.fixture
+async def user_store(monkeypatch):
+    """cognee's user tables in an in-memory database; returns a function that adds a user."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import StaticPool
+
+    from cognee.infrastructure.databases import relational
+    from cognee.infrastructure.databases.relational.ModelBase import Base
+    from cognee.modules.users.models import User
+    from cognee.modules.users.models.UserApiKey import UserApiKey
+
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(
+        relational, "get_relational_engine", lambda: SimpleNamespace(get_async_session=sessions)
+    )
+
+    async def add_user(*, password, is_active=True, api_key=False, email=None, is_superuser=False):
+        """Add a user, with an API key when ``api_key`` is True or the key itself."""
+        from cognee.modules.users.api_key.hash_api_key import prepare_api_key
+
+        async with sessions() as session:
+            user = User(
+                email=email or f"{uuid4()}@example.com",
+                hashed_password=password,
+                is_active=is_active,
+                is_superuser=is_superuser,
+            )
+            session.add(user)
+            await session.flush()
+            if api_key:
+                stored_key = prepare_api_key(api_key) if isinstance(api_key, str) else "hashed-key"
+                session.add(UserApiKey(user_id=user.id, api_key=stored_key))
+            await session.commit()
+            return user.id
+
+    yield add_user
+    await engine.dispose()

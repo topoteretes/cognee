@@ -34,6 +34,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: uv sync --extra dev
 
+      # The Hermes plugin is excluded: it came from topoteretes/cognee-integrations,
+      # where these rules did not apply, and catches broad exceptions on purpose so
+      # a memory failure never crashes the host agent. Each plugin that moves here
+      # is excluded by its own entry, not by a rule covering all of them.
+      #
       # Exception-handling rules are enforced without escape hatch: `--ignore-noqa`
       # makes a `# noqa` comment on these rules count as a finding, so a silent
       # `except Exception` has to be fixed (log with traceback, re-raise, or narrow
@@ -42,11 +47,25 @@ jobs:
       # Exception raise.
       - name: Ruff exception-handling rules (strict, noqa ignored)
         if: ${{ !cancelled() }}
-        run: uv run ruff check . --select BLE001,S110,S112,G201,TRY201,TRY002 --ignore-noqa
+        run: uv run ruff check . --select BLE001,S110,S112,G201,TRY201,TRY002 --ignore-noqa --extend-exclude cognee-integrations/integrations/hermes-agent
 
       - name: Ty type check
         if: ${{ !cancelled() }}
         run: uv run ty check .
+
+      - name: Check observability without the tracing extra
+        if: ${{ !cancelled() }}
+        run: uv run --locked --extra dev python -m pytest -q cognee/tests/unit/modules/observability
+
+      - name: Check the DeepEval adapter with the optional dependency installed
+        if: ${{ !cancelled() }}
+        run: uv run --locked --extra dev --extra deepeval python -m pytest -q cognee/tests/unit/eval_framework/test_deepeval_compatibility.py
+
+      - name: Check downstream pytest with the locked DeepEval plugin
+        if: ${{ !cancelled() }}
+        env:
+          TELEMETRY_DISABLED: '1'
+        run: uv run --locked --no-editable --extra dev --extra deepeval python cognee/tests/e2e/deepeval/pytest_consumer_check.py
 
   # Fails when a dependency's license would extend to cognee's Apache-2.0 code:
   # strong copyleft (GPL, AGPL) in a package cognee imports or a native library

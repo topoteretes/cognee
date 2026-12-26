@@ -26,12 +26,18 @@ import types
 from typing import Annotated, Any, Literal, cast
 
 from datamodel_code_generator import DataModelType, GenerateConfig, InputFileType, generate
+from datamodel_code_generator import Error as SchemaGenerationError
 from pydantic import BaseModel
 from pydantic._internal._core_utils import CoreSchemaOrField, is_core_schema
 from pydantic.json_schema import GenerateJsonSchema, models_json_schema
 
 from cognee.infrastructure.engine import DataPoint, Edge, FromIdentity
-from cognee.shared.exceptions import ExternalSchemaReferenceError, UnresolvedSchemaReferenceError
+from cognee.shared.data_models import KnowledgeGraph
+from cognee.shared.exceptions import (
+    ExternalSchemaReferenceError,
+    InvalidGraphSchemaError,
+    UnresolvedSchemaReferenceError,
+)
 from cognee.shared.llm_graph_model import (
     _datapoint_types_in,
     _edge_field_types,
@@ -40,37 +46,230 @@ from cognee.shared.llm_graph_model import (
     rebuild_models,
 )
 
+# The module the classes a remote cognify rebuilds from a request's schema live in.
+# It stays in ``sys.modules`` for the process, so the classes are found by every
+# walk of the DataPoint subclasses; the node_type resolver excludes them by it.
+GENERATED_GRAPH_MODELS_MODULE = "cognee.shared._generated_graph_models"
+
 EDGE_KEY = "x-cognee-edge"
 FROM_IDENTITY_KEY = "x-cognee-from-identity"
 
 
-def _reject_external_refs(node) -> None:
-    """Raise if any ``$ref`` in the schema points outside the document.
+# The only keys a graph model schema may use. ``datamodel-code-generator`` also reads
+# keys of its own that name Python modules and classes (``customTypePath``,
+# ``customBasePath``, ``x-python-type``, ``x-python-import``), and the source it writes
+# from them is executed here. An allowlist keeps a schema to describing data shapes,
+# whatever keys a later generator version starts reading.
 
-    The schema arrives over the HTTP API from the caller. ``datamodel-code-generator``
-    resolves ``$ref`` values natively: an ``http(s)://`` URL is fetched from the server
-    and a path is read from the server's disk. Only pointers into the same document
-    (``#/$defs/Node``), which is what Pydantic emits for nested models, are legitimate.
+# The value is a schema, or a list of schemas.
+_SCHEMA_KEYWORDS = frozenset(
+    {
+        "additionalItems",
+        "additionalProperties",
+        "allOf",
+        "anyOf",
+        "contains",
+        "else",
+        "if",
+        "items",
+        "not",
+        "oneOf",
+        "prefixItems",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+# The value is an object of schemas; its keys are names the caller chose.
+_SCHEMA_MAP_KEYWORDS = frozenset(
+    {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
+)
+# The value is data or an annotation, never read as a schema.
+_DATA_KEYWORDS = frozenset(
+    {
+        "$comment",
+        "$schema",
+        "const",
+        "default",
+        "dependentRequired",
+        "deprecated",
+        "description",
+        "discriminator",
+        "enum",
+        "examples",
+        "exclusiveMaximum",
+        "exclusiveMinimum",
+        "format",
+        "maxContains",
+        "maxItems",
+        "maxLength",
+        "maxProperties",
+        "maximum",
+        "minContains",
+        "minItems",
+        "minLength",
+        "minProperties",
+        "minimum",
+        "multipleOf",
+        "nullable",
+        "pattern",
+        "readOnly",
+        "required",
+        "title",
+        "type",
+        "uniqueItems",
+        "writeOnly",
+        EDGE_KEY,
+        FROM_IDENTITY_KEY,
+    }
+)
+
+
+# The whole schema (``#``) or one ``$defs`` entry by a plain name. Everything under
+# ``$defs`` is validated as a schema, and a plain name has no pointer escape (``~1``,
+# ``%2F``) for the generator to decode into a longer path.
+_LOCAL_REF = re.compile(r"#(/(\$defs|definitions)/[A-Za-z0-9_.-]+)?")
+
+
+def _validate_schema_keywords(schema: Any, path: str = "#") -> None:
+    """Raise unless ``schema`` uses only allowed keywords and ``$ref`` values.
+
+    The schema arrives over the HTTP API from the caller, and the generator's output is
+    executed, so two things are refused here, at any depth:
+
+    - a key outside the allowlist above. Names the caller chose (property and ``$defs``
+      names) and data (``default``, ``enum``, ``const``, ``examples``) are not keywords
+      and are not checked.
+    - a ``$ref`` that points outside the document. The generator resolves ``$ref``
+      natively: an ``http(s)://`` URL is fetched from the server and a path is read from
+      the server's disk.
+    - a ``$ref`` into the document that is not ``#`` or ``#/$defs/Name``, which is what
+      Pydantic emits for nested models. The generator reads whatever a ``$ref`` points
+      at as a schema, so one that reached data (``#/properties/x/default``) would have
+      the keys this check never saw there read as keywords.
     """
-    if isinstance(node, dict):
-        ref = node.get("$ref")
-        if isinstance(ref, str) and not ref.startswith("#"):
-            raise ExternalSchemaReferenceError(
-                f"graph_model contains an external $ref ({ref!r}). Only in-document "
-                "references starting with '#' are allowed; URLs and file paths are not fetched."
+    if isinstance(schema, bool):
+        return
+    if not isinstance(schema, dict):
+        raise InvalidGraphSchemaError(
+            f"graph_model schema at {path} must be an object or a boolean, "
+            f"got {type(schema).__name__}."
+        )
+    for key, value in schema.items():
+        key_path = f"{path}/{key}"
+        if key == "$ref":
+            if not isinstance(value, str):
+                raise InvalidGraphSchemaError(
+                    f"graph_model schema's '$ref' at {key_path} must be a string."
+                )
+            if not value.startswith("#"):
+                raise ExternalSchemaReferenceError(
+                    f"graph_model contains an external $ref ({value!r}). Only in-document "
+                    "references starting with '#' are allowed; URLs and file paths are not fetched."
+                )
+            if not _LOCAL_REF.fullmatch(value):
+                raise InvalidGraphSchemaError(
+                    f"graph_model schema's '$ref' at {key_path} is {value!r}. A reference "
+                    "must be '#' or name one '$defs' entry, as in '#/$defs/Name'."
+                )
+        elif key in _SCHEMA_KEYWORDS:
+            if isinstance(value, list):
+                for index, member in enumerate(value):
+                    _validate_schema_keywords(member, f"{key_path}/{index}")
+            else:
+                _validate_schema_keywords(value, key_path)
+        elif key in _SCHEMA_MAP_KEYWORDS:
+            if not isinstance(value, dict):
+                raise InvalidGraphSchemaError(
+                    f"graph_model schema's {key!r} at {key_path} must be an object."
+                )
+            for name, member in value.items():
+                _validate_schema_keywords(member, f"{key_path}/{name}")
+        elif key not in _DATA_KEYWORDS:
+            raise InvalidGraphSchemaError(
+                f"graph_model schema uses an unsupported key {key!r} at {key_path}. Only "
+                f"standard JSON Schema keywords, {EDGE_KEY!r} and {FROM_IDENTITY_KEY!r} "
+                "are accepted."
             )
-        for value in node.values():
-            _reject_external_refs(value)
-    elif isinstance(node, list):
-        for value in node:
-            _reject_external_refs(value)
 
 
-def graph_schema_to_graph_model(pydantic_json_schema: dict) -> BaseModel:
-    _reject_external_refs(pydantic_json_schema)
+def drop_unsupported_schema_keywords(schema: Any) -> Any:
+    """A copy of ``schema`` without the keys ``_validate_schema_keywords`` refuses.
+
+    For a schema cognee produced itself and is about to hand out (an LLM's answer in
+    ``POST /llm/infer-schema``), so it is accepted when it comes back. A caller's own
+    schema is never rewritten: it goes through ``_validate_schema_keywords`` and an
+    unsupported key is an error. ``$ref`` values are kept as they are.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    kept = {}
+    for key, value in schema.items():
+        if key in _SCHEMA_KEYWORDS:
+            if isinstance(value, list):
+                kept[key] = [drop_unsupported_schema_keywords(member) for member in value]
+            else:
+                kept[key] = drop_unsupported_schema_keywords(value)
+        elif key in _SCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+            kept[key] = {
+                name: drop_unsupported_schema_keywords(member) for name, member in value.items()
+            }
+        elif key == "$ref" or key in _SCHEMA_MAP_KEYWORDS or key in _DATA_KEYWORDS:
+            kept[key] = value
+    return kept
+
+
+def resolve_graph_model(graph_model: type[BaseModel] | dict[str, Any] | None) -> type[BaseModel]:
+    """The model class a cognify run extracts into, from either form a caller may pass.
+
+    ``None`` is the default ``KnowledgeGraph``; a class is returned as it is; a dict is a
+    JSON schema (what ``POST /cognify`` and ``POST /remember`` take, and what
+    ``graph_model_to_graph_schema`` produces) and is built into a class here. This is the
+    one place a schema becomes a class on the way into a run, so every schema passes the
+    keyword and ``$ref`` guards of ``graph_schema_to_graph_model``. A bad schema (a
+    malformed title or ``$defs``, a key or reference those guards refuse, one the
+    generator rejects) raises a ``CogneeValidationError`` (HTTP 400); any other failure
+    is a server error.
+    """
+    if graph_model is None:
+        return KnowledgeGraph
+    if isinstance(graph_model, type):
+        if not issubclass(graph_model, BaseModel):
+            raise InvalidGraphSchemaError(
+                f"graph_model class {graph_model.__name__!r} is not a Pydantic model."
+            )
+        return graph_model
+    if not isinstance(graph_model, dict):
+        raise InvalidGraphSchemaError(
+            "graph_model must be a model class or a JSON schema object, "
+            f"got {type(graph_model).__name__}."
+        )
+    title = graph_model.get("title")
+    # The generator renames any other title (my_model -> MyModel), and the root class
+    # could then not be found under it.
+    if not isinstance(title, str) or not re.fullmatch(r"[A-Z][A-Za-z0-9]*", title):
+        raise InvalidGraphSchemaError(
+            "graph_model schema needs a top-level 'title' naming its root class in "
+            f"PascalCase (letters and digits, starting with a capital), got {title!r}."
+        )
+    if not isinstance(graph_model.get("$defs", {}), dict):
+        raise InvalidGraphSchemaError("graph_model schema's '$defs' must be an object.")
+    try:
+        return graph_schema_to_graph_model(graph_model)
+    except SchemaGenerationError as error:
+        # The generator refusing the schema. Any other error is a fault on this side and
+        # stays a server error, never a 400 that blames the caller's schema.
+        raise InvalidGraphSchemaError(
+            f"graph_model could not be built from the schema: {error}"
+        ) from error
+
+
+def graph_schema_to_graph_model(pydantic_json_schema: dict) -> type[BaseModel]:
+    _validate_schema_keywords(pydantic_json_schema)
     # If a custom graph model is provided, convert it from dict to a Pydantic model class
     config = GenerateConfig(
-        # Second layer behind _reject_external_refs: the generator must never fetch
+        # Second layer behind _validate_schema_keywords: the generator must never fetch
         # URLs or read files outside the schema it was given.
         allow_remote_refs=False,
         input_file_type=InputFileType.JsonSchema,
@@ -97,15 +296,18 @@ def graph_schema_to_graph_model(pydantic_json_schema: dict) -> BaseModel:
 
     # Dynamically create a module to execute the generated code and retrieve the model class
     # This is necessary to properly handle imports and references in the generated code
-    module_name = "cognee.shared._generated_graph_models"
-    mod = types.ModuleType(module_name)
-    sys.modules[module_name] = mod
+    mod = types.ModuleType(GENERATED_GRAPH_MODELS_MODULE)
+    sys.modules[GENERATED_GRAPH_MODELS_MODULE] = mod
 
     exec(result, mod.__dict__)  # noqa: S102 - runs the generated model module source on purpose
     namespace = mod.__dict__
 
     # Extract the generated graph model class from the module's namespace
     graph_model = namespace[pydantic_json_schema["title"]]
+    # A root that is not an object (an enum, a string, an array) is generated as an Enum
+    # or RootModel, which cannot hold a graph.
+    if not (isinstance(graph_model, type) and issubclass(graph_model, DataPoint)):
+        raise InvalidGraphSchemaError("graph_model schema's root must be an object.")
     # Rebuild the DataPoint class first
     namespace["DataPoint"].model_rebuild()
     # Then rebuild the graph model to ensure it properly inherits from the updated DataPoint class

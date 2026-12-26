@@ -19,7 +19,7 @@ class PostgresGraphSharedDatasetDatabaseHandler:
 
     The default ``PostgresGraphDatasetDatabaseHandler`` provisions a whole
     Postgres database per dataset. This handler instead keeps each dataset's
-    ``graph_node``/``graph_edge`` tables in a dedicated schema
+    ``kg_*`` graph tables in a dedicated schema
     (``ds_<dataset_id>``) of cognee's main Postgres database, isolating datasets
     by pinning the per-dataset graph engine's ``search_path`` to that schema
     (see ``PostgresDemoAdapter``). The shared database is cognee's relational
@@ -56,7 +56,7 @@ class PostgresGraphSharedDatasetDatabaseHandler:
         )
 
         # Create the graph tables inside the dataset schema. The engine is pinned
-        # to ``schema`` via search_path, so initialize() emits graph_node/graph_edge
+        # to ``schema`` via search_path, so initialize() emits the kg_* tables
         # into that schema (and nowhere else).
         engine = create_graph_engine(
             graph_database_provider="postgres",

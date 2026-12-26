@@ -90,6 +90,18 @@ def test_transient_errors_stay_retryable(error):
     assert should_retry_llm_exception(error) is True
 
 
+def test_unsupported_parameter_is_terminal():
+    """litellm refuses the parameter before sending anything, so a retry cannot succeed."""
+    import litellm
+
+    error = litellm.exceptions.UnsupportedParamsError(
+        message="openai does not support parameters: ['reasoning_effort'], for model=gpt-4o-mini",
+        llm_provider="openai",
+        model="gpt-4o-mini",
+    )
+    assert should_retry_llm_exception(error) is False
+
+
 def test_quota_error_is_found_on_the_cause_chain():
     wrapper = RuntimeError("instructor retries exhausted")
     wrapper.__cause__ = RuntimeError("insufficient_quota")

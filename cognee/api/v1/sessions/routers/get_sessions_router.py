@@ -30,6 +30,7 @@ from cognee.modules.users.methods import get_authenticated_user, get_visible_use
 from cognee.modules.users.models import User
 from cognee.modules.users.permissions.methods import get_permitted_dataset_ids
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import require_session_id
 
 logger = get_logger("sessions_api")
 
@@ -444,6 +445,7 @@ def get_sessions_router() -> APIRouter:
         """
         from cognee.modules.session_lifecycle.delete_session import delete_session
 
+        session_id = require_session_id(session_id)
         if not await delete_session(user.id, session_id):
             raise HTTPException(status_code=404, detail="session not found")
         return {"session_id": session_id, "deleted": True}
@@ -458,13 +460,22 @@ def get_sessions_router() -> APIRouter:
             ),
             examples=["claude-code-1718000000"],
         ),
+        include_entries: bool = Query(
+            True,
+            description=(
+                "Set to false to get only the session record and owned_by_caller, without "
+                "reading the session's Q&As and trace steps."
+            ),
+        ),
         user: User = Depends(get_authenticated_user),
     ):
         """Get one session with its recent Q&As and trace steps.
 
-        Returns the session record plus label (first question cut to 120 characters, else the
-        first trace's origin function, else null), msg_count and tool_calls (counts over all
-        Q&As and trace steps), and qas and traces trimmed to the last 20 entries.
+        Returns the session record, owned_by_caller (true when the caller is the user the
+        session is stored under; writes and deletes reach only such sessions), label (first
+        question cut to 120 characters, else the first trace's origin function, else null),
+        msg_count and tool_calls (counts over all Q&As and trace steps), and qas and traces
+        trimmed to the last 20 entries.
         A session is visible when the caller or one of their child agents owns it, or when
         its dataset is readable by the caller; otherwise 404. When the session cache is
         unavailable, qas and traces are empty, label is null and both counts are 0; when only
@@ -473,7 +484,14 @@ def get_sessions_router() -> APIRouter:
         ## Path Parameters
         - **session_id** (str): Client-supplied session identifier; the same value passed as
           session_id to POST /api/v1/remember.
+
+        ## Query Parameters
+        - **include_entries** (bool): When false, the session cache is not read and the
+          response is the session record and owned_by_caller only, with no label, msg_count,
+          tool_calls, qas or traces. Use it to look up a session's owner and dataset
+          (default: true).
         """
+        session_id = require_session_id(session_id)
         permitted = await get_permitted_dataset_ids(user.id)
         visible_ids = await get_visible_user_ids(user.id)
         row = await get_session_row(
@@ -484,6 +502,11 @@ def get_sessions_router() -> APIRouter:
         )
         if row is None:
             raise HTTPException(status_code=404, detail="session not found")
+
+        record = row.to_dict()
+        record["owned_by_caller"] = row.user_id == user.id
+        if not include_entries:
+            return jsonable_encoder(record)
 
         # Pull the rich content (QAs + trace steps) from the session cache.
         # Important: cache entries are keyed by the session's OWNER, not
@@ -510,7 +533,6 @@ def get_sessions_router() -> APIRouter:
                     "Ignoring exception in get_sessions_router.get_session_detail", exc_info=True
                 )
 
-        record = row.to_dict()
         # Label = first QA's question, else first trace's origin_function
         # (so trace-only sessions — the plugin case — still have a label).
         label = None

@@ -1,9 +1,11 @@
 import asyncio
 import time
 from typing import Any
+from uuid import UUID
 
 from cognee.infrastructure.databases.vector import get_vector_engine_async
 from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
+from cognee.infrastructure.databases.vector.models.ScoredResult import ScoredResult
 from cognee.infrastructure.databases.vector.vector_db_interface import VectorDBInterface
 from cognee.modules.observability import COGNEE_VECTOR_COLLECTION, new_span
 from cognee.shared.logging_utils import ERROR, get_logger
@@ -24,17 +26,19 @@ def engine_supports_id_scoring(engine) -> bool:
 
 
 class NodeEdgeVectorSearch:
-    """Manages vector search and distance retrieval for graph nodes and edges."""
+    """Manages vector search and distance retrieval for graph nodes.
 
-    def __init__(self, edge_collection: str = "EdgeType_relationship_name", vector_engine=None):
-        self.edge_collection = edge_collection
+    Edges have no vectors: graph completion scores them from their endpoints' distances
+    (``CogneeGraph.map_node_distances_to_graph_edges``).
+    """
+
+    def __init__(self, vector_engine=None):
         # ``get_vector_engine_async()`` is async, so this sync ``__init__`` can't
         # eagerly resolve it. Keep the (possibly-None) injected engine and
         # resolve lazily in the first async method via ``_get_vector_engine()``.
         self.vector_engine = vector_engine
         self.query_vector: Any | None = None
         self.node_distances: dict[str, list[Any]] = {}
-        self.edge_distances: list[Any] = []
         self.query_list_length: int | None = None
 
     async def _get_vector_engine(self):
@@ -144,18 +148,29 @@ class NodeEdgeVectorSearch:
     def has_results(self) -> bool:
         """Checks if any collections returned results."""
         if self.query_list_length is None:
-            if self.edge_distances and any(self.edge_distances):
-                return True
             return any(
                 bool(collection_results) for collection_results in self.node_distances.values()
             )
 
-        if self.edge_distances and any(inner_list for inner_list in self.edge_distances):
-            return True
         return any(
             any(results_per_query for results_per_query in collection_results)
             for collection_results in self.node_distances.values()
         )
+
+    def pin_node_ids(self, pinned_node_ids: dict[str, list[str]]) -> None:
+        """Treat the given node ids as exact vector hits in their collections.
+
+        ``pinned_node_ids`` maps a node collection name to graph node ids. Each id is
+        appended to that collection's results with score 0.0 (a perfect cosine match),
+        so it is projected with the vector seeds and outranks them in the triplet
+        scorer; an id the search already returned is re-scored, since the later entry
+        wins when distances are mapped. Single-query mode only: batch results are
+        per-query lists.
+        """
+        for collection_name, node_ids in pinned_node_ids.items():
+            self.node_distances.setdefault(collection_name, []).extend(
+                ScoredResult(id=UUID(node_id), score=0.0, payload={}) for node_id in node_ids
+            )
 
     def extract_relevant_node_ids(self) -> list[str]:
         """Extracts unique node IDs from search results, nearest first.
@@ -185,30 +200,17 @@ class NodeEdgeVectorSearch:
         search_results: list[list[Any]],
         query_list_length: int | None = None,
     ):
-        """Separates search results into node and edge distances with stable shapes.
+        """Stores search results as node distances per collection, with stable shapes.
 
         Ensures all collections are present in the output, even if empty:
         - Batch mode: missing/empty collections become [[]] * query_list_length
         - Single mode: missing/empty collections become []
         """
         self.node_distances = {}
-        self.edge_distances = (
-            [] if query_list_length is None else [[] for _ in range(query_list_length)]
-        )
         for collection, result in zip(collections, search_results):
             if not result:
-                empty_result = (
-                    [] if query_list_length is None else [[] for _ in range(query_list_length)]
-                )
-                if collection == self.edge_collection:
-                    self.edge_distances = empty_result
-                else:
-                    self.node_distances[collection] = empty_result
-            else:
-                if collection == self.edge_collection:
-                    self.edge_distances = result
-                else:
-                    self.node_distances[collection] = result
+                result = [] if query_list_length is None else [[] for _ in range(query_list_length)]
+            self.node_distances[collection] = result
 
     async def _run_batch_search(
         self, collections: list[str], query_batch: list[str]
@@ -250,7 +252,7 @@ class NodeEdgeVectorSearch:
         """Runs single query search and returns flat lists per collection.
 
         Returns a list where each element is a collection's results (flat list).
-        These are stored as flat lists in node_distances/edge_distances for single-query mode.
+        These are stored as flat lists in node_distances for single-query mode.
         """
         await self._embed_query(query)
         vector_engine = await self._get_vector_engine()
@@ -289,11 +291,6 @@ class NodeEdgeVectorSearch:
         node_name_filter_operator: str,
     ):
         """Searches one collection and returns results or empty list if not found."""
-        if collection_name == self.edge_collection:
-            # Edge types are shared vocabulary, not node-set members: they only score
-            # edges the graph projection already scoped, so the node filter never
-            # applies to them (the hybrid retriever does the same).
-            node_name = None
         try:
             return await vector_engine.search(
                 collection_name=collection_name,

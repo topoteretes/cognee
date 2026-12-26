@@ -67,7 +67,7 @@ class TestGraphSummaryCompletionRetriever:
             ) as mock_summarize,
             patch.object(
                 retriever,
-                "_chunk_conflicts_block",
+                "_conflicts_block",
                 AsyncMock(return_value="## Fact conflicts\n- Bob succeeded Alice."),
             ),
         ):
@@ -97,6 +97,7 @@ class TestGraphSummaryCompletionRetriever:
                 new_callable=AsyncMock,
                 return_value="Summarized text",
             ) as mock_summarize,
+            patch.object(retriever, "_conflicts_block", AsyncMock(return_value="")),
         ):
             await retriever.resolve_edges_to_text([mock_edge])
 
@@ -122,6 +123,7 @@ class TestGraphSummaryCompletionRetriever:
                 new_callable=AsyncMock,
                 return_value="Empty summary",
             ) as mock_summarize,
+            patch.object(retriever, "_conflicts_block", AsyncMock(return_value="")),
         ):
             result = await retriever.resolve_edges_to_text([])
 
@@ -151,6 +153,7 @@ class TestGraphSummaryCompletionRetriever:
                 new_callable=AsyncMock,
                 return_value="Multiple edges summarized",
             ) as mock_summarize,
+            patch.object(retriever, "_conflicts_block", AsyncMock(return_value="")),
         ):
             result = await retriever.resolve_edges_to_text([mock_edge, mock_edge2, mock_edge3])
 

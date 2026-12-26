@@ -110,10 +110,10 @@ async def main():
         SESSION_ID,
     )
 
-    # 3) Distill the session into long-term memory.
+    # 3) Use the default mode for this conversation even on a coding server.
     progress("Distilling the session into the graph.")
     result = await cognee.session.distill_session(
-        SESSION_ID, dataset="snack_preference_demo", user=user
+        SESSION_ID, dataset="snack_preference_demo", user=user, distillation_mode="default"
     )
     progress(f"Distillation status={result.status} documents={len(result.documents)}")
     for doc in result.documents:

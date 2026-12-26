@@ -12,7 +12,6 @@ from cognee.modules.graph.utils.entity_scoring import (
     weighted_jaccard,
 )
 from cognee.shared.logging_utils import get_logger
-from cognee.tasks.storage import index_graph_edges
 
 logger = get_logger("cross_connect_entities")
 
@@ -98,7 +97,6 @@ async def cross_connect_entities(
     if edges and not dry_run:
         edges = await _drop_existing_edges(graph_engine, edges)
         await graph_engine.add_edges(edges)
-        await index_graph_edges(edges)
 
     logger.info(
         "Cross-connect proposed %d edge(s)%s",

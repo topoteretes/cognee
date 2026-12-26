@@ -5,6 +5,7 @@ only retrieved copies, and never relies on a later re-embedding or improve run.
 """
 
 import asyncio
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -13,7 +14,6 @@ from cognee.context_global_variables import current_dataset_id
 from cognee.modules.engine.utils.generate_edge_object_id import generate_edge_object_id
 from cognee.modules.graph.models.EdgeType import EdgeType
 from cognee.modules.graph.utils.fact_conflicts import read_conflict_marks, read_list_property
-from cognee.modules.retrieval.utils.results import payload, result_id
 
 _resolution_reads: ContextVar[dict | None] = ContextVar("resolution_reads", default=None)
 
@@ -37,38 +37,59 @@ async def user_resolution_scope():
             await asyncio.gather(*pending, return_exceptions=True)
 
 
-async def read_user_resolutions(graph) -> list[dict]:
+async def read_user_decisions(graph) -> list[dict]:
+    """Every user decision of the dataset in scope, read once per search."""
     reads = _resolution_reads.get()
     if reads is None:
-        return await _read_user_resolutions(graph)
+        return await _read_user_decisions(graph)
     key = (id(graph), current_dataset_id.get())
     if key not in reads:
-        reads[key] = asyncio.create_task(_read_user_resolutions(graph))
+        reads[key] = asyncio.create_task(_read_user_decisions(graph))
     return await reads[key]
 
 
-async def _read_user_resolutions(graph) -> list[dict]:
+async def read_user_resolutions(graph) -> list[dict]:
+    """The decisions that select a fact and reject the others."""
+    return [item for item in await read_user_decisions(graph) if item.get("selected_fact")]
+
+
+async def read_user_explanations(graph) -> list[dict]:
+    """The decisions that explain the listed facts and reject none of them.
+
+    They have no selected fact, so nothing is overlaid or dropped; each states its text
+    wherever a fact it covers is retrieved (see ``explanation_texts``).
+    """
+    return [item for item in await read_user_decisions(graph) if not item.get("selected_fact")]
+
+
+async def _read_user_decisions(graph) -> list[dict]:
     nodes, _ = await graph.get_filtered_graph_data(
         [{"type": ["FactConflict"]}], include_edges=False
     )
     dataset_id = current_dataset_id.get()
-    resolutions = []
+    decisions = []
     for node_id, props in nodes:
-        if props.get("resolution_source") != "user" or not props.get("selected_fact"):
+        if props.get("resolution_source") != "user":
             continue
         if dataset_id is not None and str(props.get("dataset_id")) != str(dataset_id):
             continue
-        resolutions.append(
+        decisions.append(
             {
                 **props,
                 "id": str(node_id),
                 **{
                     name: read_list_property(props, name)
-                    for name in ("sources", "values", "rejected_fact_ids", "rejected_fact_texts")
+                    for name in (
+                        "sources",
+                        "values",
+                        "rejected_fact_ids",
+                        "rejected_fact_texts",
+                        "kept_fact_ids",
+                    )
                 },
             }
         )
-    return resolutions
+    return decisions
 
 
 def _fact_id(edge) -> str:
@@ -82,6 +103,18 @@ def _fact_id(edge) -> str:
             or "",
         )
     )
+
+
+def explanation_texts(explanations: list[dict], edges: list) -> list[str]:
+    """The text of every explanation that covers one of the retrieved fact edges.
+
+    With no explanation the edges are not read: a subclass may hand graph completion a
+    shape other than a flat list of ``Edge``.
+    """
+    if not explanations:
+        return []
+    retrieved = {_fact_id(edge) for edge in edges}
+    return [item["text"] for item in explanations if retrieved.intersection(item["kept_fact_ids"])]
 
 
 def apply_graph_resolutions(edges: list, resolutions: list[dict]) -> list:
@@ -152,28 +185,56 @@ def apply_graph_resolutions(edges: list, resolutions: list[dict]) -> list:
     return result
 
 
-def apply_fact_hit_resolutions(hits: list, resolutions: list[dict]) -> list:
-    """Replace standalone obsolete EdgeType hits, which otherwise bypass graph marks."""
-    replacements: dict[str, set[str]] = {}
-    for resolution in resolutions:
-        for text in resolution["rejected_fact_texts"]:
-            replacements.setdefault(str(EdgeType.id_for(text)), set()).add(
-                resolution["selected_fact"]
-            )
+def drop_rejected_facts(bullets: Iterable[dict], resolutions: Sequence[dict]) -> Iterator[dict]:
+    """The fact bullets minus those a user decision rejected, by edge or by text, in order.
+
+    Lazy: a bullet is read from ``bullets`` only when the result is. The accepted fact
+    reaches the context through the entities and the accepted-facts section, not as a
+    fact of its own.
+    """
+    rejected_ids = {fid for resolution in resolutions for fid in resolution["rejected_fact_ids"]}
+    rejected_texts = {
+        str(EdgeType.id_for(text))
+        for resolution in resolutions
+        for text in resolution["rejected_fact_texts"]
+    }
+    return (
+        bullet
+        for bullet in bullets
+        if str(bullet.get("edge_object_id")) not in rejected_ids
+        and bullet.get("edge_type_id") not in rejected_texts
+    )
+
+
+def _bullet_fact_id(bullet: dict) -> str:
+    """The fact id of a fact bullet, by the rule ``_fact_id`` applies to a retrieved edge."""
+    return str(
+        bullet.get("edge_object_id")
+        or generate_edge_object_id(
+            bullet.get("source_id"), bullet.get("target_id"), bullet.get("relationship") or ""
+        )
+    )
+
+
+def attach_fact_explanations(bullets: list[dict], explanations: list[dict]) -> list[dict]:
+    """Carry an explanation to the fact bullets of the facts it covers.
+
+    A fact no shown entity lists has no subject, chunk or conflict beside it, so nothing
+    else would state the explanation. A bullet is matched by the id of its fact, never by
+    its text: facts with no text of their own share their relationship name. The
+    explanation travels as the bullet's ``conflicts``, where entity and chunk results
+    carry theirs; the original bullet stays untouched.
+    """
+    if not explanations:
+        return bullets
+    covering: dict[str, set[str]] = {}
+    for item in explanations:
+        for fact_id in item["kept_fact_ids"]:
+            covering.setdefault(str(fact_id), set()).add(item["text"])
     updated = []
-    for hit in hits:
-        texts = replacements.get(result_id(hit))
-        if not texts:
-            updated.append(hit)
-            continue
-        text = "\n".join(sorted(texts))
-        props = {**payload(hit), "text": text, "relationship_name": text}
-        if isinstance(hit, dict):
-            updated.append(props)
-        else:
-            item = copy(hit)
-            item.payload = props
-            updated.append(item)
+    for bullet in bullets:
+        texts = covering.get(_bullet_fact_id(bullet))
+        updated.append({**bullet, "conflicts": sorted(texts)} if texts else bullet)
     return updated
 
 

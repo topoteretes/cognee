@@ -28,7 +28,10 @@ statement), and the remaining owners are attached afterwards.
 
 from uuid import UUID
 
-from cognee.infrastructure.databases.provenance import make_chunk_source_ref_key
+from cognee.infrastructure.databases.provenance import (
+    make_chunk_source_ref_key,
+    make_source_ref_key,
+)
 from cognee.infrastructure.engine import DataPoint
 from cognee.modules.data.processing.document_types import Document
 from cognee.modules.engine.models import NodeSet
@@ -48,6 +51,24 @@ class ChunkOwnership:
     @property
     def has_chunks(self) -> bool:
         return bool(self.chunk_ref_keys)
+
+
+def ownership_from_owner_map(owners: dict, dataset_id: UUID) -> ChunkOwnership:
+    """Ownership a caller states itself, for a batch whose elements come from several data items.
+
+    ``owners`` maps a node id (``str``) or an edge identity (source id, target
+    id, relationship name) to the ids of the data items owning it, first owner
+    first. Each owner becomes its document-scoped ref key; no chunk is involved,
+    so ``has_chunks`` stays false.
+    """
+    ownership = ChunkOwnership()
+    for element, data_ids in owners.items():
+        keys = [make_source_ref_key(dataset_id, data_id) for data_id in data_ids]
+        if isinstance(element, tuple):
+            ownership.edge_owners[element] = keys
+        else:
+            ownership.node_owners[element] = keys
+    return ownership
 
 
 def _edge_key(edge) -> EdgeKey:

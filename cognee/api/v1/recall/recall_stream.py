@@ -25,11 +25,8 @@ Three more properties are deliberate and easy to break:
   sessionless recall, ``SESSION_SEARCH_MODE=sequential`` or ``only_context``
   stream nothing at all. Zero deltas is a supported outcome. ``final`` is
   validated against the same model the JSON route declares, so the two
-  transports cannot drift into returning different shapes. They can also differ
-  *entirely*: a concurrent session turn whose analysis finds the message was
-  feedback-only discards the answer it just streamed and returns a short
-  acknowledgement instead, too late for a ``reset`` (see ``token_sink``). So a
-  client must render ``final`` over what it streamed, never append to it.
+  transports cannot drift into returning different shapes. A client must
+  render ``final`` over what it streamed, never append to it.
 * **The recall task is awaited, not backgrounded.** ``commit_turn`` writes the
   Q&A inside the session turn lock, and the driver awaits the whole call before
   emitting ``final`` — so the write still happens inside the lock exactly as in
@@ -231,14 +228,13 @@ def _error_payload(error: BaseException) -> dict:
 
     After the first byte the status line is fixed at 200, so a client can only
     tell "top up your credits" from "transient fault" if the code travels in the
-    event. CogneeApiError subclasses carry their own; anything else is the 409
-    the route's catch-all uses.
+    event. CogneeApiError subclasses carry their own status and caller-facing
+    message; anything else, a plain ValueError included, is the route's generic
+    409, and its text stays in the server log (SDK-463).
     """
     status = getattr(error, "status_code", None)
     if isinstance(error, CogneeApiError) and isinstance(status, int):
         return {"message": str(getattr(error, "message", None) or error), "status": status}
-    if isinstance(error, ValueError):
-        return {"message": str(error), "status": 422}
     return {"message": "An error occurred during recall.", "status": 409}
 
 

@@ -59,8 +59,8 @@ async def assert_documents_sealed_and_readable(dataset_name: str, expected_texts
 
 async def main():
     # Disable session-turn gating (auto_feedback). This script issues several searches against the
-    # same session; with gating on, the turn analysis can intercept a follow-up search with a
-    # clarifying acknowledgement instead of an answer. That layer has dedicated coverage
+    # same session; with gating on, the turn analysis can rewrite a follow-up search's query
+    # before retrieval. That layer has dedicated coverage
     # (e.g. test_session_context_turn_flow.py); here we assert direct retrieval results.
     os.environ["AUTO_FEEDBACK"] = "False"
 

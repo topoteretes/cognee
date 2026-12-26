@@ -1,6 +1,12 @@
 import re
 
-from cognee.exceptions.exceptions import CogneeConfigurationError, CogneeValidationError
+from fastapi import status
+
+from cognee.exceptions.exceptions import (
+    CogneeConfigurationError,
+    CogneeSystemError,
+    CogneeValidationError,
+)
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger()
@@ -262,6 +268,36 @@ class LLMQuotaExceededError(CogneeValidationError):
         super().__init__(message=message, name="LLMQuotaExceededError")
 
 
+class LLMEmptyResponseError(CogneeSystemError):
+    """Raised when a structured-output call comes back with no content to parse.
+
+    Typically the model spent its whole output on hidden reasoning and wrote no
+    answer. Retryable: the next call can answer.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        finish_reason: str | None = None,
+        completion_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+    ) -> None:
+        super().__init__(
+            message=(
+                f"LLM model {model} returned an empty reply (finish_reason={finish_reason}, "
+                f"completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens})."
+            ),
+            name="LLMEmptyResponseError",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            # Raised once per attempt; the adapter logs each retry as a warning.
+            log=False,
+            remediation=(
+                "If the reasoning tokens used up the output, lower the reasoning effort "
+                "or raise LLM_MAX_COMPLETION_TOKENS."
+            ),
+        )
+
+
 class ProviderNotDeducibleError(CogneeValidationError):
     """
     Raised when ``llm_provider`` is not set and cannot be inferred from the
@@ -375,5 +411,44 @@ class InstructorNotInstalledError(CogneeConfigurationError):
             remediation=(
                 'Install cognee with the instructor extra: pip install "cognee[instructor]", '
                 "or use the default STRUCTURED_OUTPUT_FRAMEWORK=litellm_native."
+            ),
+        )
+
+
+class GraphExtractionReasoningEffortError(CogneeConfigurationError):
+    """``GRAPH_EXTRACTION_REASONING_EFFORT`` holds a value the extraction model does not accept.
+
+    Raised by ``extract_content_graph`` when litellm refuses to send the configured
+    ``reasoning_effort`` to the model, before any request is made.
+    """
+
+    def __init__(self, reasoning_effort: str, model: str) -> None:
+        super().__init__(
+            f"GRAPH_EXTRACTION_REASONING_EFFORT={reasoning_effort!r} was rejected: {model} does "
+            f"not accept reasoning_effort={reasoning_effort!r}, so graph extraction cannot run.",
+            "GraphExtractionReasoningEffortError",
+            remediation=(
+                "Unset GRAPH_EXTRACTION_REASONING_EFFORT, set a value this model accepts, or "
+                "point LLM_EXTRACTION_MODEL at a model that accepts it."
+            ),
+        )
+
+
+class GraphExtractionReasoningEffortBamlError(CogneeConfigurationError):
+    """``GRAPH_EXTRACTION_REASONING_EFFORT`` is set under the ``baml`` structured-output framework.
+
+    Raised by ``extract_content_graph`` before the call: the BAML framework takes no
+    per-call arguments, so the setting could not be applied.
+    """
+
+    def __init__(self, reasoning_effort: str) -> None:
+        super().__init__(
+            f"GRAPH_EXTRACTION_REASONING_EFFORT={reasoning_effort!r} cannot be applied with "
+            'STRUCTURED_OUTPUT_FRAMEWORK="baml", which takes no per-call arguments, so graph '
+            "extraction cannot run.",
+            "GraphExtractionReasoningEffortBamlError",
+            remediation=(
+                "Unset GRAPH_EXTRACTION_REASONING_EFFORT, or use the default "
+                "STRUCTURED_OUTPUT_FRAMEWORK=litellm_native."
             ),
         )
