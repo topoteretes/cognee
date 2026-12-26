@@ -94,14 +94,19 @@ def build_id_remap_reverse(edges: list) -> dict:
     return {str(_frozen_model_id(text)): str(_frozen_bare_id(text)) for text in _edge_texts(edges)}
 
 
-def _is_hybrid_backend() -> bool:
+def _is_hybrid_backend(context: MigrationContext | None = None) -> bool:
     """Same refusal as the entity migration: on hybrid graph+vector backends
     the "points" are graph nodes — these steps would corrupt them."""
     from cognee.infrastructure.databases.graph.config import get_graph_context_config
-    from cognee.infrastructure.databases.unified.get_unified_engine import _is_hybrid_provider
+    from cognee.infrastructure.databases.unified.get_unified_engine import is_hybrid_backend
     from cognee.infrastructure.databases.vector.config import get_vectordb_context_config
 
-    return _is_hybrid_provider(get_graph_context_config(), get_vectordb_context_config())
+    return is_hybrid_backend(
+        get_graph_context_config(),
+        get_vectordb_context_config(),
+        graph_engine=getattr(context, "graph_engine", None),
+        vector_engine=getattr(context, "vector_engine", None),
+    )
 
 
 async def _apply_map(context: MigrationContext, id_map: dict, text_by_old: dict) -> None:
@@ -150,7 +155,7 @@ async def _apply_map(context: MigrationContext, id_map: dict, text_by_old: dict)
 
 async def migrate(context: MigrationContext) -> None:
     """Move EdgeType points from bare to model-namespaced ids."""
-    if _is_hybrid_backend():
+    if _is_hybrid_backend(context):
         logger.warning(
             "EdgeType id migration skipped: hybrid graph+vector backend stores points "
             "as graph nodes; this migration does not support it."
@@ -169,7 +174,7 @@ async def migrate(context: MigrationContext) -> None:
 
 async def downgrade(context: MigrationContext) -> None:
     """Move EdgeType points back to the bare released ids."""
-    if _is_hybrid_backend():
+    if _is_hybrid_backend(context):
         logger.warning("EdgeType id downgrade skipped: hybrid backend (see migrate()).")
         return
 
