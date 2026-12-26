@@ -44,7 +44,8 @@ def _endpoint(request) -> str:
     scope = getattr(request, "scope", None)
     if isinstance(scope, dict) and scope.get("path") is not None:
         root_path = scope.get("root_path") or ""
-        path = f"{root_path.rstrip('/')}/{scope['path'].lstrip('/')}"
+        scope_path = scope["path"]
+        path = f"{root_path.rstrip('/')}/{scope_path.lstrip('/')}" if scope_path else ""
     else:
         path = getattr(getattr(request, "url", None), "path", None)
     if not path:

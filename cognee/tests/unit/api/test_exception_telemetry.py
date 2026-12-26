@@ -205,6 +205,16 @@ def test_unix_socket_path_in_request_url_is_not_reported():
     assert _endpoint(request) == "GET /gateway/api/v1/datasets/{dataset_id}/graph"
 
 
+def test_empty_scope_path_is_reported_as_unmatched_route():
+    from cognee.api.exception_telemetry import _endpoint
+
+    request = _fake_request("GET", "/api/v1/should-not-be-used")
+    request.scope["root_path"] = "/gateway"
+    request.scope["path"] = ""
+
+    assert _endpoint(request) == "GET unmatched"
+
+
 def _fake_request(method: str, path: str, path_params: dict | None = None):
     from unittest.mock import MagicMock
 
