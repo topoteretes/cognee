@@ -700,12 +700,6 @@ async def _sync_document_source(
         for table, table_keys in keys.items()
     }
     carried = await carried_documents(staged, dataset_id, source_tag)
-    released = {
-        (table, key)
-        for table, key in carried
-        if write_disposition == "replace" or (keys[table] is not None and key in keys[table])
-    }
-    still_carried = carried - released
     rows = await read_staged_documents(staged, to_read, primary_key)
     # Dataset-scoped ids with the pre-scoping adoption probe: rows are
     # dataset-scoped with id as primary key, so a dataset-free
@@ -723,6 +717,15 @@ async def _sync_document_source(
         (item.system_metadata["table_name"], item.system_metadata.get("external_id"))
         for item in items
     }
+    # Staged again, by key or read with a whole table, or of a replaced table.
+    released = {
+        (table, key)
+        for table, key in carried
+        if write_disposition == "replace"
+        or (table, key) in read_keys
+        or (keys[table] is not None and key in keys[table])
+    }
+    still_carried = carried - released
     stale_ids = {
         data_id
         for (table, key), data_ids in stored.items()

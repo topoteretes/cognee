@@ -782,6 +782,31 @@ async def test_a_carried_document_staged_again_is_tracked_as_usual(sync):
 
 
 @pytest.mark.asyncio
+async def test_a_carried_document_read_in_a_whole_table_is_tracked_as_usual(sync):
+    """A table read whole (here: a stored document without an id) has no staged keys to
+    match, but a carried document whose row was read again was staged all the same: its
+    edit replaces it rather than standing next to it until a replace load."""
+    await sync([_row(key) for key in "abc"])
+    before = await sync.stored()
+    _start_staging_over(sync.root)
+    await _carry(sync.root, "abc")
+    legacy = SimpleNamespace(
+        data_id=uuid4(),
+        label="legacy",
+        system_metadata={"source": "notes", "title": "legacy", "table_name": "docs"},
+    )
+    await _commit(sync.engine, [legacy])
+
+    edited = await sync([_row("a", "v2")])
+
+    assert edited.forgotten == {before["a"], legacy.data_id}
+    assert _carried(sync.root) == ["b", "c"]
+    after = await sync.stored()
+    assert sorted(after) == ["a", "b", "c"]
+    assert after["a"] != before["a"]
+
+
+@pytest.mark.asyncio
 async def test_a_replace_load_stops_carrying_its_table(sync):
     """A replace load stages the whole table: what it does not stage is gone at the source."""
     dlt = pytest.importorskip("dlt")
