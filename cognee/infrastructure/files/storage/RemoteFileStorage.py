@@ -60,7 +60,7 @@ class RemoteFileStorage(Storage, Generic[FileSystemT]):
         root = posixpath.normpath(self._root()).rstrip("/")
         if not file_path:
             return root
-        if file_path.startswith("/") or file_path.startswith("\\"):
+        if file_path.startswith(("/", "\\")):
             raise ValueError("File path is outside the configured storage root.")
         candidate = posixpath.normpath(posixpath.join(root, file_path.replace("\\", "/")))
         if candidate == root or candidate.startswith(root + "/"):
