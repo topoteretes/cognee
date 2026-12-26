@@ -1,7 +1,14 @@
+---
+status: Implemented
+priority: High
+sprint: Q4-2026
+assignee: John Castano
+---
+
 # Evidence checklist: FR-0035 and FR-0036
 
-Collects the evidence for [FR-0035](feature-request/FR-0035-documents-only-pin-and-secrets-in-documents.md)
-and [FR-0036](feature-request/FR-0036-ladybug-checkpoint-failure-during-cognify.md) on the default
+Collects the evidence for [FR-0035](FR-0035-documents-only-pin-and-secrets-in-documents.md)
+and [FR-0036](FR-0036-ladybug-checkpoint-failure-during-cognify.md) on the default
 `team` stack, with its new Docker volume databases. Run the phases in order, from the repository
 root, in one `zsh` or `bash` shell.
 
@@ -10,14 +17,18 @@ root, in one `zsh` or `bash` shell.
 | Fact | Effect on this run |
 | --- | --- |
 | `cognee-team_data` and `cognee-team_system` volumes exist; the database holds 0 datasets | Seeding starts from empty. No `reset` is needed |
-| The running image predates fix `5ecee5401` (`local_folder/options.py` differs from the checkout) | Rebuild first (Phase 1) |
+| `cognee-team:dev` (`sha256:2fb547ccc84b`, built 2026-12-25 19:49 UTC) holds the current code: all 1,848 tracked Python files under `cognee/` outside `cognee/tests/` match `a624fc7f3` | Step 1.2 is done |
+| `cognee-team` was recreated on that image on 2026-12-25 at 22:21 UTC, over the same volumes, from the main clone | Step 1.3 is done |
+| The clone moved from `~/Documents/GIT-HOME/ProjectMeta` to `~/GIT-HOME/ProjectMeta`; the old folder no longer exists | `up` refuses the old third `--source`. Steps 1.3 and 8.2 use the new one; `/sources/3/OPENSRC/cognee` stays the same |
+| `up` refuses to start `team` from a git worktree | Run the live phases from the main clone, `~/GIT-HOME/ProjectMeta/repos/OPENSRC/cognee` |
 | `cognee_team.py check` exits 0; gitleaks is 8.30.1 | Baseline is good |
-| `~/.cognee/team/gitleaks.ignore` already reviews FR-0004 line 247 and FR-0024 line 255 | The preview block that FR-0036 mentions should not recur |
+| `~/.cognee/team/gitleaks.ignore` reviews FR-0004 line 247 and FR-0024 line 255 under the old clone path only; gitleaks still reports both in the moved clone, and nothing else in its documents | Reviewed again under the new path on 2026-12-25, before the first preview, so neither preview was `blocked` |
 | `.venv` still pointed at an old checkout path; rebuilt with `uv sync --dev --frozen` | Reload the VS Code window so editor tools use the new environment |
-| `cognee-fr0036-verify` still runs, unhealthy | It shares Docker's memory. Stop it before the long run |
+| `cognee-fr0036-verify` was stopped (exit code 137), and removed on 2026-12-25 with the other FR-0035 and FR-0036 test images and volumes | Step 1.1 is done |
 
-**Open criteria:** FR-0035 preview counts (Phase 5) and FR-0036 full source run (Phase 6). Everything
-else is checked already; the steps below re-confirm it on the new image and databases.
+**Open criteria:** none. On 2026-12-25 the FR-0036 full source run (Phase 6) and the FR-0035 preview
+counts (Phases 5 and 7) passed. The 4 audit findings (8.2) were accepted the same day. The
+snapshot is deleted (8.3) and the audit report is kept.
 
 **Rules for the whole run**
 
@@ -29,14 +40,14 @@ else is checked already; the steps below re-confirm it on the new image and data
 
 ## Phase 0: Set up
 
-- [ ] **0.1** Create the evidence folder and record the code revision.
+- [x] **0.1** Create the evidence folder and record the code revision.
 
   ```bash
   export EV="$HOME/cognee-audit/fr0035-fr0036"; mkdir -p "$EV"; chmod 700 "$HOME/cognee-audit" "$EV"
   { date -u; git rev-parse --abbrev-ref HEAD; git rev-parse HEAD; git status --porcelain; } | tee "$EV/00-revision.txt"
   ```
 
-- [ ] **0.2** Define two helpers. `capi` calls the API with the key from the keyring without printing
+- [x] **0.2** Define two helpers. `capi` calls the API with the key from the keyring without printing
   it. `export_files` saves every file row of a preview or apply run.
 
   ```bash
@@ -74,19 +85,19 @@ else is checked already; the steps below re-confirm it on the new image and data
 
 ## Phase 1: Rebuild on the current code
 
-- [ ] **1.1** Stop the leftover verification container.
+- [x] **1.1** Stop the leftover verification container.
 
   ```bash
   docker stop cognee-fr0036-verify
   ```
 
-- [ ] **1.2** Build the image.
+- [x] **1.2** Build the image.
 
   ```bash
   docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev . 2>&1 | tee "$EV/11-build.txt"
   ```
 
-- [ ] **1.3** Recreate the containers over the same volumes. All three `--source` folders are needed.
+- [x] **1.3** Recreate the containers over the same volumes. All three `--source` folders are needed.
 
   ```bash
   COGNIFY_PROCESSING_MODE=sequential \
@@ -96,10 +107,10 @@ else is checked already; the steps below re-confirm it on the new image and data
     --image cognee-team:dev --timeout-seconds 600 \
     --source "$HOME/Documents/Documents/docs-and-guides" \
     --source "$HOME/GIT-HOME" \
-    --source "$HOME/Documents/GIT-HOME/ProjectMeta/repos"
+    --source "$HOME/GIT-HOME/ProjectMeta/repos"
   ```
 
-- [ ] **1.4** Prove the image holds the current code. The two hashes must match.
+- [x] **1.4** Prove the image holds the current code. The two hashes must match.
 
   ```bash
   f=cognee/modules/integrations/local_folder/options.py
@@ -109,7 +120,7 @@ else is checked already; the steps below re-confirm it on the new image and data
 
 ## Phase 2: Deployment policy
 
-- [ ] **2.1** Check passes and the pins are set. *(FR-0035: team compose pin)*
+- [x] **2.1** Check passes and the pins are set. *(FR-0035: team compose pin)*
 
   ```bash
   { uv run --with keyring distributed/deploy/team/cognee_team.py check; echo "check exit=$?"
@@ -120,7 +131,7 @@ else is checked already; the steps below re-confirm it on the new image and data
 
   Expect `check exit=0`, `healthy`, `COGNEE_DOCUMENTS_ONLY=true`, `COGNEE_INGEST_PREFLIGHT=gitleaks`.
 
-- [ ] **2.2** The environment cannot override the pin. *(FR-0035: team compose pin)*
+- [x] **2.2** The environment cannot override the pin. *(FR-0035: team compose pin)*
 
   ```bash
   COGNEE_DOCUMENTS_ONLY=false COGNEE_INSTANCE=cognee-team docker compose \
@@ -130,7 +141,7 @@ else is checked already; the steps below re-confirm it on the new image and data
 
   Expect `"true"`.
 
-- [ ] **2.3** Startup refuses to run unscanned. *(FR-0035: fail-closed startup)*
+- [x] **2.3** Startup refuses to run unscanned. *(FR-0035: fail-closed startup)*
 
   ```bash
   docker run --rm --network none -e COGNEE_DOCUMENTS_ONLY=true -e COGNEE_INGEST_PREFLIGHT= \
@@ -141,7 +152,7 @@ else is checked already; the steps below re-confirm it on the new image and data
 
   Expect `RuntimeError: ... refusing to start unscanned`.
 
-- [ ] **2.4** Databases are on volumes, not host folders. *(FR-0036: storage)*
+- [x] **2.4** Databases are on volumes, not host folders. *(FR-0036: storage)*
 
   ```bash
   { docker inspect cognee-team --format '{{range .Mounts}}{{.Type}} {{.Name}} {{.Destination}}{{println}}{{end}}'
@@ -154,7 +165,7 @@ else is checked already; the steps below re-confirm it on the new image and data
 
 *(FR-0035: `add`, `update`, plain text and code-graph refusals)*
 
-- [ ] **3.1** A `.py` upload is refused and creates no dataset.
+- [x] **3.1** A `.py` upload is refused and creates no dataset.
 
   ```bash
   printf 'print("probe")\n' > "$EV/probe.py"
@@ -164,7 +175,7 @@ else is checked already; the steps below re-confirm it on the new image and data
 
   Expect `HTTP 400`, and no `pin-probe-code` in the list.
 
-- [ ] **3.2** Plain dotted text is accepted.
+- [x] **3.2** Plain dotted text is accepted.
 
   ```bash
   capi POST /add "datasetName=pin-probe-text" "raw_data=Version 1.2 shipped" 2>&1 | tee "$EV/32-add-text.txt"
@@ -172,7 +183,7 @@ else is checked already; the steps below re-confirm it on the new image and data
 
   Expect `HTTP 200`.
 
-- [ ] **3.3** A `.py` replacement through `update` is refused.
+- [x] **3.3** A `.py` replacement through `update` is refused.
 
   ```bash
   TDS=$(capi GET /datasets | jq -r '.[] | select(.name=="pin-probe-text") | .id')
@@ -182,10 +193,10 @@ else is checked already; the steps below re-confirm it on the new image and data
 
   Expect `HTTP 400`.
 
-- [ ] **3.4** Code-graph ingestion is refused. This one is proven by unit test (Phase 9.1:
+- [x] **3.4** Code-graph ingestion is refused. This one is proven by unit test (Phase 9.1:
   `test_documents_pin_refuses_codegraph_repositories`).
 
-- [ ] **3.5** Remove the probe dataset.
+- [x] **3.5** Remove the probe dataset.
 
   ```bash
   capi DELETE "/datasets/$TDS" 2>&1 | tee "$EV/35-delete-probe.txt"
@@ -195,7 +206,7 @@ else is checked already; the steps below re-confirm it on the new image and data
 
 Run this before the long run, because it restarts the container.
 
-- [ ] **4.1** Cognify one large Markdown document. *(FR-0036: one-document case)*
+- [x] **4.1** Cognify one large Markdown document. *(FR-0036: one-document case)*
 
   ```bash
   capi POST /add "datasetName=fr0036-smoke" \
@@ -209,8 +220,9 @@ Run this before the long run, because it restarts the container.
   ```
 
   Expect `HTTP 200` and `pending: 0` for both pipelines.
+  2026-12-25: 1 of 1 completed in both pipelines, about 70 seconds.
 
-- [ ] **4.2** The graph survives a restart. *(FR-0036: restart)*
+- [x] **4.2** The graph survives a restart. *(FR-0036: restart)*
 
   ```bash
   capi GET "/datasets/graph-summary" > "$EV/42-graph-before.json"
@@ -220,15 +232,25 @@ Run this before the long run, because it restarts the container.
   diff <(jq -S . "$EV/42-graph-before.json") <(jq -S . "$EV/42-graph-after.json") && echo same
   capi POST /search "json={\"search_type\":\"CHUNKS\",\"query\":\"gitleaks review\",\"dataset_ids\":[\"$SDS\"]}" \
     > "$EV/42-search.json"
+  capi GET "/datasets/$SDS/graph" | jq -c '{nodes:(.nodes|length),edges:(.edges|length)}' \
+    | tee "$EV/42-graph-live-after.json"
+  docker restart cognee-team-frontend
   ```
 
-  Expect `same` (or differences only in timestamps) and a non-empty search result.
+  Expect `same` (or differences only in timestamps) and a non-empty search result. The summary is a
+  stored row, so the last count, which reads the graph itself, must match it. The UI container shares
+  the API's network and needs its own restart.
+  2026-12-25: 411 nodes and 948 edges in both summaries and in the graph read after the restart; the
+  search returned 15 chunks.
 
-- [ ] **4.3** The dataset deletes with HTTP 200. *(FR-0036: delete after restart)*
+- [x] **4.3** The dataset deletes with HTTP 200. *(FR-0036: delete after restart)*
 
   ```bash
   capi DELETE "/datasets/$SDS" 2>&1 | tee "$EV/43-delete.txt"
   ```
+
+  2026-12-25: HTTP 200; the dataset and its three graph and vector files are gone. The container log had
+  no checkpoint, panic or `SIGBUS` line from step 1.3 to here.
 
 ## Phase 5: Seed the datasets and preview
 
@@ -236,14 +258,14 @@ Two datasets carry over from the old databases: `docs-and-guides` (one PDF) and
 `git-repository-prose` (this repository's documents). The `fr0036-*` diagnostic datasets and the
 empty `main_dataset` are not reseeded.
 
-- [ ] **5.1** Seed `docs-and-guides`.
+- [x] **5.1** Seed `docs-and-guides`.
 
   ```bash
   uv run --with keyring scripts/cognee_ingest.py /sources/1 --dataset docs-and-guides \
     --cogneeignore default 2>&1 | tee "$EV/51-docs.txt"
   ```
 
-- [ ] **5.2** Create `git-repository-prose` and bind this repository to it, documents only.
+- [x] **5.2** Create `git-repository-prose` and bind this repository to it, documents only.
 
   ```bash
   DS=$(capi POST /datasets 'json={"name":"git-repository-prose"}' | jq -r .id)
@@ -252,7 +274,7 @@ empty `main_dataset` are not reseeded.
   SRC=$(jq -r .id "$EV/52-source.json"); echo "DS=$DS SRC=$SRC" | tee "$EV/52-ids.txt"
   ```
 
-- [ ] **5.3** Preview with the source setting off, to show the pin alone keeps code out.
+- [x] **5.3** Preview with the source setting off, to show the pin alone keeps code out.
   *(FR-0035: repository-root preview)* **Do not apply this preview.**
 
   ```bash
@@ -267,8 +289,10 @@ empty `main_dataset` are not reseeded.
 
   Repeat `sync status` until the state is `done` or `blocked` before the `RUN=` line. Expect `done`
   and code files as `skipped` / `non-document`.
+  2026-12-25: `done`, 0 findings, 471 new (documents only: md, txt, pdf, html, csv and Office files),
+  5,463 `non-document`, 1 `global-cogneeignore`.
 
-- [ ] **5.4** Set documents only again and preview. *(FR-0035: preview counts, open)*
+- [x] **5.4** Set documents only again and preview. *(FR-0035: preview counts, open)*
 
   ```bash
   uv run --with keyring scripts/cognee_ingest.py source edit "$SRC" --documents-only --exclude ".claude/"
@@ -283,31 +307,33 @@ empty `main_dataset` are not reseeded.
 
   Expect `done`; only `md`, `mdx`, `html`; every row `new`. On 2026-12-25 there were 237 new files;
   documents added since (including this checklist) raise the number. Record the actual total.
+  2026-12-25, new image: `done`, 0 findings, 239 new (236 `md`, 1 `mdx`, 2 `html`) and nothing else
+  ingestible.
 
-- [ ] **5.5** Only if the preview is `blocked`: save `error_message` as evidence that it names the
+- [x] **5.5** When a preview in 5.3 or 5.4 is `blocked`: save `error_message` as evidence that it names the
   rule, file and line *(FR-0035: blocked-run messages)*. Review each finding as in the
-  [runbook](../docs/guides-this-custom-fork/cognee-team-local-deployment.md#review-a-gitleaks-finding),
-  then repeat 5.4. If it is not blocked, the unit tests in Phase 9.1 cover this criterion.
+  [runbook](../../docs/guides-this-custom-fork/cognee-team-local-deployment.md#review-a-gitleaks-finding),
+  then repeat the blocked step. If neither is blocked, the unit tests in Phase 9.1 cover this criterion.
 
-## Phase 6: Apply the full source (several hours)
+## Phase 6: Apply the full source (about 35 minutes)
 
 *(FR-0036: full source run, open)*
 
-- [ ] **6.1** Keep the Mac awake and capture the container log from the start.
+- [x] **6.1** Keep the Mac awake and capture the container log from the start.
 
   ```bash
   caffeinate -dims & CAFF=$!
   docker logs -f --since 1m cognee-team > "$EV/61-container.log" 2>&1 & LOGS=$!
   ```
 
-- [ ] **6.2** Apply.
+- [x] **6.2** Apply.
 
   ```bash
   date -u | tee "$EV/62-start.txt"
   uv run --with keyring scripts/cognee_ingest.py sync run "$SRC" | tee "$EV/62-apply.json"
   ```
 
-- [ ] **6.3** Watch progress. Stop the loop with `Ctrl-C` when `pending` is 0.
+- [x] **6.3** Watch progress. Stop the loop with `Ctrl-C` when `pending` is 0.
 
   ```bash
   while :; do
@@ -317,7 +343,7 @@ empty `main_dataset` are not reseeded.
   done | tee -a "$EV/63-progress.log"
   ```
 
-- [ ] **6.4** Record the result.
+- [x] **6.4** Record the result.
 
   ```bash
   RUN=$(capi GET "/integrations/local_folder/sources/$SRC" | jq -r .last_run.id)
@@ -332,14 +358,23 @@ empty `main_dataset` are not reseeded.
   ```
 
   Pass: `completed` equals `total`, `pending=0`, `matching lines: 0`, `OOMKilled=false`.
+  2026-12-25: passed. 239 of 239 in both pipelines, 34 min 27 s, `matching lines: 0`,
+  `OOMKilled=false`, no restart.
 
 ## Phase 7: Show a "changed" preview
 
 *(FR-0035: preview counts, "changed" set)*
 
-- [ ] **7.1** Edit one document (ticking the boxes in this file is enough), then preview.
+- [x] **7.1** Edit one document **in the main clone**, then preview. The source indexes
+  `/sources/3/OPENSRC/cognee`, which is the main clone, so an edit in a worktree does not show up.
+  Ticking a box in the main clone's copy of this file is enough.
+
+  In a new terminal, run the setup block that defines `EV`, `capi` and `export_files` again, then
+  reload the ids. With `SRC` empty, `sync preview` fails with "Ingestion path must be under
+  /sources/1, /sources/2, or /sources/3."
 
   ```bash
+  SRC=$(sed 's/.*SRC=//' "$EV/52-ids.txt"); echo "SRC=$SRC"
   uv run --with keyring scripts/cognee_ingest.py sync preview "$SRC"
   uv run --with keyring scripts/cognee_ingest.py sync status "$SRC"
   RUN=$(capi GET "/integrations/local_folder/sources/$SRC" | jq -r .last_run.id)
@@ -349,19 +384,23 @@ empty `main_dataset` are not reseeded.
   ```
 
   Expect the edited file as `changed` and no code file anywhere.
+  2026-12-25: passed. 1 changed (this file), 238 unchanged, 0 new, 0 missing, no code file.
 
-- [ ] **7.2** Apply, and confirm `pending` returns to 0.
+- [x] **7.2** Apply, and confirm `pending` returns to 0.
 
   ```bash
   uv run --with keyring scripts/cognee_ingest.py sync run "$SRC"
   ```
+
+  2026-12-25: passed in about 35 seconds. 1 updated, 239 of 239 in both pipelines, `pending=0`, no
+  failure line, no restart.
 
 ## Phase 8: Legacy audit
 
 *(FR-0035: read-only audit)* The new databases live in a volume, so audit a copy. Run while no
 ingest is active.
 
-- [ ] **8.1** Copy the relational database and stored documents out.
+- [x] **8.1** Copy the relational database and stored documents out.
 
   ```bash
   SNAP="$EV/snapshot"; mkdir -p "$SNAP/system/databases"; chmod 700 "$SNAP"
@@ -371,13 +410,13 @@ ingest is active.
   done
   ```
 
-- [ ] **8.2** Run the audit.
+- [x] **8.2** Run the audit.
 
   ```bash
   uv run python scripts/audit_legacy_document_leaks.py \
     --db "$SNAP/system/databases/cognee_db" --storage-root "$SNAP" \
     --slot 1="$HOME/Documents/Documents/docs-and-guides" --slot 2="$HOME/GIT-HOME" \
-    --slot 3="$HOME/Documents/GIT-HOME/ProjectMeta/repos" \
+    --slot 3="$HOME/GIT-HOME/ProjectMeta/repos" \
     --reviewed ~/.cognee/team/gitleaks.ignore --report "$EV/82-audit.json"
   echo "exit=$?" | tee "$EV/82-exit.txt"
   ```
@@ -385,7 +424,16 @@ ingest is active.
   Exit 0: all reviewed. Exit 1: record a decision for each finding. The stored copies of the two
   reviewed fixtures have new paths, so expect them to show as unreviewed.
 
-- [ ] **8.3** Delete the copy; it holds document content. Keep the report.
+  2026-12-25: exit 1. 477 files scanned, 0 unscannable, 4 unreviewed findings. They are the two
+  reviewed fixtures, each in the stored original and the stored text copy. All four files are
+  byte-identical to the reviewed work orders in the main clone.
+
+  | Finding | Copies | Decision |
+  | --- | --- | --- |
+  | FR-0004 line 247, `generic-api-key` | original, text copy | Accepted 2026-12-25, John Castano: reviewed test fixture |
+  | FR-0024 line 255, `private-key` | original, text copy | Accepted 2026-12-25, John Castano: reviewed test fixture |
+
+- [x] **8.3** Delete the copy; it holds document content. Keep the report.
 
   ```bash
   rm -rf "$EV/snapshot"
@@ -393,7 +441,8 @@ ingest is active.
 
 ## Phase 9: Tests and write-up
 
-- [ ] **9.1** Run the suites. *(Both FRs: existing tests pass)*
+- [x] **9.1** Run the suites. *(Both FRs: existing tests pass)*
+  2026-12-25, `a624fc7f3`, macOS, Python 3.14.11: 1,238 passed, 2 skipped.
 
   ```bash
   uv sync --dev
@@ -411,18 +460,21 @@ ingest is active.
   which failed. None is in the local-folder, ingestion or deployment suites on this Mac, but that CI
   run also lists local-folder failures, so do not report CI as green.
 
-- [ ] **9.2** Link the `Architecture (enola)` CI report of the pull request. *(FR-0035)*
+- [x] **9.2** Link the `Architecture (enola)` CI report of the pull request. *(FR-0035)*
+  Pull requests [#5](https://github.com/gh-jcastano/cognee/actions/runs/51833632933/job/160247939929) and
+  [#6](https://github.com/gh-jcastano/cognee/actions/runs/51854046955/job/160313376530) both read
+  `PASS — no structural regression`, `law: 4 rules · no breaches`.
 
-- [ ] **9.3** Carried over, not repeated here: the failing reproducer on the unfixed image, the
+- [x] **9.3** Carried over, not repeated here: the failing reproducer on the unfixed image, the
   three-new-datasets run, the corrupt-store deletes and the two-stacks check. Their dated evidence is
   in FR-0036. Repeating the reproducer needs a host-folder stack, which `up` no longer creates.
 
-- [ ] **9.4** Update the FRs.
-  - FR-0036: tick the full source run with the date, total, duration and `64-*` results; set
+- [x] **9.4** Update the FRs.
+  - FR-0036: done on 2026-12-25: tick the full source run with the date, total, duration and `64-*` results; set
     `status`, `completed_on`, `completion_evidence`.
-  - FR-0035: amend the preview-count criterion, because the old 1,380 figure and "changed" set cannot
-    be reproduced. Proposed text: *"With the pin on and `documents_only=true`, the first preview of a
+  - FR-0035: done on 2026-12-25: tick the preview-count criterion with the results of 5.4 and 7.1. Its text was amended on
+    2026-12-25, because the old 1,380 figure and "changed" set cannot be reproduced: *"With the pin on and `documents_only=true`, the first preview of a
     new dataset lists only md/mdx/html as new; after Apply and an edit to one document, the next
     preview lists it as changed; no code or configuration file is in any ingestible class."*
-  - FR-0035: fix the note saying `5ecee5401` is not in `main` or a built image. It merged in pull
-    request #5, and step 1.4 shows it in the image.
+  - FR-0035: done on 2026-12-25: the note about `5ecee5401` now says that it is in `main` and in the
+    built image.

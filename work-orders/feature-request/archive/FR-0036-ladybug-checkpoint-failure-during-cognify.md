@@ -3,25 +3,25 @@ name: FR-0036-ladybug-checkpoint-failure-during-cognify
 primary: distributed/deploy/team/cognee_team.py
 tests: cognee/tests/unit/deploy/test_cognee_team_checks.py, cognee/tests/unit/deploy/test_team_deployment.py, cognee/tests/integration/datasets/test_delete_corrupt_graph_dataset.py, cognee/tests/integration/infrastructure/graph/test_ladybug_multibatch_checkpoint.py
 skills: systematic-debugging
-status: in-progress
-priority:
-sprint:
-assignee:
-completed_on:
-completion_evidence:
+status: Implemented
+priority: High
+sprint: Q4-2026
+assignee: John Castano
+completed_on: 2026-12-25
+completion_evidence: "All 10 acceptance criteria met. 2026-12-25, team stack on Docker volumes, image sha256:2fb547ccc84b: the full source run completed 239 of 239 documents in both pipelines in 34 min 27 s, pending 0, with no checkpoint, panic, SIGBUS or short-read line and no out-of-memory kill."
 workstream_action_item_ref:
 ---
 
 # Feature Request: Fix the Ladybug checkpoint failure that stops cognify and corrupts the dataset graph
 
 **ID:** FR-0036
-**Status:** Implemented; the 235-document run is open
-**Priority:**
+**Status:** Implemented
+**Priority:** High
 **Raised by:** John Castano
 **Date:** 2026-12-23
 **Target milestone:**
-**Sprint:**
-**Assignee:**
+**Sprint:** Q4-December-2026
+**Assignee:** John Castano
 
 ---
 
@@ -165,7 +165,7 @@ lock and generic I/O errors still propagate.
 ## Acceptance Criteria
 
 Re-checked on 2026-12-25 against `main` at `e22bd82ac`. Earlier live evidence keeps its date.
-**One criterion is open** (the 235-document run).
+The last open criterion, the full source run, was met the same day on `a624fc7f3`.
 
 - [x] A reproducer fails on the unfixed deployment with the `.lbug.shadow` checkpoint error, using only
       synthetic content.
@@ -191,12 +191,16 @@ Re-checked on 2026-12-25 against `main` at `e22bd82ac`. Earlier live evidence ke
       `indexing_pipeline` and `cognify_pipeline`.
       **Evidence:** 2026-12-24, the third of those datasets also held a copy of the runbook (109,081 bytes);
       both pipelines reported 2 of 2 documents completed.
-- [ ] The 235-document source `/sources/3/OPENSRC/cognee` reaches `completed=235`, `pending=0`, with no
-      `Checkpoint failed`, `panic state` or `SIGBUS` line in the container log.
-      **Open: not run.** It needs several hours. Two things changed since it was written. A prose-only
-      preview of that source now lists 237 files, not 235 (2026-12-25, `.claude/` excluded). And the
-      preview is blocked by two secret-scan findings, both false positives in archived work orders
-      (FR-0004 line 247, FR-0024 line 255), which need a reviewed fingerprint before Apply.
+- [x] Every document of the source `/sources/3/OPENSRC/cognee` completes (`pending=0`), with no
+      `Checkpoint failed`, `panic state` or `SIGBUS` line in the container log. (Amended: the criterion
+      asked for 235 documents, the count on 2026-12-23. The source has grown to 239.)
+      **Evidence:** 2026-12-25, `team` stack, image `sha256:2fb547ccc84b` (code of `a624fc7f3`), macOS,
+      sequential processing, 16 chunks per batch, 4 GiB buffer pool, `documents_only=true`, `.claude/`
+      excluded. Run `3a50fdc1-5dd7-4d65-aca8-063b9be74a06` ended `done` after 34 min 27 s
+      (22:37:33 to 23:12:01 UTC). `indexing_pipeline` and `cognify_pipeline` both reported 239 of 239,
+      `pending=0`. The log had no such line and no `numBytesRead: 0`; `OOMKilled=false`, no container
+      restart. The graph has 14,985 nodes and 44,000 edges. The two secret-scan findings that blocked an
+      earlier preview were reviewed by the owner first.
 - [x] After a container restart, a completed dataset is still readable and can be deleted with HTTP 200.
       **Evidence:** 2026-12-24, node and edge counts were the same before and after `docker restart`
       (154/1,158, 146/1,146 and 640/2,498), and a `CHUNKS` search on each dataset returned results.
@@ -341,7 +345,7 @@ The Ladybug adapter and `cognee_db_workers/kuzu_worker.py` are unchanged.
 | What in the full pipeline triggers the short read on virtiofs? | Open. Not needed for the fix; a report to Docker needs a smaller reproducer |
 | Is the `SIGBUS` related? | Open. It was seen once, on the host folder |
 | Should a delete also continue after `Unsupported source ref key format`? | Open. The first store failed that way. It is not treated as corruption, because a code defect could cause it too, so such a delete still returns 500 |
-| Does the 235-document source complete? | Open; see Acceptance Criteria |
+| Does the full source complete? | Yes, 239 of 239 documents on 2026-12-25; see Acceptance Criteria |
 
 ---
 

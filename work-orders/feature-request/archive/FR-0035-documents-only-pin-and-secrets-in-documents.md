@@ -3,19 +3,19 @@ name: FR-0035-documents-only-pin-and-secrets-in-documents
 primary: cognee/tasks/ingestion/resolve_data_directories.py
 tests: cognee/tests/unit/modules/integrations/local_folder/test_listing_guards.py
 skills: cognee-ingestion
-status: draft
+status: Implemented
 priority: High
 sprint: Sprint-2026-Dec
 assignee: John Castano
-completed_on:
-completion_evidence:
+completed_on: 2026-12-25
+completion_evidence: "All 12 acceptance criteria met. 2026-12-25, team stack, image sha256:2fb547ccc84b: the first preview of a new dataset listed 239 documents and no code file; after Apply and one edit, the next preview listed only that document as changed."
 workstream_action_item_ref:
 ---
 
 # Feature Request: Enforce documents-only ingestion, `.cogneeignore` compliance, and secret-free document files
 
 **ID:** FR-0035
-**Status:** Draft
+**Status:** Implemented
 **Priority:** High
 **Raised by:** John Castano
 **Date:** 2026-12-22
@@ -97,12 +97,12 @@ operator-owned in each source root.
 Checked on 2026-12-25 against `main` at `e22bd82ac`. "Live" means a throwaway team stack built
 from that code, removed afterwards: rows were first ingested with the pin off, then the stack was
 recreated over the same volumes with the pin on. Test counts are from runs on macOS the same day.
-**One criterion is open** (the preview counts), so this FR is not complete.
+All criteria are met as of 2026-12-25.
 
 - [x] With `COGNEE_DOCUMENTS_ONLY=true`, a local-folder preview of a repository root lists only document-extension files as ingestible; non-documents appear as `skipped` with reason `non-document`, and the preview completes `done` (no `listing_error`, no secret-scan block from out-of-scope code files).
       **Evidence:** `cognee/tasks/ingestion/resolve_data_directories.py:37,62-104`, `cognee/modules/integrations/local_folder/service.py:396-470`, and `cognee/tests/unit/modules/integrations/local_folder/test_listing_guards.py:115` (`test_documents_pin_limits_explicit_false_to_document_ceiling`) and `:156` (`test_documents_pin_defaults_source_to_prose_and_reports_skip_reason`). Live: a preview of this repository's checkout listed only document extensions as new. It ended `blocked`, by two secret-scan findings in documents that are in scope, not by a code file.
-- [ ] With the pin on and a source's `documents_only=true`, preview counts for `git-repository-prose` show new ≈ 1,380 prose files (md/mdx/html only), changed = hash-differing prose members, and zero `.py/.json/.ts/.tsx` files in any ingestible class.
-      **Open. It cannot be measured as written:** the `git-repository-prose` dataset and its members are in the databases from before FR-0036, which are not imported, so there is no "changed" set and the old counts no longer apply. Evidence so far: live, a preview of this repository's checkout with `documents_only=true` set explicitly and `.claude/` excluded listed 237 new files (`.md` 234, `.mdx` 1, `.html` 2) and no code or configuration file. Amend the criterion, or ingest the source again and preview after an update.
+- [x] With the pin on and `documents_only=true`, the first preview of a new dataset lists only md/mdx/html as new; after Apply and an edit to one document, the next preview lists it as changed; no code or configuration file is in any ingestible class.
+      **Evidence:** live on 2026-12-25, new dataset `git-repository-prose` for this repository's checkout, `.claude/` excluded, image `sha256:2fb547ccc84b`. First preview: 239 new (`.md` 236, `.mdx` 1, `.html` 2), 0 findings. After Apply (239 of 239 in both pipelines) and an edit to one document, the next preview listed that document as the only `changed` file, 238 unchanged, 0 new, 0 missing. No code or configuration file was in an ingestible class in either preview; 5,695 files were skipped as `documents-only`. The second Apply updated 1 document, with 0 pending. Amended on 2026-12-25: the criterion asked for about 1,380 new files and a "changed" set from the databases before FR-0036, which are not imported.
 - [x] With the pin on, `add()` of a directly named `.py` file, an upload named `*.py`, or a `DataItem` with a `.py` filename is refused with HTTP 400 before any dataset is created; extensionless text/bytes and `.pdf`/`.docx` inputs are still accepted. `http(s)://` inputs are outside this check: Cognee fetches them and stores them as HTML pages, and page addresses often look like file names (`/wiki/Node.js`).
       **Evidence:** `cognee/tasks/ingestion/strict_ingest_preflight.py:106`, and in `cognee/tests/unit/tasks/ingestion/test_strict_ingest_paths.py`: `test_documents_pin_refuses_named_and_uploaded_code` (`:215`), `..._code_by_any_file_url` (`:300`), `..._code_by_path_when_not_strict` (`:576`), `..._code_by_s3_key` (`:585`), `..._add_before_resolving_dataset` (`:740`). Live: a `.py` upload returned 400 and created no dataset.
 - [x] With the pin on, `update()` with a non-document replacement filename is refused (400); `cognify()` on already-ingested rows is unaffected.
@@ -112,7 +112,7 @@ recreated over the same volumes with the pin on. Test counts are from runs on ma
 - [x] With the pin on and `COGNEE_INGEST_PREFLIGHT` unset or unloadable, server startup fails (refuses to start unscanned); with the pin off, startup and ingest behavior are unchanged from today.
       **Evidence:** `cognee/modules/integrations/local_folder/preflight.py:80-92` and `cognee/tests/unit/modules/integrations/local_folder/test_preflight.py:80` (`test_documents_pin_requires_gitleaks_preflight`). Live: with the variable empty, the API logged `COGNEE_DOCUMENTS_ONLY=true requires COGNEE_INGEST_PREFLIGHT=gitleaks; refusing to start unscanned` and did not become healthy.
 - [x] A new local-folder source created under the pin stores `documents_only=true` unless the caller explicitly set `false`; an explicit `false` still limits ingestion to the document ceiling.
-      **Evidence:** `cognee/modules/integrations/local_folder/service.py:752` (default) and `cognee/modules/integrations/local_folder/options.py:64-66`; `test_listing_guards.py:115,156`; and through the HTTP routes, `test_finalize_gaps.py:880` (`test_create_route_applies_the_documents_only_default`) and `:892` (`test_edit_route_keeps_documents_only_when_it_is_omitted`). Fixed in commit `5ecee5401`, on branch `fix/folder-source-prose-default`, not yet in `main` or in a built image. Before the fix, a request that carried `options` without `documents_only` (as `scripts/cognee_ingest.py source add` always does) stored `false`; no code file was ever listed. Sources already stored with `false` keep it.
+      **Evidence:** `cognee/modules/integrations/local_folder/service.py:752` (default) and `cognee/modules/integrations/local_folder/options.py:64-66`; `test_listing_guards.py:115,156`; and through the HTTP routes, `test_finalize_gaps.py:880` (`test_create_route_applies_the_documents_only_default`) and `:892` (`test_edit_route_keeps_documents_only_when_it_is_omitted`). Fixed in commit `5ecee5401`, merged to `main` in pull request #5 and present in the image `cognee-team:dev` built on 2026-12-25 (`options.py` has the same SHA-256 in both). Before the fix, a request that carried `options` without `documents_only` (as `scripts/cognee_ingest.py source add` always does) stored `false`; no code file was ever listed. Sources already stored with `false` keep it.
 - [x] A preview blocked by listing names the exact failing path in the run's `error_message`; a preview blocked by secret scan appends the first five `rule file:line` findings to `error_message`.
       **Evidence:** `scan_block_message` and `listing_block_message` (`cognee/modules/integrations/local_folder/service.py:87,98`), and in `cognee/tests/unit/modules/integrations/local_folder/test_finalize_gaps.py`: `:299`, `:322`, `:344`. Live: the blocked preview's error named each finding's rule, file and line.
 - [x] Existing non-document rows ingested before the pin remain stored, queryable, and cognifiable (no retroactive deletion or cognify block); flipping a mixed source to `documents_only` still surfaces affected members as preview `missing` for human review before Apply.
@@ -122,7 +122,7 @@ recreated over the same volumes with the pin on. Test counts are from runs on ma
 - [x] Team compose sets `COGNEE_DOCUMENTS_ONLY=true` as a hard environment pin (not overridable via `.env`), and the rebuilt team stack passes `cognee_team.py` startup checks.
       **Evidence:** `distributed/deploy/team/docker-compose.yml:18,23` (literal values) and `distributed/deploy/team/cognee_team.py:476` (`check` requires it). `docker compose config` with `COGNEE_DOCUMENTS_ONLY=false` in the environment still rendered `"true"`. The rebuilt `cognee-team` stack reports `true`, and `check` exits 0.
 - [x] All new unit tests pass together with the existing local-folder, cogneeignore, and add-path suites, and the pull request's `Architecture (enola)` CI job reports no new architecture violations. Locally, `uv run enola check --base origin/main` grades the branch only from a checkout named `cognee`; in a `git worktree` it exits 3 by design (see `AGENTS.md`, Architecture checks), so the CI report is the evidence.
-      **Evidence:** local-folder, ingestion (with cogneeignore) and deployment suites: 1,180 passed, 2 skipped. Add, remember and update tests: 161 passed. The `Architecture (enola)` reports on pull requests #2 and #3 both read `PASS — no structural regression`, `law: 4 rules · no breaches`.
+      **Evidence:** local-folder, ingestion (with cogneeignore) and deployment suites: 1,180 passed, 2 skipped. Add, remember and update tests: 161 passed. The `Architecture (enola)` reports on pull requests #2, #3, #5 and #6 all read `PASS — no structural regression`, `law: 4 rules · no breaches`.
 
 ---
 
@@ -215,7 +215,7 @@ recreated over the same volumes with the pin on. Test counts are from runs on ma
 ### Manual verification steps
 
 1. Rebuild the team image and run `cognee_team.py up`; confirm startup checks pass with both pins set, and that unsetting the gitleaks env (test only) makes startup refuse.
-2. Mount the narrowed third slot: keep the existing `--source` values in the same order and add `--source ~/Documents/GIT-HOME/ProjectMeta/repos` as the third, before `git-repository-prose` exists. Create the dataset under the pin, then `uv run --with keyring scripts/cognee_ingest.py source add --root /sources/3/OPENSRC/cognee --dataset-id <uuid> --documents-only --exclude ".claude/"`. Run Preview and confirm only md/mdx/html files are ingestible, with zero code/config files in any ingestible class. (On a host that already has `git-repository-prose`, PATCH it to `documents_only=true` instead and review `missing` against the exports.)
+2. Mount the narrowed third slot: keep the existing `--source` values in the same order and add `--source ~/GIT-HOME/ProjectMeta/repos` as the third, before `git-repository-prose` exists. Create the dataset under the pin, then `uv run --with keyring scripts/cognee_ingest.py source add --root /sources/3/OPENSRC/cognee --dataset-id <uuid> --documents-only --exclude ".claude/"`. Run Preview and confirm only md/mdx/html files are ingestible, with zero code/config files in any ingestible class. (On a host that already has `git-repository-prose`, PATCH it to `documents_only=true` instead and review `missing` against the exports.)
 3. Review `changed`/`new-prose`/`missing-still-exists` exports; disposition any prose scan findings (reviewed fingerprint or forget-and-exclude); then Apply and confirm applied counts and that changed documents re-cognified.
 4. Run `scripts/audit_legacy_document_leaks.py` with the same slot host paths as `up`, for example:
    `uv run python scripts/audit_legacy_document_leaks.py --db ~/.cognee/<env-name>/system/databases/cognee_db --slot 1=<slot-1-host> --slot 2=<slot-2-host> --storage-root ~/.cognee/<env-name> --reviewed ~/.cognee/<env-name>/gitleaks.ignore --report ~/cognee-audit/legacy-report.json`.
@@ -230,7 +230,7 @@ recreated over the same volumes with the pin on. Test counts are from runs on ma
 | Question | Best guess / status |
 |----------|---------------------|
 | Final `DOCUMENT_EXTENSIONS` list vs. docling's full format map (images for OCR, etc.)? | Ceiling as listed in Proposed Solution; media extensions (png/jpg/mp3/mp4) excluded — confirm at implementation against registered document loaders |
-| Which rule matched the 24 still-existing `missing` prose files (global vs root `.cogneeignore` secret-name patterns)? | [unresolved] — implementation must identify the matching rule per file before the remediation Apply; files are listed in the preview exports |
+| ~~Which rule matched the 24 still-existing `missing` prose files (global vs root `.cogneeignore` secret-name patterns)?~~ | Closed 2026-12-25, not needed: the files belonged to the dataset in the databases from before FR-0036, which are not imported |
 | Does `cognee_team.py` env handling need a mirror change for the new pin, or is the compose hard-pin sufficient? | Compose hard-pin likely sufficient (mirrors `COGNEE_STRICT_INGEST_PATHS`); verify during implementation |
 | Exact seam for `update()` refusal (preflight vs resolver)? | Best guess: `update.py` preflight, mirroring `add.py`; confirm during implementation |
 
