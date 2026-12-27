@@ -452,9 +452,6 @@ def _skip_search_phase(status: dict, t_search: dict) -> None:
         t_search[metric_key] = None
 
 
-# Documents sent in one remote add request: a server refuses a request with more.
-_REMOTE_ADD_BATCH_SIZE = 100
-
 # Transient-reset retries for tenant creation (see _create_cloud_tenant).
 _TENANT_CREATE_ATTEMPTS = 3
 
@@ -845,10 +842,7 @@ async def run_benchmark_cloud(
         text_list = [memory_to_text(mem) for mem in memories]
         t_add_start = time.time()
         try:
-            for start in range(0, n, _REMOTE_ADD_BATCH_SIZE):
-                await client.add(
-                    text_list[start : start + _REMOTE_ADD_BATCH_SIZE], dataset_name=dataset_name
-                )
+            await client.add(text_list, dataset_name=dataset_name)
             t_add = time.time() - t_add_start
         except Exception as e:
             logger.debug("Ignoring exception in run_benchmark_cloud", exc_info=True)
