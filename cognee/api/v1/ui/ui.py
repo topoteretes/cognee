@@ -787,6 +787,8 @@ def _start_ui(
             # this once on a default user that has no password yet (the SDK
             # and CLI create it that way), and never changes an existing
             # password. An operator's own value always wins here.
+            from cognee.api.startup_checks import GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+
             backend_env = {
                 **os.environ,
                 "DEFAULT_USER_PASSWORD": os.environ.get("DEFAULT_USER_PASSWORD")
@@ -802,6 +804,8 @@ def _start_ui(
                     "localhost",
                     "--port",
                     str(backend_port),
+                    "--timeout-graceful-shutdown",
+                    str(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS),
                 ],
                 env=backend_env,
                 stdout=subprocess.PIPE,

@@ -29,6 +29,7 @@ import cognee.modules.integrations.linear
 import cognee.modules.integrations.notion
 from cognee.api.exception_telemetry import send_api_exception_telemetry
 from cognee.api.startup_checks import (
+    GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
     report_default_user_login_posture,
     shut_down_when_listener_is_lost,
 )
@@ -586,7 +587,12 @@ def start_api_server(host: str = "0.0.0.0", port: int = 8000):
         # process share the port.
         sock = socket.create_server((host, port), reuse_port=False)
 
-        config = uvicorn.Config(app, host=host, port=port)
+        config = uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+        )
         uvicorn.Server(config).run(sockets=[sock])
     except Exception:
         logger.exception("Failed to start server")

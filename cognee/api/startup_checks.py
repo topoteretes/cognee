@@ -14,6 +14,11 @@ from cognee.shared.logging_utils import get_logger
 
 logger = get_logger()
 
+# How long uvicorn waits for running requests when it shuts down; then it cancels
+# them. Without a limit, one request that never ends keeps the server alive, with
+# no port and the databases open. Long enough for a foreground cognify to finish.
+GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 300
+
 
 async def validate_azure_storage_roots() -> None:
     """Check configured Azure containers before the API starts serving."""
@@ -34,14 +39,20 @@ def shut_down_when_listener_is_lost() -> None:
     report this. asyncio has no error type for it, only the message.
 
     raise_signal, not os.kill: on Windows os.kill ends the process at once,
-    without the shutdown that closes the databases.
+    without the shutdown that closes the databases. For the same reason nothing
+    is raised when no one handles SIGTERM: uvicorn does not when it runs outside
+    the main thread, and the signal would end the program that hosts it.
     """
 
     def handle(loop: asyncio.AbstractEventLoop, context: dict) -> None:
         loop.default_exception_handler(context)
-        if context.get("message") == "Accept failed on a socket":
-            logger.error("The server lost its listening socket and is shutting down")
-            signal.raise_signal(signal.SIGTERM)
+        if context.get("message") != "Accept failed on a socket":
+            return
+        if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            logger.error("The server lost its listening socket: restart it to reach it again")
+            return
+        logger.error("The server lost its listening socket and is shutting down")
+        signal.raise_signal(signal.SIGTERM)
 
     asyncio.get_running_loop().set_exception_handler(handle)
 
