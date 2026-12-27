@@ -452,6 +452,9 @@ def _skip_search_phase(status: dict, t_search: dict) -> None:
         t_search[metric_key] = None
 
 
+# Documents sent in one remote add request: a server refuses a request with more.
+_REMOTE_ADD_BATCH_SIZE = 100
+
 # Transient-reset retries for tenant creation (see _create_cloud_tenant).
 _TENANT_CREATE_ATTEMPTS = 3
 
@@ -492,6 +495,31 @@ async def _find_tenant_by_name(session, management_url: str, name: str) -> str |
     return matches[0] if matches else None
 
 
+async def _tenant_service_url(session, management_url: str, tenant_id: str) -> str:
+    """The URL the tenant is served at, as the tenant-controller API reports it.
+
+    Raises ``TenantCreateFailed`` carrying the tenant id, so the caller still deletes
+    a tenant it cannot reach.
+    """
+    import aiohttp
+
+    try:
+        async with session.get(f"{management_url}/api/v1/tenants/me/with-status") as resp:
+            resp.raise_for_status()
+            tenants = await resp.json()
+    except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+        raise TenantCreateFailed(
+            f"Could not read the service URL of tenant {tenant_id}: {_err(exc)}",
+            tenant_id=tenant_id,
+        ) from exc
+    service_url = next((t.get("serviceUrl") for t in tenants if t.get("id") == tenant_id), None)
+    if not service_url:
+        raise TenantCreateFailed(
+            f"Tenant {tenant_id} has no service URL in the tenant list", tenant_id=tenant_id
+        )
+    return service_url.rstrip("/")
+
+
 async def _create_cloud_tenant(
     management_url: str, api_key: str, tenant_name: str, ready_timeout_s: float = 600.0
 ) -> tuple[str, str, float]:
@@ -501,8 +529,6 @@ async def _create_cloud_tenant(
     call PLUS the wait until the tenant reports healthy — the number that
     matters is "time until a usable tenant", not just the POST round trip.
     """
-    from urllib.parse import urlsplit
-
     import aiohttp
 
     t0 = time.time()
@@ -614,11 +640,10 @@ async def _create_cloud_tenant(
                 )
             await asyncio.sleep(2)
 
-    # Service URL convention: api.<domain> hosts the controller and
-    # tenant-<id>.<domain> hosts the tenant (e.g. https://tenant-<id>.aws.cognee.ai).
-    management_host = urlsplit(management_url).netloc
-    service_host = management_host.replace("api.", f"tenant-{tenant_id}.", 1)
-    return tenant_id, f"https://{service_host}", time.time() - t0
+        seconds = time.time() - t0
+        service_url = await _tenant_service_url(session, management_url, tenant_id)
+
+    return tenant_id, service_url, seconds
 
 
 async def _delete_cloud_tenant(management_url: str, api_key: str, tenant_id: str) -> float:
@@ -820,7 +845,10 @@ async def run_benchmark_cloud(
         text_list = [memory_to_text(mem) for mem in memories]
         t_add_start = time.time()
         try:
-            await client.add(text_list, dataset_name=dataset_name)
+            for start in range(0, n, _REMOTE_ADD_BATCH_SIZE):
+                await client.add(
+                    text_list[start : start + _REMOTE_ADD_BATCH_SIZE], dataset_name=dataset_name
+                )
             t_add = time.time() - t_add_start
         except Exception as e:
             logger.debug("Ignoring exception in run_benchmark_cloud", exc_info=True)
