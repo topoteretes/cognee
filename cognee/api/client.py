@@ -28,7 +28,10 @@ import cognee.modules.integrations.google_drive
 import cognee.modules.integrations.linear
 import cognee.modules.integrations.notion
 from cognee.api.exception_telemetry import send_api_exception_telemetry
-from cognee.api.startup_checks import report_default_user_login_posture
+from cognee.api.startup_checks import (
+    report_default_user_login_posture,
+    shut_down_when_listener_is_lost,
+)
 from cognee.api.v1.activity.routers import get_activity_router
 from cognee.api.v1.add.routers import get_add_router
 from cognee.api.v1.agents.routers import get_agents_router
@@ -181,6 +184,8 @@ async def lifespan(app: FastAPI):
     from cognee.tasks.ingestion.create_dlt_source import warn_if_private_database_hosts_allowed
 
     warn_if_private_database_hosts_allowed()
+
+    shut_down_when_listener_is_lost()
 
     # Emit a clear startup message for docker logs
     logger.info("Backend server has started")

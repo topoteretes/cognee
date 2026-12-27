@@ -1,8 +1,11 @@
-"""Posture the API server reports once, at startup.
+"""Checks and handlers the API server sets up once, at startup.
 
 Separate from ``cognee/api/client.py`` so these checks can be exercised without
 importing the FastAPI app and every router behind it.
 """
+
+import asyncio
+import signal
 
 from cognee.base_config import get_base_config
 from cognee.infrastructure.files.storage.AzureBlobFileStorage import AzureBlobFileStorage
@@ -19,6 +22,28 @@ async def validate_azure_storage_roots() -> None:
     for root in roots:
         if get_remote_scheme(root) == "az":
             await AzureBlobFileStorage(root).check_container()
+
+
+def shut_down_when_listener_is_lost() -> None:
+    """Shut the server down when its listening socket fails.
+
+    On Windows, asyncio closes the listening socket after a failed accept (a
+    client that resets its connection while the event loop is blocked is enough)
+    and uvicorn carries on without it: the process keeps the databases open and
+    can never be reached again. Other event loops keep listening and never
+    report this. asyncio has no error type for it, only the message.
+
+    raise_signal, not os.kill: on Windows os.kill ends the process at once,
+    without the shutdown that closes the databases.
+    """
+
+    def handle(loop: asyncio.AbstractEventLoop, context: dict) -> None:
+        loop.default_exception_handler(context)
+        if context.get("message") == "Accept failed on a socket":
+            logger.error("The server lost its listening socket and is shutting down")
+            signal.raise_signal(signal.SIGTERM)
+
+    asyncio.get_running_loop().set_exception_handler(handle)
 
 
 def report_default_user_login_posture() -> None:
