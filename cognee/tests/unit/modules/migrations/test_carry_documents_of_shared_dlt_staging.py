@@ -342,3 +342,64 @@ async def test_on_postgres_the_documents_go_into_a_staging_database_named_by_the
         ("notion", "pages", "1"),
         ("notion", "pages", "2"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_on_postgres_a_table_staged_under_the_id_is_named_with_its_schema(store, monkeypatch):
+    """On PostgreSQL a stored document names its table ``dataset.table``, as the staged
+    schema keys it, so the tables staged under the id are compared under that name; dlt's
+    merge staging schema still covers nothing."""
+    id_keyed = f"dlt_database_{DATASET.hex}"
+    await store.records(
+        _document(DATASET, "1", table="main_dataset.pages"),
+        _document(DATASET, "3", table="main_dataset.blocks"),
+    )
+    monkeypatch.setattr(
+        relational,
+        "get_relational_config",
+        lambda: SimpleNamespace(
+            db_provider="postgres",
+            db_host="db",
+            db_port=5432,
+            db_username="cognee",
+            db_password="secret",
+        ),
+    )
+    monkeypatch.setattr(
+        migration,
+        "_pg_database_exists",
+        AsyncMock(side_effect=lambda name: name in (NAME_KEYED, id_keyed)),
+    )
+
+    class Catalog:
+        async def execute(self, _statement):
+            return [
+                ("main_dataset", "pages"),
+                ("main_dataset", "_dlt_loads"),
+                ("main_dataset_staging", "blocks"),
+            ]
+
+    class Engine:
+        @contextlib.asynccontextmanager
+        async def connect(self):
+            yield Catalog()
+
+        async def dispose(self):
+            pass
+
+    def engine(db_name, *_login):
+        assert db_name == id_keyed
+        return Engine()
+
+    monkeypatch.setattr(admin, "create_pg_database_engine", engine)
+    record = AsyncMock()
+    monkeypatch.setattr(migration, "_record", record)
+
+    await migration.migrate(_context(DATASET))
+
+    record.assert_awaited_once()
+    assert record.await_args.args[1:] == (
+        id_keyed,
+        DATASET,
+        {("notion", "main_dataset.blocks", "3")},
+    )

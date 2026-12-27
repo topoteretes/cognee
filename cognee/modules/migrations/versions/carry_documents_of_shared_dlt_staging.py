@@ -50,9 +50,6 @@ logger = get_logger("migration.carry_documents_of_shared_dlt_staging")
 _FROZEN_STAGING_DB_PREFIX = "dlt_database_"
 _FROZEN_ID_KEYED_NAME = re.compile(r"[0-9a-f]{32}")
 _FROZEN_SAFE_IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
-# How the manifest of a database or CSV import is marked. Every other record imported
-# through dlt names the staged table it was read from.
-_FROZEN_MANIFEST_SOURCE = "dlt_source"
 # The longest name Postgres gives a database.
 _POSTGRES_MAX_NAME_LENGTH = 63
 # Where the sync reads carried documents (ingest_dlt_source.CARRIED_DOCUMENTS_TABLE).
@@ -101,29 +98,13 @@ async def _datasets(dataset_id: UUID | None) -> list[tuple[UUID, str]]:
         return [(row.id, row.name) for row in await session.execute(query)]
 
 
-async def _dlt_owners(dataset_ids: list[UUID]) -> set[UUID]:
-    """The datasets of ``dataset_ids`` that hold records imported through dlt.
+async def _documents(dataset_id: UUID) -> set[tuple[str, str, str]]:
+    """The (source, table, external id) of every document the dataset holds from dlt.
 
     Read from system metadata, which only cognee writes: external metadata is the user's.
+    A dataset that holds one imported into dlt staging: a record naming the staged table it
+    was read from is what makes it an owner there, so no separate owner check is needed.
     """
-    from cognee.infrastructure.databases.relational import get_relational_engine
-
-    owners: set[UUID] = set()
-    statement = select(_frozen_data.c.dataset_id, _frozen_data.c.system_metadata).where(
-        _frozen_data.c.dataset_id.in_(dataset_ids), _frozen_data.c.system_metadata.is_not(None)
-    )
-    async with get_relational_engine().get_async_session() as session:
-        async for dataset_id, stored in await session.stream(statement):
-            meta = _system_metadata(stored)
-            if not meta or not meta.get("source"):
-                continue
-            if meta["source"] == _FROZEN_MANIFEST_SOURCE or meta.get("table_name"):
-                owners.add(dataset_id)
-    return owners
-
-
-async def _documents(dataset_id: UUID) -> set[tuple[str, str, str]]:
-    """The (source, table, external id) of every document the dataset holds from dlt."""
     from cognee.infrastructure.databases.relational import get_relational_engine
 
     documents: set[tuple[str, str, str]] = set()
@@ -202,8 +183,10 @@ def _sqlite_tables(paths: list[Path]) -> set[str]:
 
 async def _tables_staged_under_id(relational_config: Any, db_name: str) -> set[str]:
     """The tables dlt staged into the id-keyed staging ``db_name``, in any dataset but the
-    one it stages merges in. This entry creates the database and its own table in it (in
-    ``public`` on PostgreSQL), never a dlt dataset."""
+    one it stages merges in, named as a document's ``table_name`` names them: bare on
+    SQLite, ``dataset.table`` on PostgreSQL (the staged schema's keys). This entry creates
+    the database and its own table in it (in ``public`` on PostgreSQL), never a dlt
+    dataset."""
     if relational_config.db_provider == "sqlite":
         # dlt attaches a file per dataset; the name ends in the dataset id, so the prefix
         # matches no other dataset's files.
@@ -233,7 +216,7 @@ async def _tables_staged_under_id(relational_config: Any, db_name: str) -> set[s
                 )
             )
             return {
-                table_name
+                f"{table_schema}.{table_name}"
                 for table_schema, table_name in result
                 if not table_schema.endswith(_FROZEN_DLT_STAGING_SUFFIX)
             }
@@ -318,24 +301,19 @@ async def _record(
         await engine.dispose()
 
 
-async def _carry(
-    relational_config: Any,
-    dataset_id: UUID,
-    safe_name: str,
-    every_dataset: list[tuple[UUID, str]],
-) -> None:
-    """Record the dataset's documents of the tables it has not staged under its id, when it
-    imported into the name-keyed staging of ``safe_name`` (module docstring)."""
-    sharing = [
-        other for other, other_name in every_dataset if _frozen_safe_ident(other_name) == safe_name
-    ]
-    if dataset_id not in await _dlt_owners(sharing):
+async def _carry(relational_config: Any, dataset_id: UUID) -> None:
+    """Record the dataset's documents of the tables it has not staged under its id; it holds
+    some only when it imported into the name-keyed staging of its name (module docstring).
+
+    One read of the dataset's own records: whether another dataset of its name also
+    imported decides nothing here, since the staging is still in place.
+    """
+    documents = await _documents(dataset_id)
+    if not documents:
         return
     db_name = f"{_FROZEN_STAGING_DB_PREFIX}{dataset_id.hex}"
     staged_tables = await _tables_staged_under_id(relational_config, db_name)
-    documents = {
-        document for document in await _documents(dataset_id) if document[1] not in staged_tables
-    }
+    documents = {document for document in documents if document[1] not in staged_tables}
     if not documents:
         return
     await _record(relational_config, db_name, dataset_id, documents)
@@ -353,9 +331,7 @@ async def migrate(context: MigrationContext) -> None:
     relational_config = get_relational_config()
     if relational_config.db_provider not in ("postgres", "sqlite"):
         return
-    own = await _datasets(context.dataset_id)
-    every_dataset = own if context.dataset_id is None else None
-    for dataset_id, name in own:
+    for dataset_id, name in await _datasets(context.dataset_id):
         safe_name = _frozen_safe_ident(name)
         # A name spelled like a dataset id is also the name of an id-keyed staging database:
         # drop_name_keyed_dlt_staging leaves it alone, and so does this.
@@ -363,10 +339,7 @@ async def migrate(context: MigrationContext) -> None:
             continue
         if not await _name_keyed_staging_exists(relational_config, safe_name):
             continue
-        if every_dataset is None:
-            # Read only for a name that has staging: most datasets never staged through dlt.
-            every_dataset = await _datasets(None)
-        await _carry(relational_config, dataset_id, safe_name, every_dataset)
+        await _carry(relational_config, dataset_id)
 
 
 async def downgrade(context: MigrationContext) -> None:

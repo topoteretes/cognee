@@ -867,6 +867,22 @@ def _staging_connection(staged: StagedSource):
     )
 
 
+def staging_read_connection(staged: StagedSource):
+    """One transaction for a sync's reads of its staged rows and carried documents
+    (``read_staged_documents``, ``carried_documents``), instead of a connection each."""
+    return _staging_connection(staged)
+
+
+@asynccontextmanager
+async def _open_or_reuse(connection, open_connection) -> AsyncIterator[Any]:
+    """``connection`` when given; otherwise a transaction ``open_connection()`` opens."""
+    if connection is not None:
+        yield connection
+        return
+    async with open_connection() as opened:
+        yield opened
+
+
 # A document's id in its source: ``external_id`` on its Data row, the key a document
 # sync matches staged rows and stored documents by.
 DOCUMENT_ID_COLUMN = "id"
@@ -929,17 +945,21 @@ class DocumentRead:
 
 
 async def read_staged_documents(
-    staged: StagedSource, reads: dict[str, DocumentRead | None], primary_key: str
+    staged: StagedSource,
+    reads: dict[str, DocumentRead | None],
+    primary_key: str,
+    connection: Any = None,
 ) -> DltRows:
     """The staged rows each table's ``DocumentRead`` names; ``None`` reads the whole table.
 
     A batch of values per query (``id_batches``). Each row's ``primary_key_value``
-    comes from ``primary_key``, the caller's key its Data id derives from.
+    comes from ``primary_key``, the caller's key its Data id derives from. On
+    ``connection`` (``staging_read_connection``) when given.
     """
     from cognee.modules.data.methods.get_existing_data_ids import id_batches
 
     rows: list[DltRowData] = []
-    async with _staging_connection(staged) as conn:
+    async with _open_or_reuse(connection, lambda: _staging_connection(staged)) as conn:
         for table_name, read in reads.items():
             filters = (
                 [None]
@@ -1089,12 +1109,18 @@ def _staging_database_connection(staged: StagedSource):
 
 
 async def carried_documents(
-    staged: StagedSource, dataset_id: UUID, source_tag: str
+    staged: StagedSource, dataset_id: UUID, source_tag: str, connection: Any = None
 ) -> set[tuple[str, str]]:
     """The (table, external id) pairs of the dataset's carried documents of ``source_tag``
-    in the tables this sync staged; empty when nothing was carried."""
+    in the tables this sync staged; empty when nothing was carried.
+
+    Every document sync asks, so on PostgreSQL it asks on ``connection``
+    (``staging_read_connection``) when given: the staged tables and this table share the
+    staging database. On SQLite this table is in another file, opened for the call.
+    """
     schema_name = _carried_documents_schema(staged.relational_config)
-    async with _staging_database_connection(staged) as conn:
+    shared = connection if schema_name is not None else None
+    async with _open_or_reuse(shared, lambda: _staging_database_connection(staged)) as conn:
         exists = await conn.run_sync(
             lambda sync_conn: inspect(sync_conn).has_table(
                 CARRIED_DOCUMENTS_TABLE, schema=schema_name

@@ -20,7 +20,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, insert, select
+from sqlalchemy import delete, event, insert, select
 
 from cognee.infrastructure.databases.relational.sqlalchemy.SqlAlchemyAdapter import (
     SQLAlchemyAdapter,
@@ -822,6 +822,48 @@ async def test_a_replace_load_stops_carrying_its_table(sync):
 
     assert sorted(await sync.stored()) == ["d"]
     assert _carried(sync.root) == []
+
+
+@pytest.mark.asyncio
+async def test_on_postgres_carried_documents_are_read_on_the_sync_read_connection(
+    tmp_path, monkeypatch
+):
+    """Every document sync asks for carried documents. On PostgreSQL the carried table is
+    in the staging database the staged rows are read from, so it is asked on that
+    connection rather than on one opened for it (here SQLite with ``public`` attached)."""
+    public = tmp_path / "public.db"
+    with contextlib.closing(sqlite3.connect(public)) as conn:
+        conn.execute(
+            "CREATE TABLE _cognee_carried_documents (dataset_id VARCHAR, source VARCHAR, "
+            "table_name VARCHAR, external_id VARCHAR)"
+        )
+        conn.execute(
+            "INSERT INTO _cognee_carried_documents VALUES (?, 'notes', 'brain.docs', 'a')",
+            (str(DATASET),),
+        )
+        conn.commit()
+
+    def unexpected(_staged):
+        raise AssertionError("opened a connection of its own")
+
+    monkeypatch.setattr(ingest, "_staging_database_connection", unexpected)
+    staged = SimpleNamespace(
+        relational_config=SimpleNamespace(db_provider="postgres"),
+        schema={"brain.docs": {}},
+    )
+    engine = ingest.create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'staging.db'}")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def attach_public(dbapi_connection, _record):
+        dbapi_connection.execute(f"ATTACH DATABASE '{public}' AS public")
+
+    try:
+        async with engine.begin() as conn:
+            carried = await ingest.carried_documents(staged, DATASET, "notes", conn)
+    finally:
+        await engine.dispose()
+
+    assert carried == {("brain.docs", "a")}
 
 
 @pytest.mark.asyncio

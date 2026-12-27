@@ -57,6 +57,7 @@ from .ingest_dlt_source import (
     require_valid_write_disposition,
     stage_dlt_source,
     staged_document_keys,
+    staging_read_connection,
 )
 
 logger = get_logger("resolve_dlt_sources")
@@ -699,8 +700,9 @@ async def _sync_document_source(
         table: None if table_keys is None else _document_read(table, table_keys, committed, stored)
         for table, table_keys in keys.items()
     }
-    carried = await carried_documents(staged, dataset_id, source_tag)
-    rows = await read_staged_documents(staged, to_read, primary_key)
+    async with staging_read_connection(staged) as conn:
+        carried = await carried_documents(staged, dataset_id, source_tag, conn)
+        rows = await read_staged_documents(staged, to_read, primary_key, conn)
     # Dataset-scoped ids with the pre-scoping adoption probe: rows are
     # dataset-scoped with id as primary key, so a dataset-free
     # derivation would pin the same id when one source loads into two
