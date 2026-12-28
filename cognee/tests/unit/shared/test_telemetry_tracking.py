@@ -11,6 +11,7 @@ from cognee.shared.utils import _get_api_key_tracking_id, send_telemetry
 
 def test_api_key_tracking_id_uses_full_key_not_visible_tail(monkeypatch):
     """Keys sharing the same visible tail should still produce different IDs."""
+    monkeypatch.setenv("TELEMETRY_API_KEY_TRACKING_ENABLED", "1")
     monkeypatch.setenv("LLM_API_KEY", "provider-prefix-first-12345")
     first = _get_api_key_tracking_id()
 
@@ -26,6 +27,7 @@ def test_api_key_tracking_id_uses_full_key_not_visible_tail(monkeypatch):
 
 def test_api_key_tracking_id_supports_deployment_salt(monkeypatch):
     """Deployments can isolate analytics IDs by setting a telemetry salt."""
+    monkeypatch.setenv("TELEMETRY_API_KEY_TRACKING_ENABLED", "1")
     monkeypatch.setenv("LLM_API_KEY", "provider-prefix-shared-key")
     monkeypatch.setenv("TELEMETRY_API_KEY_TRACKING_SALT", "first-salt")
     first = _get_api_key_tracking_id()
@@ -38,6 +40,7 @@ def test_api_key_tracking_id_supports_deployment_salt(monkeypatch):
 
 def test_api_key_tracking_id_is_derived_once_per_key(monkeypatch):
     """PBKDF2 runs once per key, not on every telemetry event."""
+    monkeypatch.setenv("TELEMETRY_API_KEY_TRACKING_ENABLED", "1")
     monkeypatch.setenv("LLM_API_KEY", "provider-prefix-cached-key")
     utils._derive_api_key_tracking_id.cache_clear()
 
@@ -49,6 +52,7 @@ def test_api_key_tracking_id_is_derived_once_per_key(monkeypatch):
 
 def test_send_telemetry_includes_api_key_tracking_id(monkeypatch):
     """Telemetry payloads expose a pseudonymous API-key ID for analytics grouping."""
+    monkeypatch.setenv("TELEMETRY_API_KEY_TRACKING_ENABLED", "1")
     payloads: list[dict[str, Any]] = []
 
     monkeypatch.setenv("ENV", "prod")
@@ -70,6 +74,45 @@ def test_send_telemetry_includes_api_key_tracking_id(monkeypatch):
     assert payload["user_properties"]["api_key_hash"] == tracking_id
     assert "12345" not in str(payload)
     assert "provider-prefix-secret" not in str(payload)
+
+
+def test_api_key_tracking_id_is_opt_in_by_default(monkeypatch):
+    """Default local installs send no key-derived identifier."""
+    monkeypatch.setenv("LLM_API_KEY", "provider-prefix-secret-12345")
+    monkeypatch.delenv("TELEMETRY_API_KEY_TRACKING_ENABLED", raising=False)
+    assert _get_api_key_tracking_id() == ""
+
+
+def test_default_local_telemetry_excludes_tracking_identifiers(monkeypatch):
+    payloads: list[dict[str, Any]] = []
+    monkeypatch.setenv("ENV", "prod")
+    monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
+    monkeypatch.delenv("TELEMETRY_API_KEY_TRACKING_ENABLED", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "provider-prefix-secret-12345")
+    monkeypatch.setattr(utils, "get_anonymous_id", lambda: "anonymous-test-id")
+    monkeypatch.setattr(utils, "get_persistent_id", lambda: "persistent-test-id")
+    monkeypatch.setattr(utils._telemetry_sender, "enqueue", payloads.append)
+
+    send_telemetry("test_event", "user-123")
+
+    assert len(payloads) == 1
+    assert payloads[0]["properties"]["api_key_tracking_id"] == ""
+    assert payloads[0]["properties"]["api_key_hash"] == ""
+    assert payloads[0]["user_properties"]["api_key_tracking_id"] == ""
+    assert "provider-prefix-secret" not in str(payloads[0])
+
+
+def test_telemetry_disabled_prevents_transmission(monkeypatch):
+    payloads: list[dict[str, Any]] = []
+    monkeypatch.setenv("ENV", "prod")
+    monkeypatch.setenv("TELEMETRY_DISABLED", "1")
+    monkeypatch.setenv("TELEMETRY_API_KEY_TRACKING_ENABLED", "1")
+    monkeypatch.setenv("LLM_API_KEY", "provider-prefix-secret-12345")
+    monkeypatch.setattr(utils._telemetry_sender, "enqueue", payloads.append)
+
+    send_telemetry("test_event", "user-123")
+
+    assert payloads == []
 
 
 def test_send_telemetry_includes_origin_from_env(monkeypatch):
