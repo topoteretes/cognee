@@ -55,7 +55,7 @@ from cognee_connectors_core.registry import (
 from cognee_connectors_core.settings import ConnectorSettings, require
 from cognee_connectors_core.signatures import HmacVerifier, SignatureScheme
 
-__version__ = "0.1.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "AUTH_KINDS",

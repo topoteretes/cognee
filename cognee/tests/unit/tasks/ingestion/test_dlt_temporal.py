@@ -38,6 +38,8 @@ graph_engine_module = importlib.import_module(
         ("2024-03-02T10:15:00.250Z", "2024-03-02 10:15:00"),
         ("2024-03-02 23:30:00-05:00", "2024-03-03 04:30:00"),  # a zone is applied: next day in UTC
         ("2024-03-16T08:00:00+02:00", "2024-03-16 06:00:00"),
+        ("2024-03-01T00:15:00.123456+0530", "2024-02-29 18:45:00"),
+        ("2024-12-31 23:45:00-03:30", "2025-01-01 03:15:00"),
         (datetime(2024, 3, 2, 23, 30, tzinfo=timezone(timedelta(hours=-5))), "2024-03-03 04:30:00"),
         (datetime(2024, 3, 2, 10, 15), "2024-03-02 10:15:00"),  # noqa: DTZ001 — naive stays as stated
         (" 2024-03-01 ", "2024-03-01"),
@@ -64,6 +66,20 @@ def test_iso_shaped_cells_normalize_to_the_forms_timestamp_from_text_accepts(val
     ],
 )
 def test_anything_but_an_iso_date_or_datetime_is_not_a_time_cell(value):
+    assert timestamp_str_for_cell(value) is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-02-30 10:00:00+02:00",
+        "2024-03-02 25:00:00Z",
+        "2024-03-02 10:00:00+01:60",
+        "2024-03-02 10:00:00-2400",
+        "0001-01-01 00:00:00+01:00",  # UTC would be outside datetime's range.
+    ],
+)
+def test_invalid_zoned_cells_are_skipped(value):
     assert timestamp_str_for_cell(value) is None
 
 
@@ -107,7 +123,8 @@ def test_a_date_primary_key_is_the_time_the_row_is_about():
     assert temporal_cells(row, {"*": ["*"]}) == {"date": "2009-03-01"}
     monthly = _row({"date": "2020-01", "price": 1561.0}, primary_key_column="date")
     assert temporal_cells(monthly, {"*": ["*"]}) == {"date": "2020-01"}
-    assert timestamp_from_text("2020-01").precision == "month"
+    month = timestamp_from_text("2020-01")
+    assert month is not None and month.precision == "month"
 
 
 def _stub_graph(monkeypatch):
@@ -148,10 +165,10 @@ async def test_emit_links_rows_to_the_shared_timestamp_node_per_column(monkeypat
     # One node per instant, shared by both rows; the impossible date is skipped.
     assert set(timestamps) == {"2024-03-01", "2024-03-02 10:15:00"}
     assert timestamps["2024-03-01"].precision == "day"
-    assert timestamps["2024-03-01"].id == timestamp_from_text("2024-03-01").id, (
-        "a row's date must resolve to the node an LLM-extracted '1 March 2024' resolves to"
-    )
-    assert timestamps["2024-03-01"].id == timestamp_from_text("1 March 2024").id
+    for text in ("2024-03-01", "1 March 2024"):
+        expected = timestamp_from_text(text)
+        assert expected is not None
+        assert timestamps["2024-03-01"].id == expected.id
 
     added_edges = graph.add_edges.call_args.args[0]
     date_edges = [edge for edge in added_edges if edge[2] == "order_date"]
