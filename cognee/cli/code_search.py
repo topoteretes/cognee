@@ -309,12 +309,12 @@ def _mermaid_title(source: str) -> str | None:
     return None
 
 
-def handle_diagram_out(results: Any, args: argparse.Namespace) -> None:
+def handle_diagram_out(results: Any, args: argparse.Namespace, *, err: bool = False) -> None:
     """Honor --diagram-out after the results have been printed."""
     path = getattr(args, "diagram_out", None)
     if not path:
         return
     written = write_diagram(results, path)
-    fmt.success(f"Diagram written to {written}")
+    fmt.success(f"Diagram written to {written}", err=err)
     if os.path.splitext(written)[1].lower() in {".html", ".htm"}:
-        fmt.echo("Open it in a browser to see the rendered architecture.")
+        fmt.echo("Open it in a browser to see the rendered architecture.", err=err)

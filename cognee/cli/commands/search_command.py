@@ -110,18 +110,24 @@ Search Types & Use Cases:
             query_type = SearchType[args.query_type]
             code_query = build_code_query(args, args.query_type)
             code_kwargs = {"code_query": code_query} if code_query is not None else {}
+            json_output = args.output_format == "json"
 
             datasets_msg = (
                 f" in datasets {args.datasets}" if args.datasets else " across all datasets"
             )
-            fmt.echo(f"Searching for: '{args.query_text}' (type: {args.query_type}){datasets_msg}")
+            fmt.echo(
+                f"Searching for: '{args.query_text}' (type: {args.query_type}){datasets_msg}",
+                err=json_output,
+            )
 
             # Run the async search function
             async def run_search():
                 try:
                     from cognee.cli.user_resolution import resolve_cli_user
 
-                    user = await resolve_cli_user(getattr(args, "user_id", None))
+                    user = await resolve_cli_user(
+                        getattr(args, "user_id", None), warning_to_stderr=json_output
+                    )
 
                     # session_id=None resolves to the per-dataset default session,
                     # so searches across different datasets never share one session
@@ -143,7 +149,7 @@ Search Types & Use Cases:
             results = asyncio.run(run_search())
 
             # Format and display results
-            if args.output_format == "json":
+            if json_output:
                 fmt.echo(json.dumps(results, indent=2, default=str))
             elif args.output_format == "simple":
                 for i, result in enumerate(results, 1):
@@ -157,7 +163,7 @@ Search Types & Use Cases:
                 # default, so the fallback is always a real type here.
                 print_recall_results(results, args.query_type)
 
-            handle_diagram_out(results, args)
+            handle_diagram_out(results, args, err=json_output)
 
         except Exception as e:
             if isinstance(e, CliCommandInnerException):

@@ -1,6 +1,7 @@
 """Unit tests for cognee.cli.api_dispatch."""
 
 import argparse
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -131,6 +132,56 @@ class TestDispatchRouting:
             "improve",
             "forget",
         }
+
+
+class TestSearchDispatch:
+    @pytest.mark.parametrize("user_id", [None, "550e8400-e29b-41d4-a716-446655440000"])
+    @patch("cognee.cli.api_dispatch.CogneeApiClient")
+    def test_json_stdout_contains_only_the_results(self, MockClient, capsys, user_id):
+        client = MockClient.return_value.__enter__.return_value
+        results = [{"dataset_name": "docs", "search_result": ["answer"]}]
+        client.search.return_value = results
+
+        dispatch(
+            argparse.Namespace(
+                api_url="http://localhost:8000",
+                command="search",
+                user_id=user_id,
+                query_text="question",
+                query_type="CHUNKS",
+                datasets=["docs"],
+                top_k=10,
+                output_format="json",
+            )
+        )
+
+        out, err = capsys.readouterr()
+        assert json.loads(out) == results
+        assert "Searching for:" in err
+        if user_id:
+            assert f"Passing --user-id {user_id}" in err
+
+    @patch("cognee.cli.api_dispatch.CogneeApiClient")
+    def test_pretty_stdout_still_includes_the_search_status(self, MockClient, capsys):
+        client = MockClient.return_value.__enter__.return_value
+        client.search.return_value = ["answer"]
+
+        dispatch(
+            argparse.Namespace(
+                api_url="http://localhost:8000",
+                command="search",
+                query_text="question",
+                query_type="CHUNKS",
+                datasets=["docs"],
+                top_k=10,
+                output_format="pretty",
+            )
+        )
+
+        out, err = capsys.readouterr()
+        assert "Searching for:" in out
+        assert "answer" in out
+        assert not err
 
 
 class TestRecallDispatch:

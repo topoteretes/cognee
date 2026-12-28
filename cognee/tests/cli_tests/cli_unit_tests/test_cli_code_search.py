@@ -298,8 +298,10 @@ def test_recall_command_routes_code_query_through_the_code_scope(_mock_run_patch
     assert "```mermaid" in capsys.readouterr().out
 
 
-def test_json_output_keeps_the_diagram_inline(capsys):
+@pytest.mark.parametrize("write_file", [False, True])
+def test_json_output_keeps_the_diagram_inline(capsys, tmp_path, write_file):
     """--output-format json is for scripting: the diagram stays inside the payload."""
+    out_path = tmp_path / "arch.html"
     with (
         patch("cognee.cli.commands.search_command.asyncio.run", side_effect=_mock_run),
         patch(
@@ -310,11 +312,21 @@ def test_json_output_keeps_the_diagram_inline(capsys):
         mock_cognee = MagicMock()
         mock_cognee.search = AsyncMock(return_value=_search_response())
         with patch.dict(sys.modules, {"cognee": mock_cognee}):
-            SearchCommand().execute(_args(diagram="mermaid", output_format="json"))
-    out = capsys.readouterr().out
-    # The status line precedes the JSON document, which starts on its own line.
-    payload = json.loads(out[out.index("\n[") + 1 :])
+            SearchCommand().execute(
+                _args(
+                    diagram="mermaid",
+                    diagram_out=str(out_path) if write_file else None,
+                    output_format="json",
+                )
+            )
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
     assert payload[0]["search_result"][0]["diagram"]["format"] == "mermaid"
+    assert "Searching for:" in err
+    if write_file:
+        assert out_path.is_file()
+        assert f"Diagram written to {out_path}" in err
+        assert "Open it in a browser" in err
 
 
 def test_code_query_help_lists_every_retriever_operation():
@@ -327,6 +339,31 @@ def test_code_query_help_lists_every_retriever_operation():
     help_text = next(action.help for action in parser._actions if action.dest == "code_query")
     for operation in ("ask", "search", "neighbors", "subgraph", "flows", "hubs", "capabilities"):
         assert operation in help_text
+
+
+def test_search_json_keeps_unknown_user_warning_off_stdout(capsys):
+    import cognee
+    from cognee.infrastructure.databases.exceptions import EntityNotFoundError
+
+    user_id = "550e8400-e29b-41d4-a716-446655440000"
+    default_user = MagicMock()
+    results = ["answer"]
+    with (
+        patch.object(cognee, "search", AsyncMock(return_value=results)) as search,
+        patch(
+            "cognee.modules.users.methods.get_user",
+            AsyncMock(side_effect=EntityNotFoundError("User not found")),
+        ),
+        patch(
+            "cognee.modules.users.methods.get_default_user", AsyncMock(return_value=default_user)
+        ),
+    ):
+        SearchCommand().execute(_args(query_type="CHUNKS", user_id=user_id, output_format="json"))
+
+    assert search.await_args.kwargs["user"] is default_user
+    out, err = capsys.readouterr()
+    assert json.loads(out) == results
+    assert f"User {user_id} not found" in err
 
 
 def test_print_code_results_reports_navigation_truncation(capsys):
