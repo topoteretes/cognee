@@ -199,3 +199,22 @@ def test_a_schema_without_the_keys_is_rebuilt_flat(schema):
 
     assert _edge_field_types(rebuilt) == {}
     assert _identity_field_types(_nested(rebuilt, "workers")) == {}
+
+
+def test_single_value_literal_edge_survives_round_trip():
+    class SingleEdgeGraph(DataPoint):
+        people: list[Person] = []
+        ties: list[Edge[Person, Person, Literal["friends_with"]]] = []
+
+    schema = graph_model_to_graph_schema(SingleEdgeGraph)
+    assert schema["$defs"]["TiesEdge"]["properties"]["relationship_type"]["const"] == "friends_with"
+
+    rebuilt = graph_schema_to_graph_model(json.loads(json.dumps(schema)))
+    person = _nested(rebuilt, "people")
+    assert _edge_field_types(rebuilt)["ties"] == (person, person, Literal["friends_with"])
+
+    ann, bob = person(name="Ann"), person(name="Bob")
+    ok = rebuilt(ties=[{"source": ann, "target": bob, "relationship_type": "friends_with"}])
+    assert ok.ties[0].relationship_type == "friends_with"
+    with pytest.raises(ValidationError):
+        rebuilt(ties=[{"source": ann, "target": bob, "relationship_type": "enemies"}])
