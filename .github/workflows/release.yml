@@ -198,6 +198,8 @@ jobs:
     name: Release Docker Image from ${{ github.ref_name }}
     permissions:
       contents: read
+      id-token: write       # OIDC: signing attestations
+      attestations: write   # Persist the SLSA build provenance attestation
     runs-on: ubuntu-latest
 
     steps:
@@ -217,6 +219,7 @@ jobs:
 
       - name: Build and push Dev Docker Image
         if: ${{ github.ref_name == 'dev' }}
+        id: build-dev-image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
@@ -232,8 +235,20 @@ jobs:
           cache-from: type=registry,ref=cognee/cognee:buildcache
           cache-to: type=registry,ref=cognee/cognee:buildcache,mode=max
 
+      # Signed SLSA provenance for the pushed image, verifiable with
+      # `gh attestation verify oci://index.docker.io/cognee/cognee:<tag> --owner topoteretes`
+      # (issue #7350). The BuildKit provenance/SBOM above are unsigned.
+      - name: Attest cognee image provenance (dev)
+        if: ${{ github.ref_name == 'dev' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: index.docker.io/cognee/cognee
+          subject-digest: ${{ steps.build-dev-image.outputs.digest }}
+          push-to-registry: true
+
       - name: Build and push Main Docker Image
         if: ${{ github.ref_name == 'main' }}
+        id: build-main-image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
@@ -250,8 +265,20 @@ jobs:
           cache-from: type=registry,ref=cognee/cognee:buildcache
           cache-to: type=registry,ref=cognee/cognee:buildcache,mode=max
 
+      # Signed SLSA provenance for the pushed image, verifiable with
+      # `gh attestation verify oci://index.docker.io/cognee/cognee:<tag> --owner topoteretes`
+      # (issue #7350). The BuildKit provenance/SBOM above are unsigned.
+      - name: Attest cognee image provenance (main)
+        if: ${{ github.ref_name == 'main' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: index.docker.io/cognee/cognee
+          subject-digest: ${{ steps.build-main-image.outputs.digest }}
+          push-to-registry: true
+
       - name: Build and push Dev UI Docker Image
         if: ${{ github.ref_name == 'dev' }}
+        id: build-dev-ui-image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: ./cognee-frontend
@@ -266,8 +293,20 @@ jobs:
           cache-from: type=registry,ref=cognee/cognee-ui:buildcache
           cache-to: type=registry,ref=cognee/cognee-ui:buildcache,mode=max
 
+      # Signed SLSA provenance for the pushed image, verifiable with
+      # `gh attestation verify oci://index.docker.io/cognee/cognee-ui:<tag> --owner topoteretes`
+      # (issue #7350). The BuildKit provenance/SBOM above are unsigned.
+      - name: Attest cognee-ui image provenance (dev)
+        if: ${{ github.ref_name == 'dev' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: index.docker.io/cognee/cognee-ui
+          subject-digest: ${{ steps.build-dev-ui-image.outputs.digest }}
+          push-to-registry: true
+
       - name: Build and push Main UI Docker Image
         if: ${{ github.ref_name == 'main' }}
+        id: build-main-ui-image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: ./cognee-frontend
@@ -283,6 +322,17 @@ jobs:
             flavour=${{ github.ref_name }}
           cache-from: type=registry,ref=cognee/cognee-ui:buildcache
           cache-to: type=registry,ref=cognee/cognee-ui:buildcache,mode=max
+
+      # Signed SLSA provenance for the pushed image, verifiable with
+      # `gh attestation verify oci://index.docker.io/cognee/cognee-ui:<tag> --owner topoteretes`
+      # (issue #7350). The BuildKit provenance/SBOM above are unsigned.
+      - name: Attest cognee-ui image provenance (main)
+        if: ${{ github.ref_name == 'main' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: index.docker.io/cognee/cognee-ui
+          subject-digest: ${{ steps.build-main-ui-image.outputs.digest }}
+          push-to-registry: true
 
   bump-mcp-lock:
     needs: [release-github, release-pypi-package]
@@ -418,6 +468,8 @@ jobs:
     name: Release MCP Docker Image from ${{ github.ref_name }}
     permissions:
       contents: read
+      id-token: write       # OIDC: signing attestations
+      attestations: write   # Persist the SLSA build provenance attestation
     runs-on: ubuntu-latest
 
     steps:
@@ -462,6 +514,7 @@ jobs:
 
       - name: Build and push Dev MCP Docker Image
         if: ${{ github.ref_name == 'dev' }}
+        id: build-dev-mcp-image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
@@ -477,8 +530,20 @@ jobs:
           cache-from: type=registry,ref=cognee/cognee-mcp:buildcache
           cache-to: type=registry,ref=cognee/cognee-mcp:buildcache,mode=max
 
+      # Signed SLSA provenance for the pushed image, verifiable with
+      # `gh attestation verify oci://index.docker.io/cognee/cognee-mcp:<tag> --owner topoteretes`
+      # (issue #7350). The BuildKit provenance/SBOM above are unsigned.
+      - name: Attest cognee-mcp image provenance (dev)
+        if: ${{ github.ref_name == 'dev' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: index.docker.io/cognee/cognee-mcp
+          subject-digest: ${{ steps.build-dev-mcp-image.outputs.digest }}
+          push-to-registry: true
+
       - name: Build and push Main MCP Docker Image
         if: ${{ github.ref_name == 'main' }}
+        id: build-main-mcp-image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
@@ -495,6 +560,17 @@ jobs:
             flavour=${{ github.ref_name }}
           cache-from: type=registry,ref=cognee/cognee-mcp:buildcache
           cache-to: type=registry,ref=cognee/cognee-mcp:buildcache,mode=max
+
+      # Signed SLSA provenance for the pushed image, verifiable with
+      # `gh attestation verify oci://index.docker.io/cognee/cognee-mcp:<tag> --owner topoteretes`
+      # (issue #7350). The BuildKit provenance/SBOM above are unsigned.
+      - name: Attest cognee-mcp image provenance (main)
+        if: ${{ github.ref_name == 'main' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: index.docker.io/cognee/cognee-mcp
+          subject-digest: ${{ steps.build-main-mcp-image.outputs.digest }}
+          push-to-registry: true
 
   sync-docs-spec:
     needs: release-github
