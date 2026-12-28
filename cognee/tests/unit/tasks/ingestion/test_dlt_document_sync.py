@@ -8,7 +8,10 @@ and a real SQLite store; ``_commit`` stands in for the add pipeline and the clea
 runs once that pipeline completed is awaited after it.
 """
 
+import contextlib
 import importlib
+import shutil
+import sqlite3
 from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
@@ -17,7 +20,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, insert, select
+from sqlalchemy import delete, event, insert, select
 
 from cognee.infrastructure.databases.relational.sqlalchemy.SqlAlchemyAdapter import (
     SQLAlchemyAdapter,
@@ -29,6 +32,9 @@ from cognee.tasks.ingestion.dlt_utils import DOCUMENT_SOURCE_ATTR
 ingest = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
 resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
 unique_id_module = importlib.import_module("cognee.modules.data.methods.get_unique_data_id")
+carry = importlib.import_module(
+    "cognee.modules.migrations.versions.carry_documents_of_shared_dlt_staging"
+)
 by_ids_module = importlib.import_module("cognee.modules.data.methods.get_dataset_data_by_ids")
 
 USER = SimpleNamespace(id=UUID(int=1), tenant_id=None)
@@ -155,6 +161,7 @@ async def sync(tmp_path, monkeypatch):
     run.resource = resource
     run.sources = lambda sources: sync_sources(sources, True, DATASET)
     run.engine = engine
+    run.root = tmp_path
     run.stored = lambda dataset_id=DATASET: _stored(engine, dataset_id)
     run.names = lambda: _names(engine)
     run.forget = lambda key: _forget_key(engine, key)
@@ -702,3 +709,170 @@ async def _store_rows(engine, dataset_id, count):
         )
         await session.commit()
     return ids
+
+
+# ── documents carried from shared name-keyed staging ─────────────────────────
+
+
+def _start_staging_over(root):
+    """What a dataset that shared the staging of its name meets after the upgrade: the
+    shared staging stayed with the name, so its staging under its id starts empty."""
+    for path in root.glob(f"dlt_database_{DATASET.hex}*"):
+        path.unlink()
+    shutil.rmtree(root / "p", ignore_errors=True)
+
+
+async def _carry(root, keys, source="notes"):
+    """Record what carry_documents_of_shared_dlt_staging records for the dataset."""
+    config = SimpleNamespace(db_provider="sqlite", db_path=str(root))
+    await carry._record(
+        config, f"dlt_database_{DATASET.hex}", DATASET, {(source, "docs", key) for key in keys}
+    )
+
+
+def _carried(root):
+    with contextlib.closing(sqlite3.connect(root / f"dlt_database_{DATASET.hex}")) as conn:
+        rows = conn.execute("SELECT external_id FROM _cognee_carried_documents").fetchall()
+    return sorted(row[0] for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_without_a_carry_staging_that_starts_over_loses_what_a_sync_misses(sync):
+    """Why documents are carried: a partial sync into staging that starts empty forgets the
+    stored documents it does not stage."""
+    await sync([_row(key) for key in "abc"])
+    _start_staging_over(sync.root)
+
+    await sync([_row("d")])
+
+    assert sorted(await sync.stored()) == ["d"]
+
+
+@pytest.mark.asyncio
+async def test_a_partial_sync_keeps_the_carried_documents(sync):
+    await sync([_row(key) for key in "abc"])
+    before = await sync.stored()
+    _start_staging_over(sync.root)
+    await _carry(sync.root, "abc")
+
+    partial = await sync([_row("d")])
+
+    assert partial.forgotten == set()
+    after = await sync.stored()
+    assert sorted(after) == ["a", "b", "c", "d"]
+    assert all(after[key] == before[key] for key in "abc")
+    assert _carried(sync.root) == ["a", "b", "c"]
+
+
+@pytest.mark.asyncio
+async def test_a_carried_document_staged_again_is_tracked_as_usual(sync):
+    await sync([_row(key) for key in "abc"])
+    before = await sync.stored()
+    _start_staging_over(sync.root)
+    await _carry(sync.root, "abc")
+
+    edited = await sync([_row("a", "v2")])
+
+    assert edited.forgotten == {before["a"]}
+    assert _carried(sync.root) == ["b", "c"]
+
+    await sync([{"id": "a", "_deleted": True}])
+
+    assert sorted(await sync.stored()) == ["b", "c"]
+
+
+@pytest.mark.asyncio
+async def test_a_carried_document_read_in_a_whole_table_is_tracked_as_usual(sync):
+    """A table read whole (here: a stored document without an id) has no staged keys to
+    match, but a carried document whose row was read again was staged all the same: its
+    edit replaces it rather than standing next to it until a replace load."""
+    await sync([_row(key) for key in "abc"])
+    before = await sync.stored()
+    _start_staging_over(sync.root)
+    await _carry(sync.root, "abc")
+    legacy = SimpleNamespace(
+        data_id=uuid4(),
+        label="legacy",
+        system_metadata={"source": "notes", "title": "legacy", "table_name": "docs"},
+    )
+    await _commit(sync.engine, [legacy])
+
+    edited = await sync([_row("a", "v2")])
+
+    assert edited.forgotten == {before["a"], legacy.data_id}
+    assert _carried(sync.root) == ["b", "c"]
+    after = await sync.stored()
+    assert sorted(after) == ["a", "b", "c"]
+    assert after["a"] != before["a"]
+
+
+@pytest.mark.asyncio
+async def test_a_replace_load_stops_carrying_its_table(sync):
+    """A replace load stages the whole table: what it does not stage is gone at the source."""
+    dlt = pytest.importorskip("dlt")
+    await sync([_row(key) for key in "abc"])
+    _start_staging_over(sync.root)
+    await _carry(sync.root, "abc")
+
+    @dlt.resource(name="docs", write_disposition="replace")
+    def docs():
+        yield _row("d")
+
+    await sync.source(docs())
+
+    assert sorted(await sync.stored()) == ["d"]
+    assert _carried(sync.root) == []
+
+
+@pytest.mark.asyncio
+async def test_on_postgres_carried_documents_are_read_on_the_sync_read_connection(
+    tmp_path, monkeypatch
+):
+    """Every document sync asks for carried documents. On PostgreSQL the carried table is
+    in the staging database the staged rows are read from, so it is asked on that
+    connection rather than on one opened for it (here SQLite with ``public`` attached)."""
+    public = tmp_path / "public.db"
+    with contextlib.closing(sqlite3.connect(public)) as conn:
+        conn.execute(
+            "CREATE TABLE _cognee_carried_documents (dataset_id VARCHAR, source VARCHAR, "
+            "table_name VARCHAR, external_id VARCHAR)"
+        )
+        conn.execute(
+            "INSERT INTO _cognee_carried_documents VALUES (?, 'notes', 'brain.docs', 'a')",
+            (str(DATASET),),
+        )
+        conn.commit()
+
+    def unexpected(_staged):
+        raise AssertionError("opened a connection of its own")
+
+    monkeypatch.setattr(ingest, "_staging_database_connection", unexpected)
+    staged = SimpleNamespace(
+        relational_config=SimpleNamespace(db_provider="postgres"),
+        schema={"brain.docs": {}},
+    )
+    engine = ingest.create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'staging.db'}")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def attach_public(dbapi_connection, _record):
+        dbapi_connection.execute(f"ATTACH DATABASE '{public}' AS public")
+
+    try:
+        async with engine.begin() as conn:
+            carried = await ingest.carried_documents(staged, DATASET, "notes", conn)
+    finally:
+        await engine.dispose()
+
+    assert carried == {("brain.docs", "a")}
+
+
+@pytest.mark.asyncio
+async def test_documents_carried_for_another_source_keep_nothing_of_this_one(sync):
+    await sync([_row(key) for key in "abc"])
+    _start_staging_over(sync.root)
+    await _carry(sync.root, "abc", source="drive")
+
+    await sync([_row("d")])
+
+    assert sorted(await sync.stored()) == ["d"]
+    assert _carried(sync.root) == ["a", "b", "c"]

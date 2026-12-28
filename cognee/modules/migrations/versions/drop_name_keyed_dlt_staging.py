@@ -25,8 +25,9 @@ is not compared with the dataset. Unclaimed staging stays in place.
 Staging several datasets claim stays in place too, with its pipeline directories: whose
 rows it holds is not known, and that is no reason to stop the datasets' writes. The entry
 logs which datasets they are and completes. Each of them stages from the beginning under
-its id. A database or CSV import does not notice; a document source's next sync forgets
-the stored documents it does not stage again.
+its id. A database or CSV import does not notice. The documents a document source stored
+are carried by the next entry, ``carry_documents_of_shared_dlt_staging``, so its next
+sync does not forget the ones it does not stage again.
 
 After a hand-over dlt restores state from the database, so its old working directories
 can go. A dataset that has already staged under its id keeps that copy.
@@ -544,8 +545,9 @@ async def migrate(context: MigrationContext) -> None:
                     "Several datasets of one name imported into the dlt staging %s, so none "
                     "of them receives it and it is left in place with its pipelines: %s. "
                     "Each stages from the beginning under its id. Database and CSV imports "
-                    "are not affected. A document source's next sync forgets the stored "
-                    "documents it does not import again.",
+                    "are not affected. The documents each holds are carried by "
+                    "carry_documents_of_shared_dlt_staging, so a document source's next sync "
+                    "keeps those it does not import again.",
                     db_name,
                     ", ".join(sorted(str(dataset_id) for dataset_id in owners)),
                 )
