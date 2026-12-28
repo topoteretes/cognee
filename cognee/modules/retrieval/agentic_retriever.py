@@ -24,7 +24,11 @@ from cognee.modules.engine.models.SkillRun import ToolCall as SkillRunToolCall
 from cognee.modules.retrieval.graph_completion_retriever import GraphCompletionRetriever
 from cognee.modules.retrieval.utils.completion import SessionPrompt, generate_completion
 from cognee.modules.retrieval.utils.validate_queries import validate_retriever_input
-from cognee.modules.tools.context import active_skills_var, opened_skills_var
+from cognee.modules.tools.context import (
+    active_skills_var,
+    memory_search_scope_var,
+    opened_skills_var,
+)
 from cognee.modules.tools.errors import (
     ToolInvocationError,
     ToolPermissionError,
@@ -551,6 +555,13 @@ class AgenticRetriever(GraphCompletionRetriever):
         return forced
 
     async def _run_tool_safely(self, call: ToolCall, tool_names: list[str]) -> str:
+        scope_token = memory_search_scope_var.set(
+            {
+                "node_type": self.node_type,
+                "node_name": self.node_name,
+                "node_name_filter_operator": self.node_name_filter_operator,
+            }
+        )
         try:
             result = await execute_tool(
                 user=self.user,
@@ -562,6 +573,8 @@ class AgenticRetriever(GraphCompletionRetriever):
             return str(result) if not isinstance(result, str) else result
         except (ToolScopeError, ToolPermissionError, ToolInvocationError) as exc:
             return f"ERROR: {exc}"
+        finally:
+            memory_search_scope_var.reset(scope_token)
 
 
 def _format_skill_catalog(skills: list[Skill]) -> str:
