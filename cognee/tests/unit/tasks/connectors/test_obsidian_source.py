@@ -276,6 +276,16 @@ def test_the_content_is_the_file_as_read_frontmatter_and_line_endings_included(t
     assert row["content"] == text
 
 
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_empty_frontmatter_does_not_read_metadata_from_the_body(tmp_path, line_ending):
+    text = line_ending.join(("---", "---", "title: Body title", "tags: [body-only]", "---", ""))
+    row = _row(_write(tmp_path / "vault", {}), "Plan.md", text)
+
+    assert row["title"] == "Plan"
+    assert NODE_SET_COLUMN not in row
+    assert row["content"] == text
+
+
 @pytest.mark.parametrize(
     ("text", "title"),
     [
