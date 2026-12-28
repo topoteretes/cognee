@@ -1043,7 +1043,7 @@ def get_datasets_router() -> APIRouter:
         # A key the answer does not hold stays out: `distance` without a query,
         # the stamp keys without a checked checkout, `stampedFiles` with a file.
         response_model_exclude_unset=True,
-        responses={403: {"model": ErrorResponseDTO}},
+        responses={403: {"model": ErrorResponseDTO}, 404: {"model": ErrorResponseDTO}},
     )
     async def read_dataset_lessons(
         payload: LessonsPayloadDTO,
@@ -1114,6 +1114,8 @@ def get_datasets_router() -> APIRouter:
 
         ## Error Codes
         - **403 Forbidden**: Dataset doesn't exist or user doesn't have read access
+        - **404 Not Found**: A query on a dataset with no searchable memory, with the
+          same detail a search of it returns (what is missing and what to run)
         """
         send_telemetry(
             "Datasets API Endpoint Invoked",

@@ -528,7 +528,9 @@ class datasets:
         project's checkout on this machine: when enola can read it, each lesson of
         the project says whether the code it names changed. Requires read access and
         always runs locally; a dataset that does not exist or that the user may not
-        read raises ``PermissionDeniedError``. The answer is described on
+        read raises ``PermissionDeniedError``. A query on a dataset with no searchable
+        memory raises ``NoSearchableMemoryError``, as a search of it does. The answer is
+        described on
         ``cognee.modules.session_distillation.lessons.read_lessons``.
         """
         from cognee.modules.session_distillation.lessons import read_lessons
