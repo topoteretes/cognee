@@ -18,7 +18,8 @@ Hard rules enforced here:
 - Identifier-bearing provider/model settings are bucketed as 'redacted'
   before grouping, so custom deployment names cannot stop the daily export.
 - A post-write guard fails the job if any output header matches the
-  denylist or any cell matches identifier patterns (email, UUID, ak_ hash).
+  denylist or any cell matches identifier patterns (email, UUID, ak_ hash,
+  hmac: label).
 
 Output: telemetry_aggregates/*.csv covering the last WINDOW_DAYS days
 (default 70, so the analyzer can compute week-over-week and month-over-month
@@ -44,6 +45,9 @@ CELL_PATTERNS = (
     re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"),  # email
     re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"),  # uuid
     re.compile(r"\bak_[0-9a-f]{16,}\b"),  # key hash
+    # A label hashed by a wrapped build. No cognee code emits these, and each one
+    # splits a single setup into its own row.
+    re.compile(r"\bhmac:"),
     # A filesystem path with a system/account directory or a drive letter: a
     # model, provider setting, or local socket path must not enter aggregates.
     re.compile(r"(^|[^A-Za-z0-9])(/Users/|/home/|/root/|[A-Za-z]:\\)[^\s,;]*"),
@@ -128,9 +132,6 @@ _ENDPOINT = (
     "regexp_replace(regexp_replace(endpoint, '^(\\S+) /\\S*:None/', '\\1 /'), "
     "'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', '{id}', 'g')"
 )
-# Surface the event came from: 'sdk' (the default), 'api', 'cli', 'mcp' (set by each
-# entrypoint since SDK-775), 'cloud' (set by the managed cloud). Safe enum.
-_ORIGIN = "coalesce(json_extract_string(properties, '$.telemetry_origin'), 'unknown')"
 # Normalized version: strip the -local suffix so builds compare cleanly.
 _VERSION = "coalesce(regexp_replace(cognee_version, '-local$', ''), 'unknown')"
 # Whether the LLM was usable (a key set, or a provider that needs none). A keyless
@@ -152,15 +153,20 @@ def _closed_value(
     ``missing`` (``unknown`` by default) when the event lacks the field — a
     build before it, or a field sent only when there is something to say —
     ``redacted`` when the value is outside ``pattern`` (a fork, a typo, free
-    text), so an unexpected value can neither stop the export nor carry an
-    identifier.
+    text) or looks like an identifier, so an unexpected value can neither stop
+    the export nor carry an identifier.
     """
     value = f"json_extract_string(properties, '$.{property_path}')"
     return (
         f"CASE WHEN {value} IS NULL THEN '{missing}' "
+        f"WHEN regexp_matches(lower({value}), '{_SQL_CELL_PATTERN}') THEN 'redacted' "
         f"WHEN regexp_matches({value}, '{pattern}') THEN {value} ELSE 'redacted' END"
     )
 
+
+# Surface the event came from: 'sdk' (the default), 'api', 'cli', 'mcp' (set by each
+# entrypoint since SDK-775), 'cloud' (set by the managed cloud).
+_ORIGIN = _closed_value("telemetry_origin")
 
 # Class names use the same validation/bucketing rule as other closed values.
 _EXCEPTION_TYPE = _closed_value("exception_type", "^[A-Za-z_][A-Za-z0-9_]*$")
