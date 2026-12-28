@@ -60,7 +60,10 @@ def _endpoint(request) -> str:
     # strip it so those installs keep reporting without leaking the mount name.
     root_path = getattr(request, "scope", None)
     root_path = root_path.get("root_path") if isinstance(root_path, dict) else None
-    if isinstance(root_path, str) and root_path and path.startswith(root_path + "/"):
+    root_path = root_path.rstrip("/") if isinstance(root_path, str) else ""
+    if root_path and path == root_path:
+        path = "/"
+    elif root_path and path.startswith(root_path + "/"):
         path = path[len(root_path) :]
     if not _is_cognee_path(path):
         return f"{method} {CUSTOM_ROUTE}"

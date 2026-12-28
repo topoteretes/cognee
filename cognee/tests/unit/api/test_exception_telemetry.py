@@ -372,6 +372,8 @@ class TestRealRoutesOverHttp:
         ("/health/detailed", {}, "", "POST /health/detailed"),
         ("/omp/x", {}, "", "POST /omp/x"),
         ("/cognee/api/v1/search", {}, "/cognee", "POST /api/v1/search"),
+        ("/cognee/api/v1/search", {}, "/cognee/", "POST /api/v1/search"),
+        ("/cognee", {}, "/cognee", "POST /"),
         ("/internal/billing/tenants/acme/invoices", {"tenant": "acme"}, "", "POST custom"),
         ("/myapp/secret-admin-panel", {}, "", "POST custom"),
         ("/myapp/api/v1/secret-panel", {}, "", "POST custom"),
