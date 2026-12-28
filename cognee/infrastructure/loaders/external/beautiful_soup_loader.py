@@ -5,6 +5,7 @@ from web pages using BeautifulSoup or Playwright for JavaScript-rendered pages. 
 supports robots.txt handling, rate limiting, and custom extraction rules.
 """
 
+import copy
 from dataclasses import dataclass
 from typing import Any
 
@@ -323,6 +324,43 @@ class BeautifulSoupLoader(LoaderInterface):
         if not rule.selector:
             return "", []
 
+        def _extract_text_with_block_separators(tag):
+            copy_tag = copy.copy(tag)
+            block_tags = [
+                "br",
+                "p",
+                "h1",
+                "h2",
+                "h3",
+                "h4",
+                "h5",
+                "h6",
+                "li",
+                "tr",
+                "td",
+                "th",
+                "article",
+                "aside",
+                "blockquote",
+                "dd",
+                "div",
+                "dl",
+                "dt",
+                "footer",
+                "header",
+                "main",
+                "nav",
+                "ol",
+                "pre",
+                "section",
+                "ul",
+            ]
+            for child in copy_tag.find_all(block_tags):
+                if child.parent is not None:
+                    child.insert_before(" ")
+                    child.insert_after(" ")
+            return copy_tag.get_text().strip()
+
         if rule.all:
             nodes = soup.select(rule.selector)
             pieces = []
@@ -336,7 +374,7 @@ class BeautifulSoupLoader(LoaderInterface):
                         pieces.append(val.strip())
                         used_nodes.append(el)
                 else:
-                    text = el.get_text(strip=True)
+                    text = _extract_text_with_block_separators(el)
                     if text:
                         pieces.append(text)
                         used_nodes.append(el)
@@ -350,4 +388,4 @@ class BeautifulSoupLoader(LoaderInterface):
             if rule.attr:
                 val = " ".join(el.get_attribute_list(rule.attr))
                 return val.strip(), [el]
-            return el.get_text(strip=True), [el]
+            return _extract_text_with_block_separators(el), [el]
