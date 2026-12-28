@@ -30,16 +30,13 @@ UNMATCHED_ROUTE = "unmatched"
 # under this label: their names are the host's content, not ours.
 CUSTOM_ROUTE = "custom"
 
-# Cognee's own top-level prefixes. ``/api/v1`` is matched anywhere in the path so
-# an app that mounts cognee under a sub-path (``/cognee/api/v1/...``) still reports.
-_OWN_PREFIXES = ("/health", "/omp")
-_API_PREFIX = "/api/v1/"
+# Cognee's own top-level prefixes (see the routers included in cognee/api/client.py).
+_OWN_PREFIXES = ("/api/v1", "/health", "/omp")
 
 
 def _is_cognee_path(path: str) -> bool:
-    if path == "/" or any(path == p or path.startswith(p + "/") for p in _OWN_PREFIXES):
-        return True
-    return _API_PREFIX in path + "/"
+    """True for ``/`` and for paths equal to, or nested under, an own prefix."""
+    return path == "/" or any(path == p or path.startswith(p + "/") for p in _OWN_PREFIXES)
 
 
 def _endpoint(request) -> str:
@@ -59,6 +56,12 @@ def _endpoint(request) -> str:
     path = getattr(getattr(request, "url", None), "path", None)
     if not path:
         return f"{method} {UNMATCHED_ROUTE}"
+    # An app that mounts cognee under a sub-path reports it as ``root_path``;
+    # strip it so those installs keep reporting without leaking the mount name.
+    root_path = getattr(request, "scope", None)
+    root_path = root_path.get("root_path") if isinstance(root_path, dict) else None
+    if isinstance(root_path, str) and root_path and path.startswith(root_path + "/"):
+        path = path[len(root_path) :]
     if not _is_cognee_path(path):
         return f"{method} {CUSTOM_ROUTE}"
     params = dict(getattr(request, "path_params", None) or {})
