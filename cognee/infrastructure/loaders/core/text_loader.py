@@ -9,6 +9,25 @@ from cognee.infrastructure.loaders.LoaderInterface import LoaderInterface, Loade
 from cognee.infrastructure.loaders.store_derived_text import store_derived_text
 
 
+def _read_utf32_le_or_utf16_le_text(file_path: str) -> str:
+    """Read the ambiguous ``ff fe 00 00`` prefix as UTF-32 LE or UTF-16 LE.
+
+    The prefix is both a UTF-32 LE BOM and a UTF-16 LE BOM followed by a first
+    U+0000 code unit. UTF-32 keeps precedence when both strict decodings are
+    valid; when it rejects the bytes, UTF-16 is the only other reading of that
+    prefix and decides whether the file is text.
+    """
+    try:
+        with open(file_path, encoding="utf-32-le") as f:
+            return f.read().removeprefix("\ufeff")
+    except UnicodeDecodeError as utf32_error:
+        try:
+            with open(file_path, encoding="utf-16-le") as f:
+                return f.read().removeprefix("\ufeff")
+        except UnicodeDecodeError:
+            raise utf32_error
+
+
 class TextLoader(LoaderInterface):
     """
     Core text file loader that handles basic text file formats.
@@ -91,10 +110,13 @@ class TextLoader(LoaderInterface):
         if encoding is None:
             encoding = bom_codec or "utf-8"
         try:
-            with open(file_path, encoding=encoding) as f:
-                content = f.read()
-            if bom_codec:
-                content = content.removeprefix("\ufeff")
+            if bom_codec == "utf-32-le":
+                content = _read_utf32_le_or_utf16_le_text(file_path)
+            else:
+                with open(file_path, encoding=encoding) as f:
+                    content = f.read()
+                if bom_codec:
+                    content = content.removeprefix("\ufeff")
         except UnicodeDecodeError as error:
             # This loader is the content-detection fallback, so a binary file
             # whose bytes the sniffer reads as text/plain (a .dmg, an archive)
