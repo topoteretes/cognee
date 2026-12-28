@@ -26,7 +26,7 @@ from cognee.tasks.ingestion.dlt_utils import (
 logger = get_logger("obsidian_connector")
 
 # Obsidian's own frontmatter: a "---" line first in the file, the YAML, then the next "---" line.
-_FRONTMATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+_FRONTMATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
 # Frontmatter keys that hold a note's tags. Obsidian's current key is "tags", "tag" is its
 # older spelling.
 _TAG_KEYS = ("tags", "tag")
