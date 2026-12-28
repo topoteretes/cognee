@@ -1986,7 +1986,7 @@ requires-dist = [
     { name = "dlt", extras = ["sqlalchemy"], specifier = ">=1.9.0,<1.31" },
     { name = "docling", marker = "extra == 'docling-full'", specifier = ">=2.116,<3" },
     { name = "docling-slim", extras = ["convert-core", "format-pdf", "format-office", "format-opendocument", "format-html", "format-email", "format-markdown", "format-latex"], marker = "extra == 'docling'", specifier = ">=2.116,<3" },
-    { name = "enola-cli", specifier = "==0.5.9" },
+    { name = "enola-cli", specifier = "==0.5.11" },
     { name = "evernote-plus", marker = "extra == 'evernote'", specifier = "==1.28.1.dev2" },
     { name = "faker", marker = "extra == 'capture-scrub'", specifier = ">=40.39.0,<41" },
     { name = "fakeredis", extras = ["lua"], specifier = ">=2.32.0" },
@@ -3640,16 +3640,16 @@ wheels = [
 
 [[package]]
 name = "enola-cli"
-version = "0.5.9"
+version = "0.5.11"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b4/6a/c50c2104d8a182724e02392e567cee6a1075faecdd28304cc6bcf721237a/enola_cli-0.5.9-py3-none-macosx_12_0_arm64.whl", hash = "sha256:ef2e07b11c7858feaa99e888f49812bf67c9b1b8b98e145e289e811bf849a386", size = 15633764, upload-time = "2026-12-16T20:38:47.713Z" },
-    { url = "https://files.pythonhosted.org/packages/02/31/cbe0aa4250127169f544bd105d74afdd33855fcb6eb4daeaa79f6eaf7a66/enola_cli-0.5.9-py3-none-macosx_12_0_x86_64.whl", hash = "sha256:cefeb290beb05c228fc08f75242edfd81ce2960566a8fb925b0e8808fb47ccd0", size = 16584495, upload-time = "2026-12-16T20:38:50.89Z" },
-    { url = "https://files.pythonhosted.org/packages/b0/f3/b71de15d3d796a12ac33cfc4abe05424ef36686e0629c676249752b7b7fd/enola_cli-0.5.9-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:47be45fb66bb27b63ad47b38b1c24cc064e7cbdb6a1c4009e949592cb9c9103d", size = 15127232, upload-time = "2026-12-16T20:38:53.615Z" },
-    { url = "https://files.pythonhosted.org/packages/43/10/ca6ced10ea13a673c3c453ee52250f25cbca2d92f65f3aaa6ee5b9918e45/enola_cli-0.5.9-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:3377c000c16984827040feb6b3e3423cf750b6729a740358f353fc9b129b3ae8", size = 16550413, upload-time = "2026-12-16T20:38:56.221Z" },
-    { url = "https://files.pythonhosted.org/packages/3e/03/153bc39650cea504c2ed09754cd188925d05bd6a1c8cf77b3b50f2579ebe/enola_cli-0.5.9-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:d72535654066531ab391e6a9673e65198fd7198e48b54b8fb8b5021b63ed8f38", size = 15127583, upload-time = "2026-12-16T20:38:58.805Z" },
-    { url = "https://files.pythonhosted.org/packages/85/5e/a07aa6bd595dd6dc32f96cb0813f835486ea9baa994c6af1790e5ce0bfc9/enola_cli-0.5.9-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:5b8da50fd2dd690a41501d0790c858d855c0dfc0362182428ef37185151c0be0", size = 16548121, upload-time = "2026-12-16T20:39:01.798Z" },
-    { url = "https://files.pythonhosted.org/packages/50/ad/357c73268a7569509c4bbe73e73dbc5b812b2a8ad81a064be3396e93674c/enola_cli-0.5.9-py3-none-win_amd64.whl", hash = "sha256:646401d3cbf138beaaf0ba5a866633420a89e7be45f8856d7ca247e3d0d99b53", size = 16783835, upload-time = "2026-12-16T20:39:04.924Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/24/8a9c685bad612126ea482a8b76f856b6a33c4954fa83fe7f23361db136f8/enola_cli-0.5.11-py3-none-macosx_12_0_arm64.whl", hash = "sha256:7a11b0a60c5ae65678655ddb089e3a91833fa836ccd4bd717d060caeea34af5b", size = 15943692, upload-time = "2026-12-27T19:00:48.853Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/9a/df37a21149fd04bb25c9da011f2a69a4afc2b39a7afbe7a2082cc350c254/enola_cli-0.5.11-py3-none-macosx_12_0_x86_64.whl", hash = "sha256:9d7bb4962ba4337b91c6c6d15327d04c2257b144b85d6c205fe2169f4486ee01", size = 16923153, upload-time = "2026-12-27T19:00:52.22Z" },
+    { url = "https://files.pythonhosted.org/packages/3b/cc/fdbdc27b51afdbc372663ca69d9c172aa6d89d70557fe5dec790ef7b4779/enola_cli-0.5.11-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:e72d5483d30630b8bc3ac65292c4237c91631a955492b219b049361f8fbac813", size = 15435420, upload-time = "2026-12-27T19:00:55.409Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/7a/827e3168fdabe57f0bf342d08d872f4c351f92fdfa800ae9d3e3dd52c998/enola_cli-0.5.11-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:89da8ac2cfe3cbe569c7f4eedc3b9e0e55aa81206825dca725f50886b6b1a2d3", size = 16891220, upload-time = "2026-12-27T19:00:58.489Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/f0/207055b8df75ad3716032aef7e06748792fe57b1858f09436c145e4e5f20/enola_cli-0.5.11-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:242bef3ee9a9d66d33bd5899e009694e7a6c247d704a88f9f35eae18cdfdb9f0", size = 15436360, upload-time = "2026-12-27T19:01:01.502Z" },
+    { url = "https://files.pythonhosted.org/packages/1f/98/b19305e503bae444871366148d7cadf543038d1ae390fe43b6c3c187ba7f/enola_cli-0.5.11-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:c2d7419ed3ebc14a1b3f0499ab576032252c2ff5922c4bf4b909bbfac8f85998", size = 16890462, upload-time = "2026-12-27T19:01:04.614Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/fa/541f4aafa08ab7e66e891584de445bdc8041a36edd5bf8f3ab29f37ca358/enola_cli-0.5.11-py3-none-win_amd64.whl", hash = "sha256:707747b36d00bcf3fd3f0c8230a81477a74565762f1d40454f669978d7d285c4", size = 17126683, upload-time = "2026-12-27T19:01:07.812Z" },
 ]
 
 [[package]]
