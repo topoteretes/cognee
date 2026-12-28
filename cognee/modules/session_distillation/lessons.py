@@ -20,11 +20,16 @@ from typing import Literal, get_args
 from uuid import UUID
 
 from cognee.context_global_variables import set_database_global_context_variables
+from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.vector import get_vector_engine_async
+from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
 from cognee.infrastructure.files.utils.open_data_file import open_data_file
 from cognee.infrastructure.utils.run_async import run_async
+from cognee.modules.data.methods import count_dataset_data
 from cognee.modules.data.models import Data
 from cognee.modules.improve.constants import SESSION_LEARNINGS_NODE_SET
+from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+from cognee.modules.search.methods.search import DatasetNoDataError, NoSearchableMemoryError
 from cognee.shared.async_utils import gather_with_concurrency_limit
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.code_graph import enola_serve
@@ -121,18 +126,35 @@ async def lesson_distances(dataset, query: str) -> dict[str, float]:
     """The distance of every lesson of the dataset from the query, by lesson id.
 
     Read from the lessons' chunks in the vector store, with no limit; a lesson with
-    several chunks gets its smallest distance.
+    several chunks gets its smallest distance. A dataset with no chunks has nothing to
+    search: it raises the 404 a search of it raises (``NoSearchableMemoryError``), which
+    says what the dataset is missing.
     """
     async with set_database_global_context_variables(dataset.id, dataset.owner_id):
         vector_engine = await get_vector_engine_async()
-        results = await vector_engine.search(
-            "DocumentChunk_text",
-            query_text=query,
-            query_vector=None,
-            limit=None,
-            include_payload=True,
-            node_name=[SESSION_LEARNINGS_NODE_SET],
-        )
+        try:
+            results = await vector_engine.search(
+                "DocumentChunk_text",
+                query_text=query,
+                query_vector=None,
+                limit=None,
+                include_payload=True,
+                node_name=[SESSION_LEARNINGS_NODE_SET],
+            )
+        except CollectionNotFoundError as error:
+            graph_is_empty = await (await get_graph_engine()).is_empty()
+            data_item_count = await count_dataset_data(dataset.id) if graph_is_empty else None
+            missing = NoDataError(f"Dataset '{dataset.name}' has no document chunks to search.")
+            raise NoSearchableMemoryError(
+                [
+                    DatasetNoDataError(
+                        dataset,
+                        missing,
+                        graph_is_empty=graph_is_empty,
+                        data_item_count=data_item_count,
+                    )
+                ]
+            ) from error
     distances: dict[str, float] = {}
     for result in results or []:
         document_id = str((result.payload or {}).get("document_id") or "")
@@ -208,7 +230,8 @@ async def read_lessons(
     answer would hold without ``limit``. ``origin`` is
     ``session`` or ``markdown`` (a first lesson). ``distance`` is None for a lesson
     with no chunk in the vector store, which is every failed lesson: its memory is
-    deleted when it fails (``stored_lessons``). ``gate_status`` is
+    deleted when it fails (``stored_lessons``). A query on a dataset with no chunks at
+    all raises ``NoSearchableMemoryError`` (404), as a search of that dataset does. ``gate_status`` is
     ``passed``, ``failed`` or ``unjudged`` (never put through the quality gate); failed
     lessons are left out unless ``include_failed``. With a ``checkout`` that enola can
     read, each lesson of the project also has ``"stamps"`` (each stamp with its
