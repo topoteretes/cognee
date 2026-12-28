@@ -1,6 +1,6 @@
 """Bounded, evidence-based session summaries with retry-safe graph publication.
 
-In coding distillation (``DISTILLATION_MODE=coding``) a summary also keeps the to-do
+In coding distillation a summary also keeps the to-do
 items its session left unfinished. Its ``Data`` row carries them in
 ``external_metadata`` (the column the dataset listing exposes)::
 
@@ -49,6 +49,7 @@ from cognee.modules.data.models import Data
 from cognee.modules.improve.config import coding_distillation_enabled
 from cognee.modules.pipelines.exceptions import AfterRunHookError
 from cognee.modules.truth_subspace.constants import truth_session_node_set
+from cognee.shared.distillation import DistillationMode
 
 from .distill import load_session_qa_rows, newest_qa_row, resolve_distillation_scope
 from .lesson_store import project_node_sets
@@ -213,7 +214,9 @@ async def load_open_todo_items(
     return open_todo_items(summaries_in_scope(rows, project, exclude_session_id), git_branch)
 
 
-async def publish_session_summary(session_id, dataset, user) -> bool:
+async def publish_session_summary(
+    session_id, dataset, user, *, distillation_mode: DistillationMode | None = None
+) -> bool:
     """Write or refresh the session's one summary document in the dataset.
 
     The first publication adds a document; later ones replace it in place with
@@ -229,6 +232,7 @@ async def publish_session_summary(session_id, dataset, user) -> bool:
     session's own items that are still open keep their ids, and its new items are
     stored with the git branch of its newest turn (see the module docstring).
     """
+    coding = coding_distillation_enabled(distillation_mode)
     scope = await resolve_distillation_scope(session_id=session_id, dataset=dataset, user=user)
     manager = get_session_manager()
     context_rows = await read_session_context_strict(manager, scope.user_id, session_id)
@@ -271,7 +275,6 @@ async def publish_session_summary(session_id, dataset, user) -> bool:
     opened: list[dict] = []
     own_items: list[dict] = []
     earlier_items: list[dict] = []
-    coding = coding_distillation_enabled()
     if coding:
         project = summary_project_node_sets(node_set)
         # What this session closed stays closed: a later publication reads a partial

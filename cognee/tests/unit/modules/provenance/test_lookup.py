@@ -1,3 +1,4 @@
+import itertools
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -385,4 +386,131 @@ async def test_edge_support_reports_kind_and_highest_confidence_of_active_rows(m
         lookup.EdgeSupportRecord(edge_id, extracted_chunk, "extracted", 0.9),
         lookup.EdgeSupportRecord(edge_id, structural_chunk, "structural", None),
     ]
+    await sql_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_entity_evidence_counts_rows_and_links_claims_without_reading_the_graph(monkeypatch):
+    sql_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    sessions = async_sessionmaker(sql_engine, expire_on_commit=False)
+    async with sql_engine.begin() as connection:
+        await connection.run_sync(ProvenanceEdgeEvidence.__table__.create)
+    monkeypatch.setattr(
+        lookup, "get_relational_engine", lambda: SimpleNamespace(get_async_session=sessions)
+    )
+    dataset_id = uuid4()
+    acme, alice, bob, year, chunk, other_chunk = [uuid4() for _ in range(6)]
+
+    def row(source, target, relationship, kind="extracted", **overrides):
+        properties = {
+            "id": uuid4(),
+            "user_id": uuid4(),
+            "dataset_id": dataset_id,
+            "data_id": uuid4(),
+            "chunk_id": chunk,
+            "edge_id": uuid4(),
+            "source_node_id": source,
+            "destination_node_id": target,
+            "relationship_name": relationship,
+            "evidence_kind": kind,
+        }
+        return ProvenanceEdgeEvidence(**(properties | overrides))
+
+    async with sessions() as session:
+        session.add_all(
+            [
+                row(acme, alice, "has_ceo"),
+                row(acme, alice, "has_ceo", chunk_id=other_chunk),  # the same claim, cited twice
+                row(acme, bob, "has_ceo", pipeline_run_id=uuid4()),  # its run never completed
+                row(acme, year, "founded_at"),
+                row(chunk, acme, "contains", kind="structural"),
+                row(chunk, alice, "contains", kind="structural"),
+                row(chunk, uuid4(), "is_part_of", kind="structural"),  # names no entity
+                row(alice, alice, "knows"),  # a claim about itself links nothing
+                row(acme, uuid4(), "has_ceo", dataset_id=uuid4()),  # another dataset
+            ]
+        )
+        await session.commit()
+
+    endpoints = await lookup.get_evidence_endpoints(dataset_id, [str(acme), str(year)])
+    assert len(endpoints) == 5
+    assert set(endpoints.values()) == {
+        (str(acme), str(alice)),
+        (str(acme), str(bob)),
+        (str(acme), str(year)),
+        (str(chunk), str(acme)),
+    }
+
+    everything = await lookup.get_entity_evidence(dataset_id)
+    # Each row counts for the entities it names: a claim for both ends, a statement for its target.
+    assert everything.rows == {
+        str(acme): 5,
+        str(alice): 5,
+        str(bob): 1,
+        str(year): 1,
+    }
+    assert everything.linked == {
+        str(acme): {str(alice), str(bob), str(year)},
+        str(alice): {str(acme)},
+        str(bob): {str(acme)},
+        str(year): {str(acme)},
+    }
+
+    two = await lookup.get_entity_evidence(dataset_id, [str(acme), str(bob), str(uuid4())])
+    assert two.rows == {str(acme): 5, str(bob): 1}
+    # Only a claim between two of the ids asked for links them.
+    assert two.linked == {str(acme): {str(bob)}, str(bob): {str(acme)}}
+
+    assert await lookup.get_entity_evidence(dataset_id, []) == lookup.EntityEvidence({}, {})
+    await sql_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setlimit"), reason="requires Python 3.11+")
+async def test_entity_evidence_for_more_ids_than_sqlite_binds(monkeypatch):
+    class LimitedConnection(sqlite3.Connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+
+    sql_engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:", connect_args={"factory": LimitedConnection}
+    )
+    sessions = async_sessionmaker(sql_engine, expire_on_commit=False)
+    async with sql_engine.begin() as connection:
+        await connection.run_sync(ProvenanceEdgeEvidence.__table__.create)
+    monkeypatch.setattr(
+        lookup, "get_relational_engine", lambda: SimpleNamespace(get_async_session=sessions)
+    )
+    dataset_id = uuid4()
+    entities = [uuid4() for _ in range(1200)]
+    async with sessions() as session:
+        session.add_all(
+            ProvenanceEdgeEvidence(
+                id=uuid4(),
+                user_id=uuid4(),
+                dataset_id=dataset_id,
+                data_id=uuid4(),
+                chunk_id=uuid4(),
+                edge_id=uuid4(),
+                source_node_id=source,
+                destination_node_id=target,
+                relationship_name="supplies",
+                evidence_kind="extracted",
+            )
+            for source, target in itertools.pairwise(entities)
+        )
+        await session.commit()
+
+    # A full read streams more than two pages from one claim query. A scoped
+    # read can find the same link from both endpoints in different ID batches.
+    full = await lookup.get_entity_evidence(dataset_id)
+    scoped = await lookup.get_entity_evidence(dataset_id, [str(entity) for entity in entities])
+    assert full == scoped
+    assert len(full.rows) == len(entities)
+    assert sum(full.rows.values()) == 2 * (len(entities) - 1)
+    assert sum(len(others) for others in full.linked.values()) == 2 * (len(entities) - 1)
+    for source, target in itertools.pairwise(map(str, entities)):
+        assert target in full.linked[source]
+        assert source in full.linked[target]
     await sql_engine.dispose()

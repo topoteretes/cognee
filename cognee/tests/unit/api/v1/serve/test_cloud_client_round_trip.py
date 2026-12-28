@@ -1,4 +1,4 @@
-"""``codegraph_config`` from ``serve()`` to the routes: what the client sends is what they read.
+"""Check that options sent by ``serve()`` reach the corresponding routes.
 
 The client tests fake the server and the route tests fake the client, so neither
 sees the wire between them. Here the real ``CloudClient`` posts its own form to
@@ -105,6 +105,20 @@ def served():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [None, "coding", "default"])
+async def test_remember_session_mode_reaches_server(served, monkeypatch, mode):
+    remember = importlib.import_module("cognee.api.v1.remember.remember").remember
+    state = importlib.import_module("cognee.api.v1.serve.state")
+    monkeypatch.setattr(state, "get_remote_client", lambda: served.client)
+
+    await remember("hello", "docs", session_id="chat", distillation_mode=mode)
+
+    reached = served.remember.await_args.kwargs
+    assert reached["session_id"] == "chat"
+    assert reached.get("distillation_mode") == mode
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("call", ["add", "remember"])
 async def test_declared_repositories_reach_the_call_as_specs(served, call):
     config = {"treat_as_repository": True, "include_documents": False}
@@ -131,9 +145,21 @@ async def test_a_detected_repository_url_reaches_the_call_as_a_string(served, ca
 
 @pytest.mark.asyncio
 async def test_cognify_options_reach_cognify(served):
-    await served.client.cognify(["repos"], codegraph_config={"index_vectors": True})
+    config = {"index_vectors": True, "extract_first_lessons": True}
+    await served.client.cognify(["repos"], codegraph_config=config)
 
-    assert served.cognify.call_args.kwargs["codegraph_config"] == {"index_vectors": True}
+    assert served.cognify.call_args.kwargs["codegraph_config"] == config
+
+
+@pytest.mark.asyncio
+async def test_first_lessons_opt_in_reaches_remember_for_a_local_repository(served):
+    config = {
+        "treat_as_repository": True,
+        "include_documents": False,
+        "extract_first_lessons": True,
+    }
+    await served.client.remember("/srv/repo", "repos", codegraph_config=config)
+    assert served.remember.call_args.kwargs["codegraph_config"] == config
 
 
 @pytest.mark.asyncio

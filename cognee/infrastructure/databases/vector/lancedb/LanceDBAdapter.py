@@ -1614,7 +1614,7 @@ class LanceDBAdapter(VectorDBInterface):
 
         With ``include_vector`` the stored embedding is attached to each result
         under ``payload["vector"]``, as the shared interface specifies; the plain
-        retrieve path drops it.
+        retrieve path does not read it.
         """
         if not data_point_ids:
             # No ids requested. Avoid building an "id IN ()" filter, which lance
@@ -1636,7 +1636,9 @@ class LanceDBAdapter(VectorDBInterface):
         else:
             id_list = ", ".join(f"'{id_}'" for id_ in escaped_ids)
             where_clause = f"id IN ({id_list})"
-        query = collection.query().where(where_clause)
+        # The vector is the widest column by far, so it is read only when asked for.
+        columns = ["id", "payload", "vector"] if include_vector else ["id", "payload"]
+        query = collection.query().where(where_clause).select(columns)
 
         # Convert query results to list format
         results_list = await query.to_list()

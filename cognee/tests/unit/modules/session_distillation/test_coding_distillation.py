@@ -805,7 +805,6 @@ async def test_distill_session_in_coding_mode_judges_each_candidate_by_its_turn(
     ]
     manager = _CodingSessionManager(entries, qa_rows)
     monkeypatch.setattr(distill_module, "get_session_manager", lambda: manager)
-    monkeypatch.setattr(distill_module, "coding_distillation_enabled", lambda: True)
 
     permissions_checked = []
 
@@ -838,7 +837,9 @@ async def test_distill_session_in_coding_mode_judges_each_candidate_by_its_turn(
     monkeypatch.setattr(distill_module, "accept_proposed_lessons", fake_accept)
     monkeypatch.setattr(distill_module, "publish_distilled_lessons", fake_publish)
 
-    result = await distill_module.distill_session("s-1", dataset=DATASET.name, user=USER)
+    result = await distill_module.distill_session(
+        "s-1", dataset=DATASET.name, user=USER, distillation_mode="coding"
+    )
 
     assert result.status == "completed"
     assert permissions_checked == ["write", "delete"]

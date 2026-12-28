@@ -267,6 +267,29 @@ async def test_lost_citations_pending_writes_and_missing_subjects_are_recoverabl
 
 
 @pytest.mark.asyncio
+async def test_cited_nodes_are_checked_in_pages_that_keep_no_chunk_text(setup, monkeypatch):
+    """Whether a conflict's chunks still exist is asked a page at a time, and only their kind is kept."""
+    graph, dataset_id, _ = setup
+    acme = graph.node("Acme")
+    chunks = [
+        graph.node(f"chunk {index}", "DocumentChunk", text="long " * 500) for index in range(7)
+    ]
+    whole = conflict(graph, dataset_id, acme, [], chunks)
+    lost = conflict(graph, dataset_id, acme, [], [*chunks[:2], str(uuid4())])
+    monkeypatch.setattr(read_facts, "NODE_KIND_PAGE_SIZE", 3)
+
+    stored = await read_facts.read_stored_conflicts(graph, dataset_id, None)
+
+    assert stored.ids_to_review == [lost]  # a chunk on a later page is still found missing
+    assert stored.ids_to_drop == []
+    assert whole in stored.by_id
+    id_reads = [filters[0]["id"] for filters in graph.filter_calls if "id" in filters[0]]
+    assert [len(page) for page in id_reads] == [3, 3, 3]  # 7 chunks, the subject, the lost id
+    kinds = await read_facts._read_node_kinds(graph, chunks)
+    assert kinds[chunks[0]] == {"type": "DocumentChunk", "is_internal": None}
+
+
+@pytest.mark.asyncio
 async def test_a_run_reads_the_stored_conflicts_touching_its_entities_or_their_values(setup):
     graph, dataset_id, ctx = setup
     acme, alice, carol, far = [graph.node(name) for name in ("Acme", "Alice", "Carol", "Far")]

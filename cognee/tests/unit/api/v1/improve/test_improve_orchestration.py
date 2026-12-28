@@ -572,6 +572,7 @@ async def test_remote_client_passthrough_forwards_every_option(harness, monkeypa
         build_global_context_index=True,
         build_truth_subspace=True,
         review_conflicts=True,
+        distillation_mode="default",
         run_in_background=True,
     )
 
@@ -582,6 +583,8 @@ async def test_remote_client_passthrough_forwards_every_option(harness, monkeypa
     assert kwargs["build_global_context_index"] is True
     assert kwargs["build_truth_subspace"] is True
     assert kwargs["review_conflicts"] is True
+    assert "review_conflicts_config" not in kwargs
+    assert kwargs["distillation_mode"] == "default"
     assert kwargs["run_in_background"] is True
     assert isinstance(result, ImproveResult)
     assert result.stages == []
@@ -603,8 +606,52 @@ async def test_remote_result_stamps_the_span(harness, monkeypatch):
 
     result = await harness.improve_mod.improve("docs")
 
+    assert "distillation_mode" not in client.improve.await_args.kwargs
     assert result.stage("a").status == "completed"
     assert harness.span.attributes[COGNEE_IMPROVE_STAGES] == "a=completed,b=skipped"
+
+
+@pytest.mark.asyncio
+async def test_distillation_mode_is_local_to_overlapping_runs(harness):
+    from types import SimpleNamespace
+
+    harness.set_config(distillation_mode="coding")
+    release = asyncio.Event()
+    seen = {}
+
+    async def record(inputs):
+        if inputs.dataset_name == "docs":
+            await release.wait()
+        seen[inputs.session_ids[0]] = inputs.config.coding_distillation
+        return StageResult.completed("record")
+
+    harness.use_stages([FakeStage("record", run=record)])
+    background = await harness.improve(
+        session_ids=["chat"], distillation_mode="default", run_in_background=True
+    )
+    try:
+        harness.dataset = SimpleNamespace(id=uuid4(), name="repo", owner_id=harness.user.id)
+        await harness.improve(dataset="repo", session_ids=["code"], distillation_mode="coding")
+        await harness.improve(dataset="repo", session_ids=["inherited"])
+    finally:
+        release.set()
+        await background.wait()
+
+    assert seen == {"chat": False, "code": True, "inherited": True}
+    assert harness.config.coding_distillation is True
+
+    harness.set_config(distillation_mode="")
+    await harness.improve(session_ids=["opt-in"], distillation_mode="coding")
+    assert seen["opt-in"] is True
+    assert harness.config.coding_distillation is False
+
+
+@pytest.mark.asyncio
+async def test_bad_distillation_mode_fails_before_resolving_a_dataset(harness):
+    with pytest.raises(ValueError, match="distillation_mode"):
+        await harness.improve(distillation_mode="codign")
+    assert harness.resolve_calls == []
+    assert harness.operations == []
 
 
 @pytest.mark.asyncio
@@ -618,6 +665,73 @@ async def test_feedback_alpha_kwarg_overrides_config(harness):
 
     await harness.improve(feedback_alpha=0.7)
     assert stage.seen_inputs[1].feedback_alpha == 0.7
+
+
+@pytest.mark.asyncio
+async def test_review_conflicts_config_reaches_the_stages_validated(harness):
+    stage = FakeStage("a")
+    harness.use_stages([stage])
+
+    harness.set_config(review_evidence_rows_per_batch=400, review_concurrent_batches=5)
+    await harness.improve()
+
+    harness.set_config(review_evidence_rows_per_batch=500, review_concurrent_batches=2)
+    await harness.improve(review_conflicts_config={"concurrent_batches": 8})
+
+    first, second = (inputs.review_conflicts_config for inputs in stage.seen_inputs)
+    assert (first.evidence_rows_per_batch, first.concurrent_batches) == (400, 5)
+    assert (second.evidence_rows_per_batch, second.concurrent_batches) == (500, 8)
+
+    for refused in (
+        {"concurrent_batches": 0},
+        {"evidence_rows_per_batch": True},
+        {"evidence_rows_per_batch": "500"},
+        {"batches": 2},
+        [4],
+    ):
+        with pytest.raises(ValueError):
+            await harness.improve(review_conflicts_config=refused)
+    assert len(stage.seen_inputs) == 2  # refused before any stage ran
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [None, {}, {"evidence_rows_per_batch": 5_000}])
+async def test_remote_review_sends_only_the_callers_overrides(harness, monkeypatch, options):
+    from unittest.mock import AsyncMock
+
+    client = AsyncMock()
+    client.improve.return_value = {"stages": []}
+    monkeypatch.setattr(harness.improve_mod, "get_remote_client", lambda: client)
+    harness.set_config(review_evidence_rows_per_batch=400, review_concurrent_batches=5)
+
+    await harness.improve(review_conflicts_config=options)
+
+    assert client.improve.await_args.kwargs.get("review_conflicts_config") == options
+    assert harness.resolve_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("options", [0, [], "", {"concurrent_batches": 0}])
+async def test_a_bad_review_config_is_refused_before_anything_is_sent_or_written(
+    harness, monkeypatch, remote, options
+):
+    from unittest.mock import AsyncMock
+
+    client = type("Client", (), {})()
+    client.improve = AsyncMock()
+    if remote:
+        monkeypatch.setattr(harness.improve_mod, "get_remote_client", lambda: client)
+
+    with pytest.raises(ValueError):
+        await harness.improve(dataset="new_name", review_conflicts_config=options)
+
+    # The name was never resolved, so no dataset was created for it, the database was not
+    # migrated, no improve was recorded as failed and nothing went to a remote server.
+    assert harness.resolve_calls == []
+    harness.improve_mod.run_migrations_and_block.assert_not_awaited()
+    client.improve.assert_not_awaited()
+    assert (harness.operations, harness.telemetry) == ([], [])
 
 
 @pytest.mark.asyncio

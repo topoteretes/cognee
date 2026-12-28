@@ -57,6 +57,7 @@ from cognee.modules.pipelines.operations.reserve_pipeline_run import (
     reserve_pipeline_run,
 )
 from cognee.modules.pipelines.utils import iter_ingestion_entries
+from cognee.shared.distillation import DistillationMode, validate_distillation_mode
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.pipeline_names import ADD_PIPELINE_NAME, COGNIFY_PIPELINE_NAME
 from cognee.shared.session_id import normalize_session_id
@@ -169,7 +170,14 @@ async def _auto_improve_gate(
     return True, None
 
 
-async def _run_auto_improve(result, dataset, user, session_ids: list[str] | None = None) -> None:
+async def _run_auto_improve(
+    result,
+    dataset,
+    user,
+    session_ids: list[str] | None = None,
+    *,
+    distillation_mode: DistillationMode | None = None,
+) -> None:
     """Run the automatic improve after a cognify and record its outcome on ``result``.
 
     The data is stored and cognified; a failed improve is reported on the
@@ -181,6 +189,8 @@ async def _run_auto_improve(result, dataset, user, session_ids: list[str] | None
     improve_kwargs = {"dataset": dataset, "user": user}
     if session_ids:
         improve_kwargs["session_ids"] = session_ids
+    if distillation_mode is not None:
+        improve_kwargs["distillation_mode"] = distillation_mode
     try:
         result.improve = await improve(**improve_kwargs)
         result.improve_error = _improve_error_text(result.improve)
@@ -300,8 +310,8 @@ _SHARED = frozenset(
         "run_in_background",
         "llm_config",
         "embedding_config",
-        # add() reads include_documents, repo_credentials and treat_as_repository;
-        # cognify() reads index_vectors and batch_size.
+        # add() reads include_documents, repo_credentials, branch and treat_as_repository.
+        # cognify() reads index_vectors, batch_size and extract_first_lessons.
         "codegraph_config",
     }
 )
@@ -1105,6 +1115,7 @@ async def _dispatch_session_entry(
                 origin_function=entry.origin_function,
                 status=entry.status,
                 generate_feedback_with_llm=entry.generate_feedback_with_llm,
+                distillation_mode=entry.distillation_mode,
                 memory_query=entry.memory_query,
                 memory_context=entry.memory_context,
                 method_params=entry.method_params,
@@ -1461,6 +1472,7 @@ async def remember(
     custom_prompt: str | None = None,
     run_in_background: bool = False,
     self_improvement: bool = True,
+    distillation_mode: DistillationMode | None = None,
     session_ids: list[str] | None = None,
     dry_run: bool | Literal["presort"] = False,
     raise_on_error: bool = True,
@@ -1543,6 +1555,11 @@ async def remember(
             host admission check can decline a single run before it starts
             (``cognee.modules.improve.register_auto_improve_admission``;
             the reason lands on ``RememberResult.improve_skipped``).
+        distillation_mode: Choose ``"coding"`` or ``"default"`` for any automatic
+            ``improve()`` triggered by this call. Omit to use the host's
+            ``DISTILLATION_MODE``. This does not enable automatic improvement
+            or set a mode for future calls. For trace capture, set the mode
+            on the ``TraceEntry`` itself.
         session_ids: Session IDs handed to that ``improve()`` call so
             their Q&A, agent traces and distilled lessons are bridged
             into the permanent graph in the same run. Only used when
@@ -1588,7 +1605,10 @@ async def remember(
             repository URLs instead of the remote's default (also with
             ``content_type="code"``; refused for a local path and with
             ``session_id``), and ``include_documents=False``
-            indexes the code graph only, leaving the README and docs out.
+            skips ingesting the README and docs as ordinary documents.
+            Independently, ``extract_first_lessons=True`` asks the host's LLM
+            to write lessons from local repository guidance files after indexing.
+            This is off by default, even with ``DISTILLATION_MODE=coding``.
             ``treat_as_repository=True`` takes ``data`` as a repository path or
             git URL (or a list of them), also where ``add()`` detects none: an
             ssh remote, a Bitbucket or self-hosted forge URL without ``.git``,
@@ -1662,6 +1682,7 @@ async def remember(
     from cognee.shared.graph_model_utils import resolve_graph_model
     from cognee.shared.utils import send_telemetry
 
+    validate_distillation_mode(distillation_mode)
     # Before any branch reads it: a blank session id is no session.
     session_id = normalize_session_id(session_id)
     drop_deprecated_temporal_cognify(kwargs)
@@ -1739,6 +1760,7 @@ async def remember(
                 chunker=chunker,
                 custom_prompt=custom_prompt,
                 self_improvement=self_improvement,
+                distillation_mode=distillation_mode,
                 graph_only=graph_only,
                 **kwargs,
             )
@@ -1797,6 +1819,7 @@ async def remember(
                 user=kwargs.get("user"),
                 run_in_background=run_in_background,
                 self_improvement=self_improvement,
+                distillation_mode=distillation_mode,
                 chunk_size=chunk_size,
                 chunker=chunker,
                 custom_prompt=custom_prompt,
@@ -1878,6 +1901,7 @@ async def remember(
                 user=kwargs.get("user"),
                 run_in_background=run_in_background,
                 self_improvement=self_improvement,
+                distillation_mode=distillation_mode,
                 chunk_size=chunk_size,
                 chunker=chunker,
                 custom_prompt=custom_prompt,
@@ -1994,6 +2018,7 @@ async def remember(
             custom_prompt=custom_prompt,
             run_in_background=run_in_background,
             self_improvement=self_improvement,
+            distillation_mode=distillation_mode,
             session_ids=session_ids,
             span=span,
             raise_on_error=raise_on_error,
@@ -2051,6 +2076,7 @@ async def _remember_inner(
     self_improvement,
     session_ids,
     span,
+    distillation_mode: DistillationMode | None = None,
     raise_on_error: bool = True,
     **kwargs,
 ) -> "RememberResult":
@@ -2114,6 +2140,8 @@ async def _remember_inner(
             )["repo_credentials"]
             codegraph_config = {**codegraph_config, "repo_credentials": token}
         span.set_attribute(COGNEE_OPERATION_MODE, "cloud")
+        if distillation_mode is not None:
+            kwargs["distillation_mode"] = distillation_mode
         return await client.remember(
             data,
             dataset_name,
@@ -2536,6 +2564,7 @@ async def _remember_inner(
                                 dataset=dataset_id,
                                 session_ids=[session_id],
                                 user=user,
+                                distillation_mode=distillation_mode,
                             )
                         result.improve_error = _improve_error_text(result.improve)
                         if result.improve_error:
@@ -2657,7 +2686,13 @@ async def _remember_inner(
             # Declared repositories without their documents store no chunks,
             # entities or sessions, so the improve stages have nothing to enrich.
             if auto_improve and not code_only:
-                await _run_auto_improve(result, dataset_id or dataset_name, user, session_ids)
+                await _run_auto_improve(
+                    result,
+                    dataset_id or dataset_name,
+                    user,
+                    session_ids,
+                    distillation_mode=distillation_mode,
+                )
 
         # Permanent memory: add + cognify (+ optional improve)
         async def _run():
@@ -2707,7 +2742,13 @@ async def _remember_inner(
             result._resolve(cognify_result)
 
             if auto_improve:
-                await _run_auto_improve(result, dataset_id or dataset_name, user, session_ids)
+                await _run_auto_improve(
+                    result,
+                    dataset_id or dataset_name,
+                    user,
+                    session_ids,
+                    distillation_mode=distillation_mode,
+                )
 
             if after_run_hook_error is not None:
                 raise after_run_hook_error

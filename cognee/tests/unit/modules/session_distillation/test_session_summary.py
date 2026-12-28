@@ -71,6 +71,7 @@ def env(monkeypatch):
     monkeypatch.setattr(importlib.import_module("cognee.api.v1.update"), "update", update)
     return SimpleNamespace(
         user=user,
+        distillation_mode=None,
         dataset=dataset,
         cache=cache,
         llm=llm,
@@ -82,7 +83,9 @@ def env(monkeypatch):
 
 
 async def _publish(env):
-    return await module.publish_session_summary("s", env.dataset.id, env.user)
+    return await module.publish_session_summary(
+        "s", env.dataset.id, env.user, distillation_mode=env.distillation_mode
+    )
 
 
 async def test_summary_reads_the_whole_session(env):
@@ -220,6 +223,7 @@ async def test_deleted_summary_document_is_written_again(env):
 
 
 async def test_default_mode_stores_the_summary_as_plain_text(env):
+    env.distillation_mode = "default"
     await _publish(env)
 
     assert env.add.await_args.args[0] == [env.add.await_args.args[0][0]]
@@ -228,7 +232,7 @@ async def test_default_mode_stores_the_summary_as_plain_text(env):
 
 
 async def test_coding_mode_stores_the_open_items_with_the_sessions_branch(env, monkeypatch):
-    monkeypatch.setattr(module, "coding_distillation_enabled", lambda: True)
+    env.distillation_mode = "coding"
     monkeypatch.setattr(module, "summary_rows", AsyncMock(return_value=[]))
     env.cache.turns = [
         {"question": "Start", "answer": "ok", "time": "2026-12-01T09:00:00", "context": ""},
@@ -273,7 +277,7 @@ def _earlier_summary(session_id, texts, closed=(), project=PROJECT):
 def _coding(env, monkeypatch, rows=(), project=PROJECT):
     """Coding distillation, the session pinned to ``project``, and the summary rows
     of the dataset. Returns the list of rows, which a test can extend."""
-    monkeypatch.setattr(module, "coding_distillation_enabled", lambda: True)
+    env.distillation_mode = "coding"
     if project:
         env.cache.store.append({"id": SESSION_NODE_SET_STATE_ID, "node_set": list(project)})
     stored = [SimpleNamespace(system_metadata=row) for row in rows]

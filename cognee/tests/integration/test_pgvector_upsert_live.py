@@ -23,7 +23,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from cognee.infrastructure.engine import DataPoint
 
@@ -160,3 +160,28 @@ async def test_new_tag_is_merged_and_keeps_vector(adapter, collection, embedding
     assert sorted(stored["belongs_to_set"]) == ["A", "B"]
     assert len(embeddings.embedded["shared"]) == 2
     _assert_vector(stored["vector"], embeddings.embedded["shared"][0])
+
+
+async def test_retrieve_reads_the_vector_column_only_when_asked(adapter, collection, embeddings):
+    """The default result is the payload alone, so its statement leaves the vector column
+    out: it is the widest column of a collection by far."""
+    point_id = uuid4()
+    await _write(adapter, collection, [_Point(id=point_id, text="alpha")])
+    statements: list[str] = []
+
+    def record(connection, cursor, statement, parameters, context, executemany):
+        if collection in statement:
+            statements.append(statement)
+
+    engine = adapter.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        (plain,) = await adapter.retrieve(collection, [str(point_id)])
+        (with_vector,) = await adapter.retrieve(collection, [str(point_id)], include_vector=True)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert plain.payload["text"] == "alpha"
+    assert "vector" not in plain.payload
+    _assert_vector(with_vector.payload["vector"], embeddings.embedded["alpha"][-1])
+    assert [".vector" in statement for statement in statements] == [False, True]

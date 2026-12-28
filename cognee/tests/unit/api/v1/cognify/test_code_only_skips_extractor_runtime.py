@@ -108,6 +108,22 @@ async def _cognify(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config", [{}, {"extract_first_lessons": False}, {"extract_first_lessons": True}]
+)
+async def test_first_lessons_only_reach_the_repository_task_when_requested(config):
+    _, pipeline = await _cognify([CODE_FILE, CODE_REPO], codegraph_config=config)
+    routes = pipeline.await_args.kwargs["tasks"].tasks_by_route
+    (repo_task,) = routes[cognify_module.CognifyRoute.CODE_REPO]
+    (file_task,) = routes[cognify_module.CognifyRoute.CODE]
+    assert repo_task.default_params["kwargs"]["extract_first_lessons"] is config.get(
+        "extract_first_lessons", False
+    )
+    assert "extract_first_lessons" not in file_task.default_params["kwargs"]
+    assert pipeline.environment.await_args.kwargs["needs_llm"] is False
+
+
+@pytest.mark.asyncio
 async def test_code_only_dataset_never_ensures_the_extractor_runtime():
     runtime, pipeline = await _cognify([CODE_FILE, CODE_REPO])
 

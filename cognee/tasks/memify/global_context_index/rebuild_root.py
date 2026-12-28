@@ -51,7 +51,7 @@ async def rebuild_document_index_root(dataset_id: UUID | str, user) -> GlobalCon
     failure here, an embedding provider that cannot be reached first of all, is
     a warning and leaves the root absent until the next ``improve()``, as before:
     a root node the failure left behind is taken out again, since the build
-    compares text and would take it for complete.
+    does not notice a root that has its vector and lacks its bucket edges.
     """
     try:
         return await _rebuild_root(str(dataset_id), user)
@@ -95,10 +95,10 @@ async def _rebuild_root(dataset_id: str, user) -> GlobalContextSummary | None:
     except Exception:
         # The node is written before its text is embedded, and the edges after
         # both, so a failure can leave a root with no vector or no bucket
-        # edges. The build compares text, and this root's text is the one it
-        # computes, so it would leave such a root as it is: unembedded, the
-        # mirror cannot copy its vector and every later build fails. Take the
-        # root out again, and the next build writes it as one that was missing.
+        # edges. The build repairs a root that has no vector, edges included,
+        # but it does not notice one that has its vector and lacks the edges.
+        # Take the root out again, and the next build writes it as one that
+        # was missing, edges included.
         await delete_context_index_nodes(unified_engine, [root_id])
         raise
     logger.info("Global context index: root of dataset %s rebuilt after a deletion", dataset_id)

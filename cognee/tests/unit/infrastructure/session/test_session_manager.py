@@ -368,10 +368,14 @@ class TestSessionManager:
         assert pending_spy.await_count == 2
 
     @pytest.mark.asyncio
-    async def test_add_agent_trace_step_skips_extraction_in_coding_mode(
-        self, sm, mock_cache, monkeypatch
+    @pytest.mark.parametrize(
+        ("configured", "mode", "expected_live_calls"),
+        [("coding", None, 0), ("", "coding", 0), ("coding", "default", 1)],
+    )
+    async def test_add_agent_trace_step_respects_distillation_mode(
+        self, sm, mock_cache, monkeypatch, configured, mode, expected_live_calls
     ):
-        """DISTILLATION_MODE=coding extracts once per unit from improve(), never per trace."""
+        """Coding mode defers both extractors. The default mode runs both when enabled."""
         import cognee.infrastructure.session.agent_context_extraction as ace
         import cognee.modules.improve.config as improve_config
 
@@ -380,7 +384,8 @@ class TestSessionManager:
         monkeypatch.setattr(ace, "extract_live_agent_context", live_spy)
         monkeypatch.setattr(ace, "extract_pending_agent_context", pending_spy)
         monkeypatch.setattr(sm, "is_auto_feedback_enabled", lambda: True)
-        monkeypatch.setattr(improve_config, "coding_distillation_enabled", lambda: True)
+        config = improve_config.ImproveConfig(distillation_mode=configured)
+        monkeypatch.setattr(improve_config, "get_improve_config", lambda: config)
 
         trace_id = await sm.add_agent_trace_step(
             user_id="u1",
@@ -389,12 +394,13 @@ class TestSessionManager:
             session_id="s1",
             error_message="No changes to make",
             generate_feedback_with_llm=False,
+            distillation_mode=mode,
         )
 
         assert trace_id
         mock_cache.append_agent_trace_step.assert_awaited_once()
-        live_spy.assert_not_awaited()
-        pending_spy.assert_not_awaited()
+        assert await wait_for_background_tasks(timeout=5)
+        assert live_spy.await_count == pending_spy.await_count == expected_live_calls
 
     @pytest.mark.asyncio
     async def test_add_agent_trace_step_survives_an_invalid_improve_setting(
@@ -408,7 +414,7 @@ class TestSessionManager:
             raise ValueError("distillation_mode: Input should be '' or 'coding'")
 
         monkeypatch.setattr(sm, "is_auto_feedback_enabled", lambda: True)
-        monkeypatch.setattr(improve_config, "coding_distillation_enabled", refuse)
+        monkeypatch.setattr(improve_config, "get_improve_config", refuse)
 
         trace_id = await sm.add_agent_trace_step(
             user_id="u1",

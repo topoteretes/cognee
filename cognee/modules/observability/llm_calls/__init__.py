@@ -23,11 +23,11 @@ Calls made elsewhere are still captured, without a ``caller``. With tracing on,
 the default ``litellm_native`` adapter also writes both to its LLM spans, as
 ``cognee.pipeline.stage`` and ``cognee.llm.caller``.
 
-Records are local JSONL files (see ``writer``); shipping them anywhere else is
-a deployment's choice, not this module's.
+Capture writes local JSONL by default. Proxy mode sends schema-v2 batches with optional scrubbed content.
 """
 
 import os
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -39,13 +39,30 @@ from pydantic import BaseModel
 
 from cognee.shared.logging_utils import get_logger
 
-from .config import LLMCallCaptureConfig, get_llm_call_capture_config
+from .config import (
+    CaptureDestinationError,
+    LLMCallCaptureConfig,
+    get_llm_call_capture_config,
+    proxy_capture_disabled,
+)
+from .proxy_writer import ProxyWriter, proxy_record
 from .record import SCHEMA_VERSION, LLMCallRecord, build_llm_call_record
+from .scrubber import scrub_llm_call_content
 from .writer import JsonlWriter
 
 logger = get_logger("llm_call_capture")
 
-_writer: JsonlWriter | None = None
+_writer: JsonlWriter | ProxyWriter | None = None
+_writer_lock = threading.Lock()
+
+
+def _reset_writer_lock() -> None:
+    global _writer_lock
+    _writer_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_writer_lock)
 
 current_chunk_id: ContextVar[UUID | None] = ContextVar("llm_call_chunk_id", default=None)
 
@@ -65,12 +82,18 @@ def chunk_scope(chunk_id: UUID) -> Iterator[None]:
         current_chunk_id.reset(token)
 
 
-def _get_writer(directory: str) -> JsonlWriter:
-    """The process's writer, replaced after a fork so parent and child never share a file."""
+def _get_writer(config: LLMCallCaptureConfig) -> JsonlWriter | ProxyWriter:
+    """Create one writer per process, replacing the inherited writer after a fork."""
     global _writer
-    if _writer is None or _writer.pid != os.getpid():
-        _writer = JsonlWriter(directory)
-    return _writer
+    with _writer_lock:
+        if _writer is None or _writer.pid != os.getpid():
+            if config.sink == "proxy":
+                from cognee.shared.utils import TELEMETRY_REQUEST_TIMEOUT
+
+                _writer = ProxyWriter(config.proxy_url, TELEMETRY_REQUEST_TIMEOUT)
+            else:
+                _writer = JsonlWriter(config.directory)
+        return _writer
 
 
 def capture_enabled() -> bool:
@@ -80,7 +103,8 @@ def capture_enabled() -> bool:
     runs and logs why it cannot record.
     """
     try:
-        return get_llm_call_capture_config().enabled
+        config = get_llm_call_capture_config()
+        return config.enabled and (config.sink == "file" or not proxy_capture_disabled())
     except ValueError:
         return True
 
@@ -94,8 +118,12 @@ def _as_text(output: Any) -> str | None:
 
 
 def _record_json(record: LLMCallRecord) -> str:
-    """The record as one JSON line, without ``chunk_id`` or ``caller`` when not supplied."""
-    omitted = {name for name in ("chunk_id", "caller") if getattr(record, name) is None}
+    """The record as one JSON line, omitting optional fields when unused."""
+    omitted = {
+        name for name in ("tenant_id", "chunk_id", "caller") if getattr(record, name) is None
+    }
+    if not record.content_scrubbed:
+        omitted.add("content_scrubbed")
     return record.model_dump_json(exclude=omitted or None)
 
 
@@ -120,43 +148,83 @@ def capture_llm_call(
     JSON), or None when the call raised (``status="error"`` with its ``error_class``).
     """
     try:
-        config = get_llm_call_capture_config()
+        try:
+            config = get_llm_call_capture_config()
+        except CaptureDestinationError as error:
+            logger.warning("LLM call capture configuration error: %s", error)
+            return
         if not config.enabled:
+            return
+
+        proxy = config.sink == "proxy"
+        if proxy and proxy_capture_disabled():
             return
 
         from cognee.context_global_variables import current_caller, current_pipeline_stage
         from cognee.modules.operations.usage_accumulator import get_parent_run_id
 
-        record = build_llm_call_record(
-            include_content=config.include_content,
-            system_prompt=system_prompt,
-            text_input=text_input,
-            output=_as_text(output),
-            started_at=started_at,
-            duration_ms=duration_ms,
-            stage=current_pipeline_stage.get(),
-            caller=current_caller.get(),
-            run_id=get_parent_run_id(),
-            chunk_id=current_chunk_id.get(),
-            model=model,
-            framework=framework,
-            response_type=response_type,
-            status=status,
-            error_class=error_class,
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
+        stage = current_pipeline_stage.get()
+        caller = current_caller.get()
+        run_id = get_parent_run_id()
+        chunk_id = current_chunk_id.get()
+        output_text = _as_text(output)
+        tenant_id = UUID(config.tenant_id) if proxy else None
+        serialize = proxy_record if proxy else _record_json
+
+        def render_record(include_content: bool, scrub_content: bool) -> str | dict[str, Any]:
+            record = build_llm_call_record(
+                include_content=include_content and not scrub_content,
+                system_prompt=system_prompt,
+                text_input=text_input,
+                output=output_text,
+                tenant_id=tenant_id,
+                started_at=started_at,
+                duration_ms=duration_ms,
+                stage=stage,
+                caller=caller,
+                run_id=run_id,
+                chunk_id=chunk_id,
+                model=model,
+                framework=framework,
+                response_type=response_type,
+                status=status,
+                error_class=error_class,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+            )
+            if scrub_content:
+                try:
+                    scrubbed = scrub_llm_call_content(system_prompt, text_input, output_text)
+                    record = record.model_copy(
+                        update={"content_included": True, "content_scrubbed": True, **scrubbed}
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "LLM call content scrubbing failed, recording metadata only",
+                        exc_info=(RuntimeError, RuntimeError(type(error).__name__), None),
+                    )
+            return serialize(record)
+
+        writer = _get_writer(config)
+        if config.include_content and (proxy or config.scrub_content):
+            # Scrubbing is slow, so it runs on the writer thread; a full backlog gets metadata only.
+            if not writer.put_deferred(lambda: render_record(True, True)):
+                writer.put(render_record(False, False))
+        else:
+            writer.put(render_record(config.include_content, False))
+    except Exception as error:
+        logger.warning(
+            "LLM call capture failed, the call itself is unaffected",
+            exc_info=(RuntimeError, RuntimeError(type(error).__name__), None),
         )
-        _get_writer(config.directory).put(_record_json(record))
-    except Exception:
-        logger.warning("LLM call capture failed; the call itself is unaffected", exc_info=True)
 
 
 def flush_llm_call_capture(timeout: float = 5.0) -> bool:
-    """Wait until every captured record is on disk (scripts and tests).
+    """Wait for captured records to reach the configured destination (scripts and tests).
 
-    True once they are; False on timeout or after a write error lost records.
+    Return False on timeout or if serialization or delivery lost a record.
     """
-    return True if _writer is None else _writer.flush(timeout)
+    return True if _writer is None or _writer.pid != os.getpid() else _writer.flush(timeout)
 
 
 __all__ = [

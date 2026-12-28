@@ -27,7 +27,8 @@ otherwise the lessons of a changed or removed file are deleted and a changed fil
 read again. A run that failed is recorded as failed and done again the next time the
 repository is indexed.
 
-First lessons need coding distillation (``DISTILLATION_MODE=coding``).
+Only ``codegraph_config={"extract_first_lessons": True}`` on the indexing
+call starts this operation. The session distillation mode has no effect.
 """
 
 import asyncio
@@ -41,7 +42,6 @@ from cognee.infrastructure.background_tasks import start_detached_background_tas
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.llm.prompts import read_query_prompt
 from cognee.modules.data.content_hash import compute_content_hash
-from cognee.modules.improve.config import coding_distillation_enabled
 from cognee.modules.improve.constants import SESSION_LEARNINGS_NODE_SET
 from cognee.modules.preflight import llm_available
 from cognee.shared.logging_utils import get_logger
@@ -235,19 +235,16 @@ async def write_first_lessons(repo_row, dataset, user) -> dict | None:
     node set it was added under is the project the lessons belong to.
 
     Returns ``{"stored", "deleted", "kept"}`` (numbers of lessons), ``{"skipped":
-    reason}`` when the run wrote nothing, or None when nothing was to be done: coding
-    distillation is off, or no file changed since the repository's last run. The run's
-    record also lists the lessons it stored (``{"data_id", "statement", "lesson_type",
-    "source_file"}``) and the ones it rejected (``{"statement", "reason"}``), as a
-    learning run's record does.
+    reason}`` when the run wrote nothing, or None when no file changed since
+    the repository's last run. The run's record lists the lessons it stored
+    (``{"data_id", "statement", "lesson_type", "source_file"}``) and the ones it
+    rejected (``{"statement", "reason"}``).
     """
     from cognee.modules.improve.stages import REASON_NO_LLM_CONFIGURED
     from cognee.modules.operations import record_operation
     from cognee.tasks.code_graph.cluster import code_repo_path
     from cognee.tasks.code_graph.code_repo import code_repo_node_set
 
-    if not coding_distillation_enabled():
-        return None
     repo_id = str(repo_row.id)
     scope = list(project_node_sets(code_repo_node_set(repo_row) or []))
     record: dict = {"repo": repo_id, "project": scope}
@@ -404,10 +401,9 @@ async def _first_lessons_in_background(repo_row, dataset, user) -> None:
 def start_first_lessons(repo_row, dataset, user) -> asyncio.Task | None:
     """Start the first lessons of a repository that was just indexed, in the background.
 
-    The cognify CODE_REPO task calls it, which also builds the repositories that
-    ``remember(content_type="code")`` adds. Returns the task, or None when there is
-    no dataset or coding distillation is off.
+    The cognify CODE_REPO task calls this only when the caller requested first
+    lessons. Returns the task, or None when there is no dataset.
     """
-    if dataset is None or not coding_distillation_enabled():
+    if dataset is None:
         return None
     return start_detached_background_task(_first_lessons_in_background(repo_row, dataset, user))

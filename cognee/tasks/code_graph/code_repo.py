@@ -686,6 +686,7 @@ async def extract_code_repo_graph(
     ctx: Optional["PipelineContext"] = None,
     code_graph_batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE,
     index_vectors: bool = False,
+    extract_first_lessons: bool = False,
 ) -> list:
     """Cognify CODE_REPO-route adapter: one enola run over the whole project.
 
@@ -712,12 +713,10 @@ async def extract_code_repo_graph(
     external_metadata (identical shape to classify_documents) and passes it
     down so every code node -- CodeRepository included -- carries it too.
 
-    Once a repository is indexed, its first lessons start as a background
-    operation of their own (``first_lessons.start_first_lessons``, coding
-    distillation only); this task does not wait for them.
+    With ``extract_first_lessons=True``, indexing starts a separate background
+    job to write lessons from repository guidance files using the host's LLM.
     """
     from cognee.infrastructure.files.utils.open_data_file import open_data_file
-    from cognee.modules.session_distillation.first_lessons import start_first_lessons
     from cognee.tasks.code_graph.cluster import load_dataset_cluster
     from cognee.tasks.code_graph.extract_code_graph import load_code_graph
 
@@ -751,18 +750,26 @@ async def extract_code_repo_graph(
             )
             logger.info("Code repo graph extracted for %s (%s).", repo_path, data_item.id)
 
-        start_first_lessons(data_item, getattr(ctx, "dataset", None), getattr(ctx, "user", None))
+        if extract_first_lessons:
+            from cognee.modules.session_distillation.first_lessons import start_first_lessons
+
+            start_first_lessons(
+                data_item, getattr(ctx, "dataset", None), getattr(ctx, "user", None)
+            )
 
     return data_documents
 
 
 def get_code_repo_tasks(
-    batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE, index_vectors: bool = False
+    batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    index_vectors: bool = False,
+    extract_first_lessons: bool = False,
 ) -> list:
     """The cognify CODE_REPO-route task list: one adapter task, no LLM stages.
 
     ``batch_size`` is the code graph's (see ``load_code_graph``);
-    ``index_vectors`` also embeds the code facts.
+    ``index_vectors`` also embeds the code facts. ``extract_first_lessons`` opts
+    into a separate LLM job after indexing.
     """
     from cognee.modules.pipelines.tasks.task import Task
 
@@ -772,5 +779,6 @@ def get_code_repo_tasks(
             needs_llm=False,
             code_graph_batch_size=batch_size,
             index_vectors=index_vectors,
+            extract_first_lessons=extract_first_lessons,
         )
     ]

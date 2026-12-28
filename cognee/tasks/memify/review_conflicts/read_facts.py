@@ -1,13 +1,14 @@
 """Load facts and every document that cites them, without changing the graph.
 
 ``read_entity_facts`` at the bottom of the file runs the reads in order: this
-dataset's stored conflicts, the entities the run selected, one hop around them,
-the facts on its edges, the types of the values those facts name, and the
-documents that cite each fact. Which entities are worth a call is the reviewer's
-decision.
+dataset's stored conflicts, the entities asked for, one hop around them, the
+facts on its edges, the types of the values those facts name, and the documents
+that cite each fact. ``read_batch_facts`` reads one batch of a planned review run
+the same way, against the conflicts the plan already holds. Which entities are
+worth a call is the reviewer's decision.
 """
 
-from collections.abc import Collection
+from collections.abc import AsyncIterator, Collection
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from uuid import UUID
@@ -15,7 +16,10 @@ from uuid import UUID
 from cognee.context_global_variables import backend_access_control_enabled
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.provenance.markers import stores_provenance_in_graph
-from cognee.infrastructure.engine.models.InternalDataPoint import is_internal_node
+from cognee.infrastructure.engine.models.InternalDataPoint import (
+    INTERNAL_PROPERTY,
+    is_internal_node,
+)
 from cognee.modules.engine.utils.generate_edge_object_id import generate_edge_object_id
 from cognee.modules.graph.methods.get_dataset_related_nodes import get_dataset_related_nodes
 from cognee.modules.graph.utils.fact_conflicts import (
@@ -38,6 +42,10 @@ logger = get_logger("review_conflicts")
 # separately as an entity's types.
 NON_FACT_RELATIONSHIPS = {"contradicts", "is_a"}
 
+# Node ids per read when only a node's existence and kind are wanted. The read returns
+# whole nodes, so one page of cited chunks is in memory with its text, never all of them.
+NODE_KIND_PAGE_SIZE = 1_000
+
 
 # --- reading the graph -----------------------------------------------------
 
@@ -58,6 +66,22 @@ async def _read_nodes_or_raise(graph_engine, node_ids) -> list[dict]:
         [{"id": list(node_ids)}], include_edges=False
     )
     return _to_property_dicts(nodes)
+
+
+async def read_nodes_in_pages(graph_engine, node_ids: list[str]) -> AsyncIterator[dict]:
+    """Yield existing nodes a page at a time without retaining their text across pages."""
+    for start in range(0, len(node_ids), NODE_KIND_PAGE_SIZE):
+        page = node_ids[start : start + NODE_KIND_PAGE_SIZE]
+        for node in await _read_nodes_or_raise(graph_engine, page):
+            yield node
+
+
+async def _read_node_kinds(graph_engine, node_ids: list[str]) -> dict[str, dict]:
+    """Which of these nodes exist, each with its type and internal flag only, read in pages."""
+    return {
+        node["id"]: {"type": node.get("type"), INTERNAL_PROPERTY: node.get(INTERNAL_PROPERTY)}
+        async for node in read_nodes_in_pages(graph_engine, node_ids)
+    }
 
 
 async def read_dataset_node_ids(graph_engine, dataset_id: str) -> set[str] | None:
@@ -133,18 +157,24 @@ class StoredConflicts:
         """The subject of every conflict to review, so the run selects it again."""
         return {str(self.by_id[conflict_id]["about_id"]) for conflict_id in self.ids_to_review}
 
-    def select_touching(self, entity_ids: Collection[str]) -> dict[str, dict]:
-        """Every conflict about or valued at one of these entities, and every one to repair.
+    def select_touching(
+        self, entity_ids: Collection[str], repair_ids: Collection[str]
+    ) -> dict[str, dict]:
+        """Every conflict about or valued at one of these entities, and those of ``repair_ids``.
 
-        A conflict to drop touches no entity of the run, but the writer needs its stored node.
+        Only the batch removing a deleted subject's conflict needs its stored node.
+        Earlier batches touching its values must not show it in a prompt.
         """
-        repair_ids = {*self.ids_to_review, *self.ids_to_drop}
+        excluded = set(self.ids_to_drop).difference(repair_ids)
         return {
             conflict_id: conflict
             for conflict_id, conflict in self.by_id.items()
-            if conflict_id in repair_ids
-            or str(conflict["about_id"]) in entity_ids
-            or any(value in entity_ids for value in conflict["values"])
+            if conflict_id not in excluded
+            and (
+                conflict_id in repair_ids
+                or str(conflict["about_id"]) in entity_ids
+                or any(value in entity_ids for value in conflict["values"])
+            )
         }
 
 
@@ -169,9 +199,7 @@ async def read_stored_conflicts(
         for conflict in conflicts.values()
         for node_id in [str(conflict["about_id"]), *conflict["sources"]]
     }
-    existing = {
-        str(node["id"]): node for node in await _read_nodes_or_raise(graph_engine, sorted(required))
-    }
+    existing = await _read_node_kinds(graph_engine, sorted(required))
     ids_to_review, ids_to_drop = [], []
     for conflict_id, conflict in conflicts.items():
         subject_id = str(conflict["about_id"])
@@ -387,21 +415,17 @@ def _get_dataset_id(ctx: PipelineContext | None) -> str:
     return str(getattr(dataset, "id", dataset))
 
 
-async def read_entity_facts(
-    data, entity_ids=None, since=None, ctx: PipelineContext | None = None
+async def _read_scope(
+    graph_engine,
+    dataset_id: str,
+    dataset_node_ids: set[str] | None,
+    entities: dict[str, dict],
+    since,
+    stored_conflicts: StoredConflicts,
+    conflict_ids_to_drop: list[str],
+    repair_ids: Collection[str],
 ) -> ReviewScope:
-    """Read one run's entities, their facts, and the conflicts stored about them."""
-    dataset_id = _get_dataset_id(ctx)
-    graph_engine = await get_graph_engine()
-    dataset_node_ids = await read_dataset_node_ids(graph_engine, dataset_id)
-    stored_conflicts = await read_stored_conflicts(graph_engine, dataset_id, dataset_node_ids)
-    entities = await _read_entities(
-        graph_engine,
-        entity_ids,
-        stored_conflicts.collect_subject_ids_to_review(),
-        dataset_node_ids,
-    )
-
+    """Read these entities' facts and the stored conflicts that touch them."""
     # One hop reads the entities' claims, dates, chunk statements and own types. Their
     # values need only their types, so the second read follows is_a edges alone.
     neighbors, edges = await _read_neighborhood(graph_engine, entities, dataset_node_ids)
@@ -419,8 +443,63 @@ async def read_entity_facts(
         dataset_id,
         {entity_id: nodes[entity_id] for entity_id in entities},
         facts,
-        stored_conflicts.select_touching(entities.keys() | value_ids),
-        stored_conflicts.ids_to_drop,
+        stored_conflicts.select_touching(entities.keys() | value_ids, repair_ids),
+        conflict_ids_to_drop,
         since,
         nodes,
+    )
+
+
+async def read_entity_facts(
+    data, entity_ids=None, since=None, ctx: PipelineContext | None = None
+) -> ReviewScope:
+    """Read these entities, their facts, and the conflicts stored about them, as one scope."""
+    dataset_id = _get_dataset_id(ctx)
+    graph_engine = await get_graph_engine()
+    dataset_node_ids = await read_dataset_node_ids(graph_engine, dataset_id)
+    stored_conflicts = await read_stored_conflicts(graph_engine, dataset_id, dataset_node_ids)
+    entities = await _read_entities(
+        graph_engine,
+        entity_ids,
+        stored_conflicts.collect_subject_ids_to_review(),
+        dataset_node_ids,
+    )
+    return await _read_scope(
+        graph_engine,
+        dataset_id,
+        dataset_node_ids,
+        entities,
+        since,
+        stored_conflicts,
+        stored_conflicts.ids_to_drop,
+        {*stored_conflicts.ids_to_review, *stored_conflicts.ids_to_drop},
+    )
+
+
+async def read_batch_facts(
+    entity_ids: list[str],
+    *,
+    dataset_id: str,
+    dataset_node_ids: set[str] | None,
+    since,
+    stored_conflicts: StoredConflicts,
+    conflict_ids_to_drop: list[str],
+) -> ReviewScope:
+    """Read one batch of a planned review run: its entities, their facts, their conflicts.
+
+    The plan read the stored conflicts once and chose every entity to review, the
+    subjects of conflicts to repair included, so nothing is selected here. The facts are
+    read now, so the batch sees the marks earlier batches wrote.
+    """
+    graph_engine = await get_graph_engine()
+    entities = await _read_entities(graph_engine, entity_ids, set(), dataset_node_ids)
+    return await _read_scope(
+        graph_engine,
+        dataset_id,
+        dataset_node_ids,
+        entities,
+        since,
+        stored_conflicts,
+        conflict_ids_to_drop,
+        conflict_ids_to_drop,
     )

@@ -91,6 +91,7 @@ def test_add_without_the_field_passes_no_config(client):
         ('["include_documents"]', "must be a dict"),
         ('{"depth": 1}', "Unknown codegraph_config keys"),
         ('{"include_documents": "false"}', "must be a bool"),
+        ('{"extract_first_lessons": "true"}', "must be a bool"),
         ('{"branch": "-x"}', "Invalid branch name"),
     ],
 )

@@ -1,12 +1,16 @@
 """Which entities a review makes subjects, and which facts each subject's section holds."""
 
+import random
+from collections import defaultdict
 from datetime import datetime, timezone
 
 import pytest
 
 from cognee.tasks.memify.review_conflicts.select_review_facts import (
+    _extract_statement_features,
+    _is_statement_pair,
     find_fact_comparisons,
-    find_statement_pairs,
+    find_paired_statements,
     find_value_groups,
 )
 from cognee.tests.unit.tasks.memify.review_conflicts.review_builders import (
@@ -79,7 +83,88 @@ def test_paired_statements(scope, case, paired):
     }
     if case == "one document":
         scope.facts["e2"]["sources"][0]["data_id"] = "doc-e1"
-    assert find_statement_pairs(scope.facts).get("acme") == ([{"e1", "e2"}] if paired else None)
+    assert find_paired_statements(scope.facts, {}).get("acme") == ({"e1", "e2"} if paired else None)
+
+
+def _statements_of_listed_pairs(facts, new_fact_ids):
+    """The statements of every pair, found by listing the pairs as the code once did."""
+    statements = defaultdict(list)
+    for item in facts.values():
+        statements[item["target"]].append((item["id"], _extract_statement_features(item)))
+    paired = {}
+    for entity_id, items in statements.items():
+        pairs = [
+            {first_id, second_id}
+            for index, (first_id, first) in enumerate(items)
+            for second_id, second in items[index + 1 :]
+            if _is_statement_pair(first, second)
+        ]
+        new = new_fact_ids.get(entity_id)
+        if new:
+            pairs = [pair for pair in pairs if pair & new]
+        if pairs:
+            paired[entity_id] = set().union(*pairs)
+    return paired
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_paired_statements_are_the_statements_of_every_listed_pair(seed):
+    """Keeping no pairs changes nothing: the same statements come out, with and without new facts."""
+    rng = random.Random(seed)
+    topics = ["has staff", "opened offices", "shipped orders", "is worth"]
+    facts = {}
+    for index in range(90):
+        fact_id = f"s{index}"
+        text = f"Acme {rng.choice(topics)} of {rng.choice([120, 150, 900])}"
+        if rng.random() < 0.2:
+            text = f"Acme {rng.choice(topics)} widely"  # no figure: pairs with nothing
+        facts[fact_id] = fact(
+            fact_id,
+            rng.choice(["acme", "globex", "initech"]),
+            None,
+            relationship="contains",
+            text=text,
+        )
+        facts[fact_id]["sources"][0]["data_id"] = f"doc-{rng.randrange(25)}"
+    for new_fact_ids in (
+        {},
+        {"acme": {f"s{index}" for index in range(0, 90, 7)}},
+        {"acme": {"s1"}, "globex": {f"s{index}" for index in range(40)}},
+    ):
+        assert find_paired_statements(facts, new_fact_ids) == _statements_of_listed_pairs(
+            facts, new_fact_ids
+        )
+    assert find_paired_statements(facts, {})  # the corpus does pair
+
+
+def test_paired_statements_of_an_entity_never_outnumber_its_statements():
+    """An entity every chunk mentions keeps one id per statement, not one set per pair."""
+    facts = {}
+    for index in range(300):
+        fact_id = f"s{index}"
+        facts[fact_id] = fact(
+            fact_id, "acme", None, relationship="contains", text=f"Acme has {index} staff today"
+        )
+    paired = find_paired_statements(facts, {})
+    assert paired == {"acme": set(facts)}  # 44,850 pairs, 300 ids
+
+
+def test_new_facts_keep_only_the_pairs_holding_one(scope):
+    """With a fact observed since the last review, a pair of two older statements no longer counts."""
+    since = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    scope.facts = {
+        "old-a": fact("old-a", "acme", None, relationship="contains", text="Acme has 120 staff"),
+        "old-b": fact("old-b", "acme", None, relationship="contains", text="Acme has 150 staff"),
+        "old-c": fact("old-c", "acme", None, relationship="contains", text="Acme sold 40 vans"),
+        "new": fact("new", "acme", None, relationship="contains", text="Acme sold 70 vans"),
+    }
+    scope.facts["new"]["observed_at"] = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    assert find_fact_comparisons(scope.facts, scope.nodes, None).paired_statements == {
+        "acme": {"old-a", "old-b", "old-c", "new"}
+    }
+    assert find_fact_comparisons(scope.facts, scope.nodes, since).paired_statements == {
+        "acme": {"old-c", "new"}
+    }
 
 
 def test_watermarked_subject_without_new_facts_shows_its_whole_section(scope):

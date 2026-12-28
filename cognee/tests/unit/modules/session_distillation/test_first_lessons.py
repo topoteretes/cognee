@@ -115,7 +115,6 @@ class _Run:
         self.deleted: list = []
         self.opened: list[tuple[str, bool]] = []
         self.proposals = proposals
-        monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda: True)
         monkeypatch.setattr(first_lessons, "llm_available", lambda: True)
 
         async def fake_rows(dataset_id):
@@ -447,11 +446,6 @@ async def test_a_run_that_writes_nothing_records_why(monkeypatch, tmp_path, engi
         ("succeeded", REASON_ENOLA_UNAVAILABLE),
     ]
 
-    # Outside coding distillation nothing is read, written or recorded.
-    monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda: False)
-    assert await write_first_lessons(local, DATASET, USER) is None
-    assert len(await _records(engine)) == 3
-
 
 @pytest.mark.asyncio
 async def test_first_lessons_run_on_a_server_that_refuses_local_paths_from_callers(
@@ -512,7 +506,6 @@ async def test_first_lessons_start_in_the_background_outside_the_callers_lock_an
         await release.wait()
         return {"stored": 1, "deleted": 0, "kept": 0}
 
-    monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda: True)
     monkeypatch.setattr(first_lessons, "write_first_lessons", fake_write)
 
     lock_token = held_datasets.set(frozenset({DATASET.id}))
@@ -529,8 +522,7 @@ async def test_first_lessons_start_in_the_background_outside_the_callers_lock_an
 
     assert seen == {"held": frozenset(), "claims": None, "arguments": (repo_row, DATASET, USER)}
 
-    monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda: False)
-    assert start_first_lessons(repo_row, DATASET, USER) is None
+    assert start_first_lessons(repo_row, None, USER) is None
 
 
 @pytest.mark.asyncio
@@ -575,7 +567,9 @@ async def test_failing_first_lessons_do_not_fail_the_indexing_of_the_repository(
     monkeypatch.setattr(open_file, "open_data_file", _OpenedFile)
     ctx = SimpleNamespace(dataset=DATASET, user=USER, pipeline_run_id=uuid4())
 
-    assert await code_repo.extract_code_repo_graph([repo_row], ctx=ctx) == [repo_row]
+    assert await code_repo.extract_code_repo_graph(
+        [repo_row], ctx=ctx, extract_first_lessons=True
+    ) == [repo_row]
     assert await wait_for_background_tasks(timeout=30)
 
     [(outcome, record)] = await _records(engine)

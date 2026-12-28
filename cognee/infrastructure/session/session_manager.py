@@ -38,6 +38,7 @@ from cognee.modules.session_lifecycle.metrics import (
     DEFAULT_SESSION_ID,
     record_session_activity,
 )
+from cognee.shared.distillation import DistillationMode, validate_distillation_mode
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.utils import send_telemetry
 
@@ -229,12 +230,16 @@ class SessionManager:
         method_return_value: Any = None,
         error_message: str = "",
         time: str | None = None,
+        distillation_mode: DistillationMode | None = None,
     ) -> str | None:
         """
         Append one agent trace step to the session trace payload.
 
         ``time`` is the step's end as the client stamped it (ISO-8601, aware); None
         stamps the store time. The coding distillation pairs steps to turns by it.
+
+        ``distillation_mode="coding"`` defers agent-context extraction to improve().
+        ``"default"`` permits live extraction. Omission follows ``DISTILLATION_MODE``.
 
         ``generate_feedback_with_llm`` asks for a one-line LLM summary of the step's
         return value as its ``session_feedback``. That call is made only when automatic
@@ -246,6 +251,7 @@ class SessionManager:
 
         Returns trace_id, or None if cache unavailable.
         """
+        validate_distillation_mode(distillation_mode)
         session_id = self.resolve_session_id(session_id)
         self._validate_session_params(user_id=user_id, session_id=session_id)
         if not self.is_available:
@@ -281,6 +287,7 @@ class SessionManager:
             time=time,
         )
         await self.after_trace_stored(
+            distillation_mode=distillation_mode,
             user_id=user_id,
             session_id=session_id,
             trace_id=trace_id,
@@ -299,6 +306,7 @@ class SessionManager:
         origin_function: str,
         status: str,
         error_message: str,
+        distillation_mode: DistillationMode | None = None,
     ) -> None:
         """Run what follows a stored trace step: session activity (counting an error
         step) and agent-context extraction. Shared by the plain trace write and
@@ -308,6 +316,7 @@ class SessionManager:
             user_id, session_id, dataset_id=self.dataset_id, errored=status == "error"
         )
         await self._maybe_extract_agent_context(
+            distillation_mode=distillation_mode,
             user_id=user_id,
             session_id=session_id,
             trace_id=trace_id,
@@ -325,6 +334,7 @@ class SessionManager:
         origin_function: str,
         status: str,
         error_message: str,
+        distillation_mode: DistillationMode | None = None,
     ) -> None:
         """Derive agent-profile lessons from a just-stored trace step. Gated and fail-open.
 
@@ -343,7 +353,7 @@ class SessionManager:
             # Read inside the try: an invalid improve setting must not fail the write.
             from cognee.modules.improve.config import coding_distillation_enabled
 
-            if coding_distillation_enabled():
+            if coding_distillation_enabled(distillation_mode):
                 return
             from cognee.infrastructure.session.agent_context_extraction import (
                 extract_live_agent_context,

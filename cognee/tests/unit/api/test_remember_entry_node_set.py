@@ -39,6 +39,8 @@ def test_openapi_advertises_node_set_on_qa_and_trace_entries():
 
     assert "node_set" in schemas["QAEntry"]["properties"]
     assert "node_set" in schemas["TraceEntry"]["properties"]
+    mode = schemas["TraceEntry"]["properties"]["distillation_mode"]
+    assert mode["anyOf"][0]["enum"] == ["default", "coding"]
 
 
 def _session_manager(pinned: list[str] | None = None) -> MagicMock:
@@ -129,13 +131,15 @@ async def test_first_qa_entry_with_a_node_set_pins_the_session_then_stores(dispa
 async def test_trace_entry_with_the_pinned_set_stores_without_adding_a_pin(dispatch):
     manager = _session_manager(pinned=["project-a"])
 
-    result = await dispatch(TraceEntry(origin_function="f", node_set=["project-a"]), manager)
+    entry = TraceEntry(origin_function="f", node_set=["project-a"], distillation_mode="coding")
+    result = await dispatch(entry, manager)
 
     assert result.status == "session_stored"
     manager.create_session_context_entry.assert_not_awaited()
     # The matching repeat only refreshes the pin row's expiry.
     manager.update_session_context_entry.assert_awaited_once()
     manager.add_agent_trace_step.assert_awaited_once()
+    assert manager.add_agent_trace_step.await_args.kwargs["distillation_mode"] == "coding"
 
 
 @pytest.mark.asyncio
