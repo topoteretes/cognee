@@ -1983,7 +1983,7 @@ requires-dist = [
     { name = "debugpy", marker = "extra == 'debug'", specifier = ">=1.8.9,<2.0.0" },
     { name = "deepeval", marker = "extra == 'deepeval'", specifier = ">=4.3.7,<5" },
     { name = "deptry", marker = "extra == 'dev'", specifier = ">=0.20.0,<0.21" },
-    { name = "dlt", extras = ["sqlalchemy"], specifier = ">=1.34.0,<2" },
+    { name = "dlt", extras = ["sqlalchemy"], specifier = ">=1.22.0,<2" },
     { name = "docling", marker = "extra == 'docling-full'", specifier = ">=2.116,<3" },
     { name = "docling-slim", extras = ["convert-core", "format-pdf", "format-office", "format-opendocument", "format-html", "format-email", "format-markdown", "format-latex"], marker = "extra == 'docling'", specifier = ">=2.116,<3" },
     { name = "enola-cli", specifier = "==0.5.11" },

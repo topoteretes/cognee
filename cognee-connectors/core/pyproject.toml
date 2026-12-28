@@ -42,7 +42,7 @@ dependencies = [
 [project.optional-dependencies]
 # The one place the dlt range is pinned for the whole repo: connectors that
 # ship a DLT source depend on cognee-connectors-core[dlt].
-dlt = ["dlt>=1.9.0,<2"]
+dlt = ["dlt>=1.22.0,<2"]
 
 [project.urls]
 Homepage = "https://github.com/topoteretes/cognee/tree/main/cognee-connectors/core"
