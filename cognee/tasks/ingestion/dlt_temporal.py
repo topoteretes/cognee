@@ -47,6 +47,10 @@ def timestamp_str_for_cell(value) -> str | None:
     dlt already stores the timestamps it types in UTC; a zoned time reaches
     this function only from a column dlt left as text, and is shifted to UTC
     by dlt's own normalizer so the instant, not the wall-clock digits, is kept.
+    That shift parses the cell, so a zoned cell that is not a real instant
+    (``2024-02-30T10:00:00Z``, an out-of-range zone, a shift past year 9999)
+    is rejected here instead: it is not a time cell, and one bad cell must
+    not abort the whole row the way an unzoned bad date never does.
     """
     if value is None:
         return None
@@ -58,7 +62,10 @@ def timestamp_str_for_cell(value) -> str | None:
     if time and len(date) != 10:
         return None
     if zone:
-        return ensure_pendulum_datetime_utc(text).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            return ensure_pendulum_datetime_utc(text).strftime("%Y-%m-%d %H:%M:%S")
+        except (ValueError, OverflowError):
+            return None
     return f"{date} {time}" if time else date
 
 
