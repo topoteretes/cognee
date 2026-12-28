@@ -195,6 +195,23 @@ class CloudClient:
 
     # ----- V2 Operations -----
 
+    @staticmethod
+    def _add_per_file_metadata_fields(form: aiohttp.FormData, kwargs: dict) -> None:
+        """Forward node_set, labels and external_metadata in the server's wire format.
+
+        node_set is a repeated form field; labels and external_metadata are each one
+        JSON array string paired positionally with the uploaded files, the same
+        encoding parse_labels/parse_external_metadata read on the server. Without
+        these the remote call silently drops what the SDK-level call would carry.
+        """
+        if kwargs.get("node_set") is not None:
+            for tag in kwargs["node_set"]:
+                form.add_field("node_set", str(tag))
+        if kwargs.get("labels") is not None:
+            form.add_field("labels", json.dumps(kwargs["labels"]))
+        if kwargs.get("external_metadata") is not None:
+            form.add_field("external_metadata", json.dumps(kwargs["external_metadata"]))
+
     async def remember(self, data: Any, dataset_name: str = "main_dataset", **kwargs) -> dict:
         """POST /api/v1/remember — ingest data and build knowledge graph."""
         # Resolved first: a model the route cannot carry raises before any upload.
@@ -227,6 +244,7 @@ class CloudClient:
             form.add_field("content_type", str(content_type_kw))
         if kwargs.get("import_mode") is not None:
             form.add_field("import_mode", str(kwargs["import_mode"]))
+        self._add_per_file_metadata_fields(form, kwargs)
         codegraph_config = kwargs.get("codegraph_config") or {}
         codegraph_field = await self._codegraph_config_field(codegraph_config)
         if codegraph_field is not None:
@@ -459,6 +477,7 @@ class CloudClient:
 
         form = aiohttp.FormData()
         form.add_field("datasetName", dataset_name)
+        self._add_per_file_metadata_fields(form, kwargs)
         codegraph_config = kwargs.get("codegraph_config") or {}
         codegraph_field = await self._codegraph_config_field(codegraph_config)
         if codegraph_field is not None:
