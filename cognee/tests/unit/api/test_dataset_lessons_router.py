@@ -314,7 +314,9 @@ def test_the_openapi_schema_describes_both_answers(client):
     ):
         answer = route["responses"]["200"]["content"]["application/json"]["schema"]
         assert answer == {"$ref": f"#/components/schemas/{model}"}
-        assert "403" in route["responses"] and "404" not in route["responses"]
+        assert "403" in route["responses"]
+    # A query on a dataset with no searchable memory answers as a search does.
+    assert "404" in lessons_route["responses"] and "404" not in use_route["responses"]
 
     assert set(schemas["LessonsResponseDTO"]["properties"]) == {
         "datasetId",
