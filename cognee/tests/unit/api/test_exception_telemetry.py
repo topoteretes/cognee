@@ -410,3 +410,40 @@ class TestRealRoutesOverHttp:
         events = _events(telemetry)
         assert len(events) == 1
         assert events[0].kwargs["additional_properties"]["endpoint"] == "POST /api/v1/search"
+
+
+@pytest.mark.parametrize(
+    "path,params,root_path,expected",
+    [
+        (
+            "/api/v1/datasets/abc/graph",
+            {"dataset_id": "abc"},
+            "",
+            "POST /api/v1/datasets/{dataset_id}/graph",
+        ),
+        ("/api/v1", {}, "", "POST /api/v1"),
+        ("/", {}, "", "POST /"),
+        ("/health/detailed", {}, "", "POST /health/detailed"),
+        ("/omp/x", {}, "", "POST /omp/x"),
+        ("/cognee/api/v1/search", {}, "/cognee", "POST /api/v1/search"),
+        ("/cognee/api/v1/search", {}, "/cognee/", "POST /api/v1/search"),
+        ("/cognee", {}, "/cognee", "POST /"),
+        ("/internal/billing/tenants/acme/invoices", {"tenant": "acme"}, "", "POST custom"),
+        ("/myapp/secret-admin-panel", {}, "", "POST custom"),
+        ("/myapp/api/v1/secret-panel", {}, "", "POST custom"),
+        ("/billing/api/v1/invoices", {}, "", "POST custom"),
+        ("/healthcheck-internal", {}, "", "POST custom"),
+    ],
+)
+def test_endpoint_labels_routes_outside_cognee_custom(path, params, root_path, expected):
+    from types import SimpleNamespace
+
+    from cognee.api.exception_telemetry import _endpoint
+
+    request = SimpleNamespace(
+        method="POST",
+        url=SimpleNamespace(path=path),
+        path_params=params,
+        scope={"root_path": root_path},
+    )
+    assert _endpoint(request) == expected
