@@ -759,7 +759,7 @@ class datasets:
             try:
                 dataset = await get_authorized_dataset(user, dataset_id, "delete")
             except PermissionDeniedError:
-                raise UnauthorizedDataAccessError(f"Dataset {dataset_id} not accessible.")
+                raise UnauthorizedDataAccessError(f"Dataset {dataset_id} not accessible.") from None
 
             if not dataset:
                 raise UnauthorizedDataAccessError(f"Dataset {dataset_id} not accessible.")

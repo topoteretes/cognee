@@ -78,7 +78,7 @@ async def _offered_channels(credential: IntegrationCredential) -> list[dict]:
             status_code=429,
             detail="Slack is limiting requests; try again shortly.",
             headers={"Retry-After": str(error.retry_after)} if error.retry_after else None,
-        )
+        ) from error
     except RuntimeError:
         # Most likely: the workspace connected before channels:read was
         # added to the app's scopes, and Slack never retroactively grants
@@ -89,7 +89,7 @@ async def _offered_channels(credential: IntegrationCredential) -> list[dict]:
         raise HTTPException(
             status_code=502,
             detail="Could not fetch Slack channels. Try disconnecting and reconnecting Slack.",
-        )
+        ) from None
 
 
 def get_slack_channels_router():

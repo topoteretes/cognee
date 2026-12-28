@@ -97,7 +97,7 @@ def get_agents_router() -> APIRouter:
             raise HTTPException(
                 status_code=409,
                 detail=f"Agent with name '{name}' already exists",
-            )
+            ) from None
 
         return AgentWithApiKeyDTO(
             agent_id=agent_user.id,
@@ -310,9 +310,9 @@ def get_agents_router() -> APIRouter:
         try:
             agent_info = await get_agent(agent_id, user.id)
         except LookupError:
-            raise HTTPException(status_code=404, detail="Agent not found")
+            raise HTTPException(status_code=404, detail="Agent not found") from None
         except PermissionError:
-            raise HTTPException(status_code=403, detail="Not authorized")
+            raise HTTPException(status_code=403, detail="Not authorized") from None
         return AgentDTO(
             agent_id=agent_info.user.id,
             agent_email=_display_email(agent_info.user.email),
@@ -335,8 +335,8 @@ def get_agents_router() -> APIRouter:
         try:
             await delete_agent(agent_id, user.id)
         except LookupError:
-            raise HTTPException(status_code=404, detail="Agent not found")
+            raise HTTPException(status_code=404, detail="Agent not found") from None
         except PermissionError:
-            raise HTTPException(status_code=403, detail="Not authorized")
+            raise HTTPException(status_code=403, detail="Not authorized") from None
 
     return router

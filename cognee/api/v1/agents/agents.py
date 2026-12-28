@@ -132,7 +132,7 @@ class agents:
             except ValueError:
                 matched = await get_datasets_by_name(str(entry), user.id)
                 if not matched:
-                    raise ValueError(f"Dataset '{entry}' not found.")
+                    raise ValueError(f"Dataset '{entry}' not found.") from None
                 dataset_id = UUID(str(matched[0].id))
 
             # Verify the CALLING user is authorized read on the dataset BEFORE
@@ -196,9 +196,9 @@ class agents:
         try:
             info = await get_agent(agent_uuid, user.id)
         except LookupError:
-            raise ValueError(f"Agent {agent_id} not found")
+            raise ValueError(f"Agent {agent_id} not found") from None
         except PermissionError:
-            raise PermissionDeniedError("Not authorized to view this agent")
+            raise PermissionDeniedError("Not authorized to view this agent") from None
 
         return {
             "agent_id": str(info.user.id),
@@ -223,9 +223,9 @@ class agents:
         try:
             await delete_agent(agent_uuid, user.id)
         except LookupError:
-            raise ValueError(f"Agent {agent_id} not found")
+            raise ValueError(f"Agent {agent_id} not found") from None
         except PermissionError:
-            raise PermissionDeniedError("Not authorized to delete this agent")
+            raise PermissionDeniedError("Not authorized to delete this agent") from None
 
     @staticmethod
     async def register(
