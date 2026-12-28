@@ -1,6 +1,7 @@
 """What of the model's answer a review keeps: labels, statuses, drops and partial answers."""
 
 from copy import deepcopy
+from unittest.mock import Mock
 
 import pytest
 
@@ -107,12 +108,38 @@ def test_drop_checks_all_surviving_support_and_replacement_collision(scope):
     conflict_id = existing_conflict(scope)
     output = response()
     output.drop = ["f1"]
-    with pytest.raises(ValueError, match="replaced drop"):
+    with pytest.raises(ValueError, match="replaces"):
         accept(scope, output)
     output.conflicts = []
     assert accept(scope, output).dropped_conflict_ids == [conflict_id]
     prompt = build_prompt(scope, list(scope.entities), leaving_out=["e1"])
     assert accept_review_response(output, scope, prompt).dropped_conflict_ids == []
+
+
+def test_a_drop_label_this_call_never_showed_costs_that_label_only(scope, monkeypatch):
+    """Labels are per call and a fact-rich section loses facts to fit one, so an answer
+    can name a label this call never rendered. The rest of the answer still applies."""
+    conflict_id = existing_conflict(scope)
+    logger = Mock()
+    monkeypatch.setattr("cognee.tasks.memify.review_conflicts.accept_review.logger", logger)
+    output = response()
+    output.drop = ["f9"]
+    batch = accept(scope, output)
+    assert len(batch.accepted_conflicts) == 1
+    assert batch.dropped_conflict_ids == []
+    assert "f9" in str(logger.warning.call_args_list)
+
+    output.conflicts = []
+    output.drop = ["f1", "f9"]
+    assert accept(scope, output).dropped_conflict_ids == [conflict_id]
+
+
+def test_a_repeated_drop_label_drops_its_conflict_once(scope):
+    conflict_id = existing_conflict(scope)
+    output = response()
+    output.conflicts = []
+    output.drop = ["f1", "f1"]
+    assert accept(scope, output).dropped_conflict_ids == [conflict_id]
 
 
 @pytest.mark.parametrize(
