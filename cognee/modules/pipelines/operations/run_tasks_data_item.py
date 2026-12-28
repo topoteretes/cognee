@@ -88,6 +88,7 @@ def _push_stage_progress(
             stage_index=stage_index,
             stage_total=len(tasks),
         ),
+        create=False,
     )
 
 

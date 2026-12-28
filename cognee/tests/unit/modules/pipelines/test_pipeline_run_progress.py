@@ -30,7 +30,7 @@ from cognee.infrastructure.databases.relational import (
     get_relational_engine,
 )
 from cognee.modules.pipelines.models import PipelineRun, PipelineRunStatus
-from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunProgress
+from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunProgress, PipelineRunYield
 from cognee.modules.pipelines.operations.log_pipeline_run_complete import (
     log_pipeline_run_complete,
 )
@@ -38,6 +38,7 @@ from cognee.modules.pipelines.operations.log_pipeline_run_progress import (
     log_pipeline_run_progress,
 )
 from cognee.modules.pipelines.operations.log_pipeline_run_start import log_pipeline_run_start
+from cognee.modules.pipelines.operations.run_tasks_data_item import _push_stage_progress
 from cognee.modules.pipelines.queues import pipeline_run_info_queues as queues_module
 
 
@@ -312,6 +313,50 @@ def test_queue_round_trips_pipeline_run_progress():
         assert received.current_stage == "extract_graph_from_data"
     finally:
         queues_module.remove_queue(pipeline_run_id)
+
+
+def test_stage_progress_skips_unsubscribed_run_and_delivers_to_initialized_queue():
+    unsubscribed_run_id = uuid4()
+    subscribed_run_id = uuid4()
+    dataset_id = uuid4()
+    ctx = SimpleNamespace(task_sequence=["extract_graph_from_data"])
+    tasks = [object(), object()]
+
+    try:
+        _push_stage_progress(
+            PipelineRunYield(
+                pipeline_run_id=unsubscribed_run_id,
+                dataset_id=dataset_id,
+                dataset_name="ds",
+                payload=[],
+            ),
+            ctx,
+            tasks,
+            str(unsubscribed_run_id),
+        )
+        assert str(unsubscribed_run_id) not in queues_module.pipeline_run_info_queues
+
+        queues_module.initialize_queue(subscribed_run_id)
+        _push_stage_progress(
+            PipelineRunYield(
+                pipeline_run_id=subscribed_run_id,
+                dataset_id=dataset_id,
+                dataset_name="ds",
+                payload=[],
+            ),
+            ctx,
+            tasks,
+            str(subscribed_run_id),
+        )
+        received = queues_module.get_from_queue(subscribed_run_id)
+        assert isinstance(received, PipelineRunProgress)
+        assert received.pipeline_run_id == subscribed_run_id
+        assert received.current_stage == "extract_graph_from_data"
+        assert received.stage_index == 1
+        assert received.stage_total == 2
+    finally:
+        queues_module.pipeline_run_info_queues.pop(str(unsubscribed_run_id), None)
+        queues_module.pipeline_run_info_queues.pop(str(subscribed_run_id), None)
 
 
 @pytest.mark.asyncio
