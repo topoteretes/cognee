@@ -194,14 +194,68 @@ def test_parameter_value_equal_to_a_static_segment_is_not_confused():
     assert _endpoint(request) == "GET /api/v1/datasets/{dataset_id}/graph"
 
 
+def test_unix_socket_path_is_not_reported():
+    from cognee.api.exception_telemetry import _endpoint
+
+    request = _unix_socket_request("/api/v1/datasets/abc-123/graph", {"dataset_id": "abc-123"})
+
+    assert "/run/cognee/api.sock" in request.url.path
+    assert _endpoint(request) == "GET /api/v1/datasets/{dataset_id}/graph"
+
+
+def test_root_path_prefix_is_reported_once():
+    from cognee.api.exception_telemetry import _endpoint
+
+    request = _unix_socket_request(
+        "/gateway/api/v1/datasets/abc-123/graph",
+        {"dataset_id": "abc-123"},
+        root_path="/gateway",
+    )
+
+    assert _endpoint(request) == "GET /gateway/api/v1/datasets/{dataset_id}/graph"
+
+
+def test_empty_scope_path_is_reported_as_unmatched_route():
+    from cognee.api.exception_telemetry import _endpoint
+
+    request = _fake_request("GET", "/api/v1/should-not-be-used")
+    request.scope["root_path"] = "/gateway"
+    request.scope["path"] = ""
+
+    assert _endpoint(request) == "GET unmatched"
+
+
 def _fake_request(method: str, path: str, path_params: dict | None = None):
     from unittest.mock import MagicMock
 
     request = MagicMock()
     request.method = method
     request.url.path = path
+    request.scope = {"root_path": "", "path": path}
     request.path_params = path_params or {}
     return request
+
+
+def _unix_socket_request(path: str, path_params: dict, root_path: str = ""):
+    from starlette.requests import Request
+
+    return Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "root_path": root_path,
+            "headers": [],
+            "client": ("127.0.0.1", 1234),
+            "server": ("/run/cognee/api.sock", None),
+            "path_params": path_params,
+        }
+    )
 
 
 class TestRealApplicationWiring:
