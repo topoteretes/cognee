@@ -5,7 +5,9 @@ from uuid import UUID
 import cognee.cli.echo as fmt
 
 
-async def resolve_cli_user(user_id: str | None = None, strict: bool = False):
+async def resolve_cli_user(
+    user_id: str | None = None, strict: bool = False, *, warning_to_stderr: bool = False
+):
     """Return the User for the given --user-id, or the default user when omitted.
 
     Raises ValueError with a clear message if user_id is not a valid UUID.
@@ -14,6 +16,7 @@ async def resolve_cli_user(user_id: str | None = None, strict: bool = False):
     back to the default user. When ``strict`` is True, an unknown UUID is a hard
     error instead — used by ownership-sensitive commands (e.g. ``agents``) where a
     silent fallback to the default user would break the isolation the flag promises.
+    Set ``warning_to_stderr`` to keep the fallback warning out of machine-readable output.
     """
     from cognee.modules.users.methods import get_default_user
 
@@ -42,7 +45,8 @@ async def resolve_cli_user(user_id: str | None = None, strict: bool = False):
             )
         fmt.warning(
             f"User {uid} not found — falling back to the default user.  "
-            f"The --user-id will not provide isolation."
+            f"The --user-id will not provide isolation.",
+            err=warning_to_stderr,
         )
         return await _get_default_user_with_recovery()
 

@@ -52,7 +52,8 @@ def dispatch(args: argparse.Namespace) -> None:
         headers["X-User-Id"] = user_id
         fmt.note(
             f"Passing --user-id {user_id} to the API server via X-User-Id header.  "
-            f"The server must be configured to honour this header for isolation to work."
+            f"The server must be configured to honour this header for isolation to work.",
+            err=command == "search" and getattr(args, "output_format", None) == "json",
         )
 
     api_key = getattr(args, "api_key", None) or os.environ.get("COGNEE_API_KEY")
@@ -130,7 +131,8 @@ def _dispatch_cognify(client: CogneeApiClient, args: argparse.Namespace) -> None
 
 
 def _dispatch_search(client: CogneeApiClient, args: argparse.Namespace) -> None:
-    fmt.echo(f"Searching for: '{args.query_text}'...")
+    output_format = getattr(args, "output_format", "pretty")
+    fmt.echo(f"Searching for: '{args.query_text}'...", err=output_format == "json")
     results = client.search(
         query=args.query_text,
         search_type=args.query_type,
@@ -138,7 +140,6 @@ def _dispatch_search(client: CogneeApiClient, args: argparse.Namespace) -> None:
         top_k=args.top_k,
     )
 
-    output_format = getattr(args, "output_format", "pretty")
     if output_format == "json":
         fmt.echo(json.dumps(results, indent=2, default=str))
     elif not results:

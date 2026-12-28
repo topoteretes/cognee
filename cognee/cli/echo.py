@@ -11,14 +11,14 @@ def echo(message: str = "", color: str | None = None, err: bool = False) -> None
     click.secho(message, fg=color, err=err)
 
 
-def note(message: str) -> None:
+def note(message: str, *, err: bool = False) -> None:
     """Print a note in blue"""
-    echo(f"Note: {message}", color="blue")
+    echo(f"Note: {message}", color="blue", err=err)
 
 
-def warning(message: str) -> None:
+def warning(message: str, *, err: bool = False) -> None:
     """Print a warning in yellow"""
-    echo(f"Warning: {message}", color="yellow")
+    echo(f"Warning: {message}", color="yellow", err=err)
 
 
 def error(message: str) -> None:
@@ -26,9 +26,9 @@ def error(message: str) -> None:
     echo(f"Error: {message}", color="red", err=True)
 
 
-def success(message: str) -> None:
+def success(message: str, *, err: bool = False) -> None:
     """Print a success message in green"""
-    echo(f"Success: {message}", color="green")
+    echo(f"Success: {message}", color="green", err=err)
 
 
 def bold(text: str) -> str:
