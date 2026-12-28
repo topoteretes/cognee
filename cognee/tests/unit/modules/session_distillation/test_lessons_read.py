@@ -396,6 +396,60 @@ async def test_distances_are_read_per_lesson_from_its_nearest_chunk(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("graph_is_empty", "reason"),
+    [
+        (True, "holds 1 data item(s) but its knowledge graph is empty; run cognify"),
+        (False, "has no document chunks to search"),
+    ],
+)
+async def test_a_query_on_a_dataset_with_no_chunks_says_so_as_a_search_does(
+    monkeypatch, graph_is_empty, reason
+):
+    """No chunk collection: the 404 a search raises, naming the dataset and the fix."""
+    from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
+    from cognee.modules.search.methods.search import NoSearchableMemoryError
+
+    _patch_rows(monkeypatch, [_lesson("Use A.")])
+
+    class NoCollection:
+        async def search(self, collection, **kwargs):
+            raise CollectionNotFoundError(f"Collection '{collection}' not found!")
+
+    class FakeContext:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def fake_engine():
+        return NoCollection()
+
+    async def fake_graph():
+        return SimpleNamespace(is_empty=lambda: asyncio.sleep(0, graph_is_empty))
+
+    async def one_item(dataset_id):
+        return 1
+
+    monkeypatch.setattr(lessons, "set_database_global_context_variables", lambda *a: FakeContext())
+    monkeypatch.setattr(lessons, "get_vector_engine_async", fake_engine)
+    monkeypatch.setattr(lessons, "get_graph_engine", fake_graph)
+    monkeypatch.setattr(lessons, "count_dataset_data", one_item)
+
+    with pytest.raises(NoSearchableMemoryError) as raised:
+        await read_lessons(DATASET, PROJECT, query="how do I send a batch?")
+
+    assert raised.value.status_code == 404
+    assert raised.value.message.startswith(
+        f"No searchable memory in dataset 'agent_sessions' (id: {DATASET.id}): "
+    )
+    assert reason in raised.value.message
+    # Without a query nothing is searched: the dataset's lessons come back.
+    assert (await read_lessons(DATASET, PROJECT))["total_lessons"] == 1
+
+
+@pytest.mark.asyncio
 async def test_with_a_checkout_each_lesson_of_the_project_gets_one_stamp_status(monkeypatch):
     symbol = {"kind": "symbol", "id": "1", "name": "queue.send_batch", "body_hash": "h"}
     file = {"kind": "file", "file": "queue.py", "content_hash": "c"}
