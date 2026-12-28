@@ -614,3 +614,27 @@ async def test_each_named_lesson_gets_one_more_use_and_unknown_ids_are_reported(
         "unknown": [str(document.id), str(missing)],
     }
     assert used.system_metadata["use_count"] == 3 and fresh.system_metadata["use_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_lesson_distances_returns_empty_when_collection_is_missing(monkeypatch):
+    """A dataset with no indexed chunks yet has no distances instead of raising 422 (#7458)."""
+    from contextlib import asynccontextmanager
+
+    from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
+
+    @asynccontextmanager
+    async def noop_context(*args, **kwargs):
+        yield
+
+    class MissingCollectionVectorEngine:
+        async def search(self, *args, **kwargs):
+            raise CollectionNotFoundError("DocumentChunk_text not found")
+
+    async def fake_vector_engine():
+        return MissingCollectionVectorEngine()
+
+    monkeypatch.setattr(lessons, "set_database_global_context_variables", noop_context)
+    monkeypatch.setattr(lessons, "get_vector_engine_async", fake_vector_engine)
+
+    assert await lessons.lesson_distances(DATASET, "how do I send a batch?") == {}

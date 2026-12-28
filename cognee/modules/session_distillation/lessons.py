@@ -21,6 +21,7 @@ from uuid import UUID
 
 from cognee.context_global_variables import set_database_global_context_variables
 from cognee.infrastructure.databases.vector import get_vector_engine_async
+from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
 from cognee.infrastructure.files.utils.open_data_file import open_data_file
 from cognee.infrastructure.utils.run_async import run_async
 from cognee.modules.data.models import Data
@@ -125,14 +126,17 @@ async def lesson_distances(dataset, query: str) -> dict[str, float]:
     """
     async with set_database_global_context_variables(dataset.id, dataset.owner_id):
         vector_engine = await get_vector_engine_async()
-        results = await vector_engine.search(
-            "DocumentChunk_text",
-            query_text=query,
-            query_vector=None,
-            limit=None,
-            include_payload=True,
-            node_name=[SESSION_LEARNINGS_NODE_SET],
-        )
+        try:
+            results = await vector_engine.search(
+                "DocumentChunk_text",
+                query_text=query,
+                query_vector=None,
+                limit=None,
+                include_payload=True,
+                node_name=[SESSION_LEARNINGS_NODE_SET],
+            )
+        except CollectionNotFoundError:
+            return {}
     distances: dict[str, float] = {}
     for result in results or []:
         document_id = str((result.payload or {}).get("document_id") or "")
