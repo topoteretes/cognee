@@ -566,6 +566,43 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
         )
         self.assertEqual(rows[("POST /api/v1/recall", "redacted", "redacted")]["events"], 1)
 
+    def test_socket_path_in_a_stored_endpoint_is_dropped_and_the_route_kept(self):
+        for socket_path in (
+            "/run/cognee/api.sock",
+            "/opt/cognee/api.sock",
+            "/private/var/x/api.sock",
+        ):
+            self._insert_event(
+                "API Exception Raised",
+                "1.6.3",
+                {"status_code": 500, "exception_type": "RuntimeError"},
+                endpoint=f"POST {socket_path}:None/api/v1/cognify",
+            )
+
+        rows = self._rows("api_exceptions_daily")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["endpoint"], "POST /api/v1/cognify")
+        self.assertEqual(rows[0]["events"], 3)
+
+        unclean_path = self.out_dir / "unclean.csv"
+        with unclean_path.open("w", newline="") as handle:
+            csv.writer(handle).writerows(
+                [
+                    ["endpoint"],
+                    ["POST /run/cognee/api.sock:None/api/v1/cognify"],
+                    ["POST /opt/cognee/api.sock:None/api/v1/cognify"],
+                    ["POST /private/var/x/api.sock:None/api/v1/cognify"],
+                ]
+            )
+        with self.assertRaisesRegex(SystemExit, "PRIVACY GUARD"):
+            self.extract._guard(unclean_path)
+
+        route_path = self.out_dir / "route.csv"
+        route_path.write_text(
+            "endpoint\nPOST /api/v1/pipelines/{pipeline_id}/run/now\n", encoding="utf-8"
+        )
+        self.extract._guard(route_path)
+
     def test_gliner_install_rows_keep_platform_names_only(self):
         props = {
             "os": "Darwin",
@@ -670,7 +707,16 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
         self.assertEqual(row["endpoint"], "GET /api/v1/datasets/{id}/graph")
 
     def test_path_like_models_are_redacted_and_rejected_by_the_guard(self):
-        for model in ("/Users/alice/models/x.gguf", "C:\\Users\\alice\\x.gguf", "/home/alice/m"):
+        for model in (
+            "/Users/alice/models/x.gguf",
+            "C:\\Users\\alice\\x.gguf",
+            "/home/alice/m",
+            "/run/cognee.sock/api/v1/health",
+            "/var/run/cognee.sock/api/v1/health",
+            "/tmp/cognee.sock/api/v1/health",
+            "/private/var/folders/xx/cognee.sock/api/v1/health",
+            "/private/tmp/cognee.sock/api/v1/health",
+        ):
             with self.subTest(model=model):
                 self.connection.execute("DELETE FROM analytics.main.pipeline_events")
                 self._insert(model=model)
