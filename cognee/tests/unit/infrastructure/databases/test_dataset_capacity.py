@@ -23,6 +23,79 @@ registry = importlib.import_module(
 pipeline = importlib.import_module("cognee.modules.pipelines.operations.pipeline")
 
 
+class _PostgresError(Exception):
+    def __init__(self, sqlstate: str, message: str):
+        super().__init__(message)
+        self.sqlstate = sqlstate
+
+
+def _missing_tenant_or(maintenance_engine, *, wrapped=False):
+    """An engine factory where the database ``tenant`` does not exist yet."""
+    error = _PostgresError("3D000", "database does not exist")
+    missing = MagicMock(
+        connect=AsyncMock(side_effect=OperationalError("connect", {}, error) if wrapped else error),
+        dispose=AsyncMock(),
+    )
+    return lambda url, **k: missing if url.database == "tenant" else maintenance_engine
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["tenant", "cognee.prod"])
+async def test_an_existing_database_is_found_without_the_maintenance_database(monkeypatch, name):
+    """A role that owns its database but may not CONNECT to 'postgres' (#7354)."""
+    own = AsyncMock()
+    own_engine = MagicMock(connect=AsyncMock(return_value=own), dispose=AsyncMock())
+    urls = []
+
+    def factory(url, **k):
+        urls.append(url.database)
+        if url.database == "postgres":
+            raise AssertionError("the maintenance database was used")
+        return own_engine
+
+    monkeypatch.setattr(admin, "create_async_engine", factory)
+    created = await admin.create_pg_database_if_not_exists(name, "host", 5432, "user", "secret")
+    assert created is False
+    assert urls == [name]
+    own.close.assert_awaited_once()
+    own_engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_a_missing_database_is_created_through_the_maintenance_database(monkeypatch, wrapped):
+    connection = AsyncMock()
+    connection.execution_options.return_value = connection
+    connection.execute.return_value = MagicMock(scalar=lambda: None)
+    engine = MagicMock(connect=AsyncMock(return_value=connection), dispose=AsyncMock())
+    monkeypatch.setattr(admin, "create_async_engine", _missing_tenant_or(engine, wrapped=wrapped))
+    created = await admin.create_pg_database_if_not_exists("tenant", "host", 5432, "user", "secret")
+    assert created is True
+    assert any(
+        isinstance(c.args[0], admin.CreateDatabase) for c in connection.execute.call_args_list
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("network"),
+        _PostgresError("42501", "permission denied for database"),
+        OperationalError("connect", {}, _PostgresError("28P01", "password authentication failed")),
+    ],
+)
+async def test_other_connection_errors_do_not_try_the_maintenance_database(monkeypatch, error):
+    engine = MagicMock(connect=AsyncMock(side_effect=error), dispose=AsyncMock())
+    factory = MagicMock(return_value=engine)
+    monkeypatch.setattr(admin, "create_async_engine", factory)
+    with pytest.raises(type(error)) as raised:
+        await admin.create_pg_database_if_not_exists("tenant", "host", 5432, "user", "secret")
+    assert raised.value is error
+    factory.assert_called_once()
+    engine.dispose.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "message,expected",
@@ -46,7 +119,7 @@ async def test_create_maps_only_the_observed_provider_limit(monkeypatch, message
 
     connection.execute.side_effect = execute
     engine = MagicMock(connect=AsyncMock(return_value=connection), dispose=AsyncMock())
-    monkeypatch.setattr(admin, "create_async_engine", lambda *a, **k: engine)
+    monkeypatch.setattr(admin, "create_async_engine", _missing_tenant_or(engine))
     with pytest.raises(expected) as raised:
         await admin.create_pg_database_if_not_exists("tenant", "host", 5432, "user", "secret")
     if expected is DatasetDatabaseLimitError:
