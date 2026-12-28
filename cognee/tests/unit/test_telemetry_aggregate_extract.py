@@ -400,6 +400,8 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
             "custom/person@example.com",
             "custom/12345678-1234-1234-1234-123456789abc",
             "custom/ak_0123456789abcdef",
+            "hmac:9f2c1ab4",
+            "HMAC:9F2C1AB4",
         ):
             for dimension in ("llm_model", "llm", "graph", "vector", "relational"):
                 with self.subTest(value=value, dimension=dimension):
@@ -467,6 +469,7 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
             "person@example.com",
             "12345678-1234-1234-1234-123456789abc",
             "ak_0123456789abcdef",
+            "hmac:9f2c1ab4",
         ):
             with self.subTest(value=value):
                 path = self.out_dir / "unsafe.csv"
@@ -622,6 +625,30 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
         self.assertEqual(rows["GLiNER Runtime Install Started"]["os"], "Darwin")
         self.assertEqual(rows["GLiNER Runtime Install Completed"]["python_version"], "3.12.4")
         self.assertEqual(rows["GLiNER Runtime Install Failed"]["torch_index"], "redacted")
+
+    def test_hashed_install_labels_share_one_bucket(self):
+        # 59 hex digits is the longest digest the default 64-character limit let through.
+        for user, digest in (("a", "9f2c1ab4"), ("b", "0" * 59), ("c", "f" * 64)):
+            hashed = f"hmac:{digest}"
+            self._insert_event(
+                "GLiNER Runtime Install Started",
+                "1.6.13",
+                {
+                    "os": hashed,
+                    "arch": hashed,
+                    "torch_index": hashed,
+                    "telemetry_origin": hashed,
+                    "python_version": "3.12.4",
+                },
+                user,
+            )
+        rows = self._rows("gliner_install_daily")
+        self.assertEqual(len(rows), 1)
+        for column in ("os", "arch", "torch_index"):
+            self.assertEqual(rows[0][column], "redacted")
+        self.assertEqual(rows[0]["distinct_identities"], 3)
+        volumes = self._rows("daily_event_volumes")
+        self.assertEqual([row["origin"] for row in volumes], ["redacted"])
 
     def test_run_durations_are_percentiles_per_run(self):
         from datetime import datetime, timedelta, timezone
