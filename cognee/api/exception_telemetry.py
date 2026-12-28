@@ -26,6 +26,21 @@ API_EXCEPTION_EVENT = "API Exception Raised"
 
 UNMATCHED_ROUTE = "unmatched"
 
+# Routes outside cognee's own surface (added by host apps or forks) are reported
+# under this label: their names are the host's content, not ours.
+CUSTOM_ROUTE = "custom"
+
+# Cognee's own top-level prefixes. ``/api/v1`` is matched anywhere in the path so
+# an app that mounts cognee under a sub-path (``/cognee/api/v1/...``) still reports.
+_OWN_PREFIXES = ("/health", "/omp")
+_API_PREFIX = "/api/v1/"
+
+
+def _is_cognee_path(path: str) -> bool:
+    if path == "/" or any(path == p or path.startswith(p + "/") for p in _OWN_PREFIXES):
+        return True
+    return _API_PREFIX in path + "/"
+
 
 def _endpoint(request) -> str:
     """``"POST /api/v1/datasets/{dataset_id}/graph"`` — templated, never resolved.
@@ -44,6 +59,8 @@ def _endpoint(request) -> str:
     path = getattr(getattr(request, "url", None), "path", None)
     if not path:
         return f"{method} {UNMATCHED_ROUTE}"
+    if not _is_cognee_path(path):
+        return f"{method} {CUSTOM_ROUTE}"
     params = dict(getattr(request, "path_params", None) or {})
     segments = path.split("/")
     for name, value in params.items():
