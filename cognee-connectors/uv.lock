@@ -1286,7 +1286,7 @@ provides-extras = ["cognee"]
 
 [[package]]
 name = "cognee-connectors-core"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "core" }
 dependencies = [
     { name = "aiohttp" },
@@ -1302,7 +1302,7 @@ dlt = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.13.5,<4.0.0" },
-    { name = "dlt", marker = "extra == 'dlt'", specifier = ">=1.9.0,<1.31" },
+    { name = "dlt", marker = "extra == 'dlt'", specifier = ">=1.9.0,<2" },
     { name = "pydantic-settings", specifier = ">=2.7.0,!=2.12.*,!=2.13.*,!=2.14.0,!=2.14.1,<3" },
 ]
 provides-extras = ["dlt"]

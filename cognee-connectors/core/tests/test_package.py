@@ -23,7 +23,7 @@ _MODULES = [
 
 
 def test_version():
-    assert cognee_connectors_core.__version__ == "0.1.0"
+    assert cognee_connectors_core.__version__ == "0.2.1"
 
 
 def test_every_exported_name_resolves():
