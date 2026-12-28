@@ -83,6 +83,15 @@ These models have high failure rates during structured JSON schema extraction. T
 
 ### 3. Unknown / Experimental Models
 Any model not listed above is treated as unvalidated/experimental. If you choose to run an unvalidated model, Cognee will emit a warning but will **not** block execution.
+The following newer Ollama families are **not yet validated** against Cognee's extraction schemas. They are listed for reference only and are not recommendations. Sizes and context windows are taken from the Ollama library.
+
+- **gpt-oss (20B, 120B)** (e.g., `gpt-oss:20b`, `gpt-oss:120b`) — OpenAI open-weight models with native function calling and structured outputs. 128K context. Downloads are about 14 GB (20B) and 65 GB (120B). Reasoning effort is configurable (low, medium, high).
+- **Qwen 3 (14B, 30B, 32B)** (e.g., `qwen3:14b`, `qwen3:30b`, `qwen3:32b`) — Supports tool use in thinking and non-thinking modes. The 30B tag is a mixture-of-experts model with a 256K context window; 14B and 32B list 40K. Downloads are about 9.3 GB, 19 GB and 20 GB.
+- **Qwen 4 (35B-A3B)** (e.g., `qwen4:35b-a3b`) — Mixture-of-experts model (35B total, about 3B active) with a 1M-token context window and a download of about 37 GB. Reasoning effort is adjustable (xhigh, high, low, off).
+- **Gemma 4 (12B, 26B, 31B)** (e.g., `gemma4:12b`, `gemma4:26b`, `gemma4:31b`) — Multimodal models with native function calling and 256K context. Downloads range from about 8 GB (12B) to 20 GB (31B). Thinking is configurable, and these sizes emit an empty thought block even when thinking is disabled, so check that this does not interfere with structured output.
+- **Llama 4 Scout / Maverick** (e.g., `llama4:16x17b`, `llama4:128x17b`) — Mixture-of-experts models (109B / 400B total, 17B active). The downloads are about 67 GB and 245 GB, so they only fit large-memory machines.
+
+**Note on reasoning models:** Several of the families above can emit reasoning ("thinking") output. Where possible, disable or minimise thinking for extraction, and validate on a small corpus before relying on a model.
 
 ---
 
