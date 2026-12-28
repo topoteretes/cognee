@@ -1,10 +1,12 @@
 """Per-adapter capability probe for the improve loop (plan Part 5.6).
 
 Feedback weights exist on the Ladybug and Neo4j adapters, truth state on
-Ladybug alone. Everywhere else ``GraphDBInterface`` holds stubs that raise
-``NotImplementedError``. Rather than letting a stage discover that by failing
-into a swallowed warning, the orchestrator probes the adapter once per run and
-hands the answer to every stage on ``ImproveRunInputs.capabilities``.
+Ladybug alone, and edge deletion (``delete_edge_triples``) on the Ladybug,
+Neo4j, Postgres-demo and Turso adapters. Everywhere else
+``GraphDBInterface`` holds stubs that raise instead of working. Rather than
+letting a stage discover that by failing into a swallowed warning, the
+orchestrator probes the adapter once per run and hands the answer to every
+stage on ``ImproveRunInputs.capabilities``.
 
 An adapter supports a method when its class overrides the interface's stub
 (compared by function identity), or when it declares an explicit boolean class
@@ -22,6 +24,7 @@ logger = get_logger("improve.capabilities")
 
 _FEEDBACK_WEIGHT_METHODS = ("set_node_feedback_weights", "set_edge_feedback_weights")
 _TRUTH_STATE_METHODS = ("get_node_truth_state", "set_node_truth_state")
+_EDGE_DELETE_METHODS = ("delete_edge_triples",)
 
 
 class GraphCapabilities(BaseModel):
@@ -31,6 +34,9 @@ class GraphCapabilities(BaseModel):
 
     supports_feedback_weights: bool
     supports_truth_state: bool
+    # Default True keeps pre-probe constructions fail-open; the probe and
+    # assume_supported() always set it explicitly.
+    supports_edge_delete: bool = True
     adapter: str | None = None
 
     @classmethod
@@ -44,6 +50,7 @@ class GraphCapabilities(BaseModel):
         return cls(
             supports_feedback_weights=True,
             supports_truth_state=True,
+            supports_edge_delete=True,
             adapter=adapter,
         )
 
@@ -84,6 +91,7 @@ def probe_graph_capabilities(engine: Any) -> GraphCapabilities:
             engine, "supports_feedback_weights", _FEEDBACK_WEIGHT_METHODS
         ),
         supports_truth_state=_supports(engine, "supports_truth_state", _TRUTH_STATE_METHODS),
+        supports_edge_delete=_supports(engine, "supports_edge_delete", _EDGE_DELETE_METHODS),
         adapter=engine.__class__.__name__,
     )
 
