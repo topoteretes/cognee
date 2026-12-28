@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -1013,6 +1014,42 @@ class CloudClient:
             if resp.status >= 400:
                 body = await resp.text()
                 raise RuntimeError(f"Remote forget failed ({resp.status}): {body}")
+            return await resp.json()
+
+    async def get_memory_report(
+        self,
+        report: str,
+        since: datetime,
+        until: datetime,
+        dataset: UUID | str | None = None,
+        stale_after: timedelta | None = None,
+    ) -> dict:
+        """GET /api/v1/activity/<report> — the usage, coverage or health report.
+
+        The route takes a dataset id, so a dataset given by name is looked up
+        among the datasets the caller can read; no match, or more than one, raises.
+        """
+        session = await self._get_session()
+
+        params = {"since": since.isoformat(), "until": until.isoformat()}
+        if isinstance(dataset, str):
+            matches = [item["id"] for item in await self.list_datasets() if item["name"] == dataset]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"Dataset name {dataset!r} matches {len(matches)} readable datasets; pass its id"
+                )
+            dataset = matches[0]
+        if dataset is not None:
+            params["dataset_id"] = str(dataset)
+        if stale_after is not None:
+            params["stale_after_hours"] = str(stale_after.total_seconds() / 3600)
+
+        async with session.get(
+            f"{self.service_url}/api/v1/activity/{report}", params=params
+        ) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(f"Remote memory {report} failed ({resp.status}): {body}")
             return await resp.json()
 
     async def list_conflicts(

@@ -63,6 +63,7 @@ features, cookbooks build an application.** See [Contributing](#-contributing-a-
 | [`references_example.py`](guides/references_example.py) | `include_references` — answers with evidence |
 | [`nodeset_grouping_example.py`](guides/nodeset_grouping_example.py) | `node_set` grouping for filtered retrieval |
 | [`hybrid_retrieval_recall.py`](guides/hybrid_retrieval_recall.py) | `HYBRID_COMPLETION` — passage-focused vs graph-focused context for the same question |
+| [`memory_usage_coverage_health.py`](guides/memory_usage_coverage_health.py) | `cognee.memory.usage()`, `coverage()` and `health()`: cost per operation, recall hit rate and missed questions, data source freshness |
 
 ### Graph modeling & extraction
 | Script | Demonstrates |

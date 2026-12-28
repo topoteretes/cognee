@@ -7,6 +7,7 @@ from .entries import (
     RecallScope,
     normalize_scope,
 )
+from .reports import coverage, health, usage
 
 __all__ = [
     "FeedbackEntry",
@@ -15,5 +16,8 @@ __all__ = [
     "RecallScope",
     "SkillRunEntry",
     "TraceEntry",
+    "coverage",
+    "health",
     "normalize_scope",
+    "usage",
 ]

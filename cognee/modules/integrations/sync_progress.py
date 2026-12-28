@@ -16,7 +16,8 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from pydantic.alias_generators import to_camel
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.orm import aliased
 
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.modules.integrations.credentials import CredentialInactiveError
@@ -405,6 +406,50 @@ def _stored_snapshot(row: PipelineRun) -> SyncProgress:
     return progress
 
 
+_RUN_CREDENTIAL_ID = PipelineRun.run_info["sync_progress"]["credential_id"].as_string()
+
+
+def _runs_of(credential: IntegrationCredential) -> tuple:
+    """The sync runs of this credential under its current two owners."""
+    return (
+        PipelineRun.operation_name == OPERATION_NAME,
+        PipelineRun.user_id == credential.user_id,
+        PipelineRun.tenant_id == credential.workspace_id,
+        _RUN_CREDENTIAL_ID == str(credential.id),
+    )
+
+
+async def get_latest_sync_progress(
+    credentials: list[IntegrationCredential],
+) -> dict[UUID, SyncProgress]:
+    """The newest sync run of each credential, keyed by credential id, in one query.
+
+    A credential that never synced has no entry. Like ``get_sync_progress``, only
+    runs of a credential's current owners count; callers pass credentials they
+    have already checked the caller may read.
+    """
+    if not credentials:
+        return {}
+    ranked = (
+        select(
+            PipelineRun,
+            func.row_number()
+            .over(
+                partition_by=_RUN_CREDENTIAL_ID,
+                order_by=(PipelineRun.created_at.desc(), PipelineRun.id.desc()),
+            )
+            .label("rn"),
+        )
+        .where(or_(*(and_(*_runs_of(credential)) for credential in credentials)))
+        .subquery()
+    )
+    latest = select(aliased(PipelineRun, ranked)).where(ranked.c.rn == 1)
+    async with get_relational_engine().get_async_session() as db:
+        rows = (await db.execute(latest)).scalars().all()
+    snapshots = [_stored_snapshot(row) for row in rows]
+    return {snapshot.credential_id: snapshot for snapshot in snapshots}
+
+
 async def get_sync_progress(credential: IntegrationCredential) -> SyncProgressResult:
     """Read only runs belonging to this currently active credential and both owners.
 
@@ -427,14 +472,7 @@ async def get_sync_progress(credential: IntegrationCredential) -> SyncProgressRe
         query = (
             select(PipelineRun)
             .join(current, current.id == credential.id)
-            .where(
-                *guard,
-                PipelineRun.operation_name == OPERATION_NAME,
-                PipelineRun.user_id == credential.user_id,
-                PipelineRun.tenant_id == credential.workspace_id,
-                PipelineRun.run_info["sync_progress"]["credential_id"].as_string()
-                == str(credential.id),
-            )
+            .where(*guard, *_runs_of(credential))
             .order_by(PipelineRun.created_at.desc(), PipelineRun.id.desc())
         )
         latest = (await db.execute(query.limit(1))).scalar_one_or_none()

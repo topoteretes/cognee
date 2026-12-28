@@ -110,6 +110,10 @@ STATUS_TOOLS = {
     # host's request deadline, so progress and failures are only observable
     # through a status call.
     "cognify_status",
+    # Whether memory is used and answering: read on request, not part of the loop.
+    "memory_usage",
+    "memory_coverage",
+    "memory_health",
 }
 # Writes a session into the graph, which in API mode no memory tool does.
 IMPROVE_TOOLS = {"improve"}

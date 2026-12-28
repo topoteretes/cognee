@@ -31,6 +31,7 @@ from cognee.modules.users.exceptions import PermissionDeniedError
 # ``from ... import get_activity_router`` yields the function, not the module
 # whose attributes these tests monkeypatch.
 router_module = importlib.import_module("cognee.api.v1.activity.routers.get_activity_router")
+run_visibility_module = importlib.import_module("cognee.modules.operations.run_visibility")
 run_sessions_module = importlib.import_module("cognee.modules.pipelines.operations.run_sessions")
 
 
@@ -132,8 +133,10 @@ def _stub_visibility(monkeypatch, *, visible_user_ids, permitted_dataset_ids):
     async def fake_permitted_dataset_ids(_user_id):
         return list(permitted_dataset_ids)
 
-    monkeypatch.setattr(router_module, "get_visible_user_ids", fake_visible_user_ids)
-    monkeypatch.setattr(router_module, "get_permitted_dataset_ids", fake_permitted_dataset_ids)
+    monkeypatch.setattr(run_visibility_module, "get_visible_user_ids", fake_visible_user_ids)
+    monkeypatch.setattr(
+        run_visibility_module, "get_permitted_dataset_ids", fake_permitted_dataset_ids
+    )
 
 
 def _client(user_id) -> TestClient:
@@ -358,7 +361,7 @@ def test_unreadable_dataset_id_returns_403(monkeypatch):
     async def denied(_user_id, _permission, _dataset_ids):
         raise PermissionDeniedError("User does not have read permission on dataset")
 
-    monkeypatch.setattr(router_module, "get_specific_user_permission_datasets", denied)
+    monkeypatch.setattr(run_visibility_module, "get_specific_user_permission_datasets", denied)
 
     response = _client(user_id).get("/activity/pipeline-runs", params={"dataset_id": str(uuid4())})
 

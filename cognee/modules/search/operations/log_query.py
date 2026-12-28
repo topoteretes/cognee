@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from cognee.infrastructure.databases.relational import get_relational_engine
+from cognee.modules.operations.recall_outcome import current_recall_operation_id
 
 from ..models.Query import Query
 from .search_history_config import search_history_enabled
@@ -17,6 +18,7 @@ async def log_query(
         query_type=query_type,
         user_id=user_id,
         dataset_id=dataset_id,
+        operation_id=current_recall_operation_id(),
     )
 
     if not search_history_enabled():
