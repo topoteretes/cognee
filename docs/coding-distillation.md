@@ -57,6 +57,16 @@ form field, `ImprovePayloadDTO.distillationMode` and `TraceEntry.distillation_mo
 before relying on overrides. Older servers
 can ignore unknown fields. The `AUTO_FEEDBACK` setting remains independent.
 
+The mode applies to every client of the server, not only to the one that asked for it.
+`GET /health` reports it, together with automatic feedback analysis, so a client that joins
+a shared server can tell its user how that server learns:
+
+```json
+"modes": {"distillation": "coding", "auto_feedback": false}
+```
+
+`distillation` is `coding` or `default`. A server older than this field leaves `modes` out.
+
 ## Why
 
 The default agent-context extraction runs while the agent works: every ten traces, over a
