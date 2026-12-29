@@ -22,15 +22,22 @@ project adheres to [Semantic Versioning](https://semver.org/).
   [topoteretes/cognee](https://github.com/topoteretes/cognee); earlier history is in
   `integrations/hermes-agent` of topoteretes/cognee-integrations. The PyPI package name,
   the entry points and `cognee-hermes-install` are unchanged.
-- **Local mode installs cognee 1.6.13** (was 1.6.6, SDK-2152). A runtime installed for 1.6.6
+- **Local mode installs cognee 1.6.17** (was 1.6.6, SDK-2152). A runtime installed for 1.6.6
   keeps local mode off until `hermes cognee install-runtime` upgrades it, and
-  `hermes cognee status` shows it as outdated. Embedded mode now needs cognee 1.6.13 or newer
-  in Hermes's own environment. Without an LLM key, cognee 1.6.13 embeds with
+  `hermes cognee status` shows it as outdated. Embedded mode now needs cognee 1.6.17 or newer
+  in Hermes's own environment. Without an LLM key, cognee now embeds with
   `perplexity-ai/pplx-embed-v1-0.6b` (about 710 MB, downloaded on first use) instead of
   bge-small (67 MB), and re-embeds the datasets bge-small built once, when the server starts
   (see the README's keyless section).
-- **`hermes cognee index-repo` needs two server settings on cognee 1.6.13.** Left unset, cognee
-  1.6.13 refuses a local repository path (HTTP 400) unless the server runs with
+- **Update every cognee plugin on the machine together.** Local mode shares the `~/.cognee`
+  database with the Claude Code, Codex, Cursor, Antigravity and OpenClaw plugins. Once cognee
+  1.6.17 has migrated it, an older cognee cannot start on it (Alembic reports
+  `Can't locate revision`).
+- **Long texts are split into smaller chunks.** With `chunk_size` unset, cognee 1.6.17 splits
+  what `cognee_remember` stores at 2048 tokens (4096 before), so a text longer than that can
+  take more LLM calls. Set `chunk_size` (`COGNEE_CHUNK_SIZE`) to 4096 for the earlier size.
+- **`hermes cognee index-repo` needs two server settings from cognee 1.6.13 on.** Left unset, cognee
+  refuses a local repository path (HTTP 400) unless the server runs with
   `ACCEPT_LOCAL_FILE_PATH=true`, and a git URL (HTTP 403) unless it runs with
   `ALLOW_HTTP_REQUESTS=true`; 1.6.6 allowed both. Like the other cognee plugins, this one sets
   neither on the local server it starts: with them, any client of that server can make it read
