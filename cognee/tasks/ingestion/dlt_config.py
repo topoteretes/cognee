@@ -12,7 +12,9 @@ every dlt source, connectors included. ``cursor_columns`` ({table: column})
 names, for tables of a database given as a connection string, a column that
 only grows when a row is added or changed (an update time, a sequence): a sync
 then reads only the rows past the last value it saw, and finds the rows that
-left the table by reading its keys. The two selections
+left the table by reading its keys. The column has to grow with every change: a
+row changed under an older value than the last one seen is never read. A row
+with no value in it is refused. The two selections
 (``column_value_columns``, ``temporal_columns``) shape the graph built from
 relational rows and are ignored by document-tagged connector sources. A key
 left unset falls back to its ``IngestionConfig`` (``DLT_*`` env) default

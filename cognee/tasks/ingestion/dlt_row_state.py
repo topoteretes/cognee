@@ -33,9 +33,11 @@ from cognee.modules.data.methods.get_existing_data_ids import id_batches
 from cognee.shared.logging_utils import get_logger
 
 from .dlt_row_data import DltRowData
+from .dlt_utils import tables_gone_from_source
 from .exceptions.exceptions import DLTIngestionError, InvalidDLTArgumentError
 from .ingest_dlt_source import (
     _DETECTION_HASH_COLUMN,
+    _DLT_LOAD_ID_COLUMN,
     _FK_TARGET_KEY_PREFIX,
     _ROW_KEY_COLUMN,
     StagedSource,
@@ -92,6 +94,30 @@ def column_types(table_info: dict) -> dict[str, str]:
         name: str(info.get("type") if isinstance(info, dict) else info)
         for name, info in columns.items()
     }
+
+
+async def _keep_latest_cursor_rows(staged: StagedSource, table_name: str, keys: list[str]) -> None:
+    """Delete the staged rows of a table read by a cursor that a later load staged again.
+
+    The rows a sync read stay staged until its add has stored what was read from them
+    (``SourceRead.empty_read_cursor_rows``). When that add fails and a row changes again
+    before the next sync, the table holds both versions. A cursor only moves forward, so
+    the one the latest load staged has the latest cursor value: it is the row.
+    """
+    table = _qualified_table(staged.relational_config, table_name)
+    load = f"CAST({_quote_identifier(_DLT_LOAD_ID_COLUMN)} AS DOUBLE PRECISION)"
+    async with _staging_connection(staged) as conn:
+        loads = await conn.execute(text(f"SELECT COUNT(DISTINCT {load}) FROM {table}"))
+        if loads.scalar_one() < 2:
+            return
+        # Compared as a set: a row's key is an expression no index covers.
+        await conn.execute(
+            text(
+                f"DELETE FROM {table} WHERE ({row_key_sql(keys)}, {load}) NOT IN "
+                f"(SELECT {row_key_sql(keys)}, MAX({load}) FROM {table} "
+                f"GROUP BY {row_key_sql(keys)})"
+            )
+        )
 
 
 def key_columns(table_name: str, table_info: dict, primary_key: str | None) -> list[str]:
@@ -194,6 +220,11 @@ class StoredManifest:
 # Set in a stored manifest's ``system_metadata`` by cognify when the graph does not hold
 # the source as its manifest of changes assumes: the next sync reads the source whole.
 REBUILD_KEY = "dlt_rebuild"
+# Set in a stored manifest's ``system_metadata`` by cognify before it deletes rows that
+# other, unchanged rows have edges to. The run holds those edges until it has written
+# the rows that replace them, so a run that did not complete may have lost them: cognify
+# then refuses the manifest, and the next sync reads the source whole.
+MOVED_LINKS_KEY = "dlt_moved_links"
 
 
 @dataclass(frozen=True)
@@ -203,6 +234,18 @@ class AppliedRow:
     table_name: str
     row_key: str
     node_id: str
+
+
+@dataclass(frozen=True)
+class WaitingRow:
+    """One pending record: a node a manifest that waits for cognify emitted for a row
+    (``current``: the node it leaves applied for the row), or an applied row it deletes."""
+
+    table_name: str
+    row_key: str
+    node_id: str
+    detection_hash: str | None
+    current: bool
 
 
 @dataclass
@@ -236,6 +279,14 @@ class SourceChanges:
     dropped_node_ids: set[str] = field(default_factory=set)
     # Whether a manifest of changes waits for cognify, and this one takes over its rows.
     carries_waiting: bool = False
+    # Tables applied for the source that it no longer has (dropped, or renamed): their
+    # rows are among ``removed``.
+    gone_tables: frozenset[str] = frozenset()
+    # The rows of the manifest that waits which this sync did not read and which are not
+    # known to be gone, as that manifest holds them: they go into the new one. With the
+    # pending record of each (``record``).
+    carried_rows: list[dict] = field(default_factory=list)
+    carried_records: list[dict] = field(default_factory=list)
 
     async def record(self, manifest_id: str, emitted: list[dict]) -> None:
         """Record what the manifest built from these changes will leave applied.
@@ -252,7 +303,7 @@ class SourceChanges:
                 manifest_id,
                 self.base,
                 self.emission,
-                emitted,
+                [*emitted, *self.carried_records],
                 self.removed,
                 carry=self.carries_waiting,
             )
@@ -432,13 +483,36 @@ class RowState:
         self.applied_id, self.applied_emission = self.pending_id, self.pending_emission
         await self.clear_pending()
 
-    async def waiting_nodes(self) -> list[AppliedRow]:
-        """Every row and node the pending records name."""
+    async def waiting_rows(self) -> list[WaitingRow]:
+        """Every pending record of the source."""
         result = await self.conn.execute(
-            text(f"SELECT table_name, row_key, node_id FROM {self.pending} WHERE source_name = :s"),
+            text(
+                "SELECT table_name, row_key, node_id, detection_hash, current "
+                f"FROM {self.pending} WHERE source_name = :s"
+            ),
             self._source,
         )
-        return [AppliedRow(*record) for record in result]
+        return [
+            WaitingRow(table_name, row_key, node_id, detection_hash, bool(current))
+            for table_name, row_key, node_id, detection_hash, current in result
+        ]
+
+    async def waiting_keys(self, table_name: str, keys: list[str], staged_in: str | None) -> list:
+        """The keys of the rows of a table a waiting manifest leaves applied. With
+        ``staged_in``, the table that holds the keys of all its rows, only those of them
+        that are still in it."""
+        still_there = ""
+        if staged_in is not None:
+            table = _qualified_table(self.staged.relational_config, staged_in)
+            still_there = f" AND row_key IN (SELECT {row_key_sql(keys, 't')} FROM {table} t)"
+        result = await self.conn.execute(
+            text(
+                f"SELECT row_key FROM {self.pending} WHERE source_name = :s "
+                f"AND table_name = :t AND current = 1{still_there}"
+            ),
+            {**self._source, "t": table_name},
+        )
+        return list(result.scalars())
 
     async def write_pending(
         self,
@@ -591,13 +665,32 @@ class RowState:
         self, table_name: str, keys: list[str], staged_in: str
     ) -> list[AppliedRow]:
         """The applied rows of a table whose key is no longer in ``staged_in``: the staged
-        table itself, or the one that holds the keys of all its rows."""
+        table itself, or the one that holds the keys of all its rows.
+
+        The two sets of keys are subtracted as sets (``EXCEPT``). A staged row's key is
+        an expression over its columns, which no index covers: looked up once per applied
+        row, as ``NOT EXISTS`` does on SQLite, it reads the staged table once per applied
+        row.
+        """
         table = _qualified_table(self.staged.relational_config, staged_in)
         result = await self.conn.execute(
             text(
                 f"SELECT applied.row_key, applied.node_id FROM {self.rows} applied "
-                "WHERE applied.source_name = :s AND applied.table_name = :t AND NOT EXISTS "
-                f"(SELECT 1 FROM {table} t WHERE {row_key_sql(keys, 't')} = applied.row_key)"
+                "WHERE applied.source_name = :s AND applied.table_name = :t "
+                f"AND applied.row_key IN (SELECT gone.row_key FROM {self.rows} gone "
+                "WHERE gone.source_name = :s AND gone.table_name = :t "
+                f"EXCEPT SELECT {row_key_sql(keys, 't')} FROM {table} t)"
+            ),
+            {**self._source, "t": table_name},
+        )
+        return [AppliedRow(table_name, row_key, node_id) for row_key, node_id in result]
+
+    async def applied_rows(self, table_name: str) -> list[AppliedRow]:
+        """Every applied row of a table."""
+        result = await self.conn.execute(
+            text(
+                f"SELECT row_key, node_id FROM {self.rows} "
+                "WHERE source_name = :s AND table_name = :t"
             ),
             {**self._source, "t": table_name},
         )
@@ -682,6 +775,9 @@ class SourceRead:
         self.tables: dict[str, dict] = {}
         self.structure: dict[str, str] = {}
         self.changed: dict[str, dict[str, DltRowData]] = {}
+        # (table, key) of the rows a waiting manifest changed that this sync staged no
+        # row for, in a table whose staged rows are not all its rows.
+        self.carried: set[tuple[str, str]] = set()
         self.changes: SourceChanges | None = None
         self.emptied: frozenset[str] = frozenset()
         # (staged load, {table read by a cursor: the dlt loads its staged rows came with}).
@@ -762,6 +858,13 @@ class SourceRead:
         # that is not a replace they hold what arrived since, not the tables.
         emptied = frozenset() if self.empty_after_read else await _emptied_staged_tables(staged)
         self.emptied |= emptied
+        for table_name in staged.key_tables:
+            if table_name in staged.schema:
+                await _keep_latest_cursor_rows(
+                    staged,
+                    table_name,
+                    key_columns(table_name, staged.schema[table_name], self.primary_key),
+                )
         if self.mode != "plain":
             async with _staging_connection(staged) as conn:
                 await prepare_connection(staged, conn)
@@ -942,11 +1045,26 @@ class SourceRead:
             applied = await state.applied(table_name, list(self.changed[table_name]))
             for row_key, node_id in applied.items():
                 changes.replaces.setdefault((table_name, row_key), set()).add(node_id)
+            # The staged rows of a table read by a cursor, or emptied after a replace
+            # load, are what arrived since. A row a waiting manifest changed is not
+            # among them, and is not gone for that: by a cursor, while its key is.
+            partly_staged = table_name in emptied or table_name in staged.key_tables
+            waiting = []
+            if changes.carries_waiting and partly_staged:
+                waiting = [
+                    row_key
+                    for row_key in await state.waiting_keys(
+                        table_name, self.keys[table_name], staged.key_tables.get(table_name)
+                    )
+                    if row_key not in self.changed[table_name]
+                ]
+                self.carried.update((table_name, row_key) for row_key in waiting)
             if table_name in emptied:
                 # What is staged is what arrived since: the applied rows that are not
                 # staged stand, and the table is them and the rows that are new.
+                new_waiting = len(waiting) - len(await state.applied(table_name, waiting))
                 self.tables[table_name]["row_count"] = (
-                    await state.applied_count(table_name) + len(found) - len(applied)
+                    await state.applied_count(table_name) + len(found) - len(applied) + new_waiting
                 )
             else:
                 changes.removed.extend(
@@ -1014,21 +1132,71 @@ class SourceRead:
         if changes is None or not self.tables:
             return self.rows, None
         changes.staged = staged
-        changes.emission = self.emission
         if changes.base is None:
+            changes.emission = self.emission
             return self.rows, changes
-        if set(self.applied_structure) - set(self.tables):
+        unstaged = set(self.applied_structure) - set(self.tables)
+        # A table the source no longer has is not kept: its applied rows are removed.
+        gone = tables_gone_from_source(unstaged, staged.source_tables)
+        for table_name in gone:
+            del self.applied_structure[table_name]
+        changes.gone_tables = frozenset(gone)
+        changes.emission = self.emission
+        if unstaged - gone:
             # The tables this sync did not stage: the source still has them, as stored.
             for name, table in (await self._stored_tables()).items():
-                self.tables.setdefault(name, table)
+                if name not in gone:
+                    self.tables.setdefault(name, table)
         async with _staging_connection(staged) as conn:
             state = await RowState.open(staged, conn, self.stored.source_name)
+            for table_name in sorted(gone):
+                changes.removed.extend(await state.applied_rows(table_name))
+            carried: list[WaitingRow] = []
             if changes.carries_waiting:
-                for waiting in await state.waiting_nodes():
+                for waiting in await state.waiting_rows():
+                    key = (waiting.table_name, waiting.row_key)
                     if waiting.row_key in self.changed.get(waiting.table_name, {}):
-                        changes.replaces.setdefault(
-                            (waiting.table_name, waiting.row_key), set()
-                        ).add(waiting.node_id)
+                        changes.replaces.setdefault(key, set()).add(waiting.node_id)
+                    elif waiting.current and (
+                        key in self.carried
+                        # A table this sync did not stage, which the source still has.
+                        or (waiting.table_name not in staged.schema and key[0] not in gone)
+                    ):
+                        carried.append(waiting)
                     else:
                         changes.dropped_node_ids.add(waiting.node_id)
+        if carried:
+            await self._carry(changes, carried)
         return self.rows, changes
+
+    async def _carry(self, changes: SourceChanges, carried: list[WaitingRow]) -> None:
+        """Take the rows of the waiting manifest this sync did not read from that manifest.
+
+        One manifest is stored per source, so this sync's replaces the one that waits,
+        and has to hold its rows too. Staging no longer has them (it was emptied after a
+        replace load, the rows a cursor read were deleted, or the table was not staged),
+        and the stored manifest holds each as it is to be emitted.
+        """
+        from .dlt_utils import load_dlt_manifest
+
+        manifest = await load_dlt_manifest(self.stored.raw_data_location)
+        stored_rows = {row["node_id"]: row for row in manifest.get("rows", [])}
+        missing = [waiting.node_id for waiting in carried if waiting.node_id not in stored_rows]
+        if missing:
+            raise DLTIngestionError(
+                message=(
+                    f"DLT source '{self.stored.source_name}': {len(missing)} row(s) that wait "
+                    "for cognify are not in the manifest stored for the source, so this sync "
+                    "cannot keep them. Load the source with write_disposition='replace'."
+                )
+            )
+        changes.carried_rows = [stored_rows[waiting.node_id] for waiting in carried]
+        changes.carried_records = [
+            {
+                "table_name": waiting.table_name,
+                "row_key": waiting.row_key,
+                "detection_hash": waiting.detection_hash,
+                "node_id": waiting.node_id,
+            }
+            for waiting in carried
+        ]

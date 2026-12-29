@@ -415,6 +415,76 @@ async def test_a_run_that_fails_after_deleting_rows_is_finished_by_the_next(
     assert len(await _rows()) == 5
 
 
+async def _schema_nodes() -> set[tuple[str, str]]:
+    """(type, name) of every table, column and foreign-key node in the graph."""
+    nodes, _ = await _graph()
+    return {
+        (props["type"], props["name"].replace(f"{DATASET}.", ""))
+        for _, props in nodes
+        if props.get("type") in ("SchemaTable", "SchemaColumn", "SchemaRelationship")
+    }
+
+
+ORDERS_SCHEMA_NODES = {
+    ("SchemaTable", "orders"),
+    ("SchemaColumn", "orders:status"),
+    ("SchemaRelationship", "orders:customer_id->customers:id"),
+}
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_table_goes_with_its_table_column_and_foreign_key_nodes(embedded, tmp_path):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    before = await _schema_nodes()
+    assert ORDERS_SCHEMA_NODES <= before
+
+    source.run("DROP TABLE orders")
+    await source.sync()
+
+    assert await _schema_nodes() == {node for node in before if not node[1].startswith("orders")}
+    assert set(await _rows()) == {"customers:1", "customers:2"}
+    assert not {value for value in await _values() if value.startswith("orders:")}
+
+
+@pytest.mark.asyncio
+async def test_a_removed_foreign_key_goes_with_its_node(embedded, tmp_path):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    before = await _schema_nodes()
+
+    source.run(
+        """
+        CREATE TABLE unlinked (id INTEGER PRIMARY KEY, customer_id INTEGER, status TEXT);
+        INSERT INTO unlinked SELECT * FROM orders;
+        DROP TABLE orders;
+        ALTER TABLE unlinked RENAME TO orders;
+        """
+    )
+    await source.sync()
+
+    # Without the key its column is a value like any other, with a column node.
+    assert await _schema_nodes() == before - {
+        ("SchemaRelationship", "orders:customer_id->customers:id")
+    } | {("SchemaColumn", "orders:customer_id")}
+    assert await _references() == set()
+    _, edges = await _graph()
+    assert not [edge for edge in edges if edge[2] in ("has_foreign_key", "references_table")]
+
+
+@pytest.mark.asyncio
+async def test_a_column_left_without_values_goes_with_its_node(embedded, tmp_path):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    before = await _schema_nodes()
+
+    source.run("UPDATE orders SET status = NULL")
+    await source.sync()
+
+    assert await _schema_nodes() == before - {("SchemaColumn", "orders:status")}
+    assert not {value for value in await _values() if value.startswith("orders:status:")}
+
+
 def _orders_of(source_name: str, rows: list[dict]):
     """A dlt source of its own name that stages a table ``orders``."""
     import dlt

@@ -233,10 +233,12 @@ async def test_a_revision_that_cannot_be_built_stays_pending_and_is_built_later(
         raise ConnectionError("the graph store is unreachable")
 
     monkeypatch.setattr(incremental_module, "incremental_update", unreachable)
-    # The run goes on for the other documents; the error is raised once it is over.
-    with pytest.raises(Exception, match="the graph store is unreachable"):
-        await cognee.cognify(datasets=[dataset])
+    # The run goes on for the other documents and is not failed by this one: a revision
+    # that fails for good would otherwise make every cognify of the dataset raise.
+    result = await cognee.cognify(datasets=[dataset])
 
+    (run,) = result.values()
+    assert "ConnectionError" in run.pending_revision_error
     (document,) = await _documents(dataset)
     assert document.system_metadata[resolve.PENDING_REVISION_KEY]
     assert document.content_hash == stored.content_hash
@@ -272,6 +274,99 @@ async def test_a_revision_that_cannot_be_built_is_reported_when_nothing_is_raise
     assert "ConnectionError" in run.pending_revision_error
     (document,) = await _documents(dataset)
     assert document.system_metadata[resolve.PENDING_REVISION_KEY]
+
+
+@pytest.mark.asyncio
+async def test_a_background_run_keeps_the_failed_revisions_on_its_record(
+    clean_environment, monkeypatch
+):
+    """A background cognify returns before its revisions are built, so the run it returns
+    cannot name them: the run's stored record does."""
+    import asyncio
+
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.pipelines.models import PipelineRun
+
+    dataset = "background_build_ds"
+    await _add(dataset, [_page(ALPHA)])
+    await cognee.cognify(datasets=[dataset])
+    await _add(dataset, [_page(BRAVO)])
+
+    async def unreachable(*_args, **_kwargs):
+        raise ConnectionError("the graph store is unreachable")
+
+    monkeypatch.setattr(incremental_module, "incremental_update", unreachable)
+
+    result = await cognee.cognify(datasets=[dataset], run_in_background=True)
+
+    (started,) = result.values()
+    reported = None
+    for _ in range(300):
+        async with get_relational_engine().get_async_session() as session:
+            records = (
+                (
+                    await session.execute(
+                        select(PipelineRun).where(
+                            PipelineRun.pipeline_run_id == started.pipeline_run_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        reported = next(
+            (
+                record.run_info["pending_revision_error"]
+                for record in records
+                if "pending_revision_error" in (record.run_info or {})
+            ),
+            None,
+        )
+        if reported:
+            break
+        await asyncio.sleep(0.1)
+    assert reported and "ConnectionError" in reported
+
+
+@pytest.mark.asyncio
+async def test_a_revision_marked_while_another_is_built_stays_marked(clean_environment):
+    """A sync marks a document before it takes the dataset lock, so it may mark a newer
+    revision while cognify builds the one before. Publishing wrote the mark over: the
+    document passed for current with a newer row in staging."""
+    from cognee.tasks.ingestion.pending_document_revisions import (
+        pending_document_revisions,
+        publish_document_revision,
+    )
+
+    dataset = "marked_meanwhile_ds"
+    await _add(dataset, [_page(ALPHA)])
+    await cognee.cognify(datasets=[dataset])
+    await _add(dataset, [{**_page(ALPHA), "content": f"{ALPHA} is our main supplier."}])
+    (stored,) = await get_authorized_existing_datasets(
+        user=await get_default_user(), permission_type="read", datasets=[dataset]
+    )
+    (revision,) = await pending_document_revisions(stored)
+
+    # The next sync lands while that revision is being built.
+    await _add(dataset, [_page(BRAVO)])
+    nothing_waits = await publish_document_revision(
+        revision.data_id, stored.id, revision.item, revision.marked
+    )
+
+    assert not nothing_waits
+    (document,) = await _documents(dataset)
+    built = revision.item.system_metadata[resolve.REVISION_KEY]
+    assert document.system_metadata[resolve.REVISION_KEY] == built
+    assert document.system_metadata[resolve.PENDING_REVISION_KEY] not in (built, None)
+
+    await cognee.cognify(datasets=[dataset])
+
+    (document,) = await _documents(dataset)
+    assert resolve.PENDING_REVISION_KEY not in document.system_metadata
+    assert await _graph_has(BRAVO)
+    assert not await _graph_has(ALPHA)
 
 
 @pytest.mark.asyncio

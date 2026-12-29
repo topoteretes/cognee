@@ -171,7 +171,8 @@ async def test_cognify_runs_the_indexing_pipeline_first_when_on(
     await cognify_module.cognify(early_chunk_indexing=argument)
 
     params = executor.await_args.kwargs
-    assert params["pipeline"] is cognify_module.run_memory_pipelines
+    # ``run_memory_pipelines``, with the failed revisions reported on each run.
+    assert params["pipeline"].func is cognify_module._runs_reporting_revisions
     assert params["pipeline_name"] == "cognify_pipeline"
     if argument:
         resolve = params["indexing_tasks"]

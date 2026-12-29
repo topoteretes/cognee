@@ -136,6 +136,7 @@ async def test_a_change_that_leaves_every_row_as_it_was_still_writes_the_tables(
     emit = AsyncMock()
     monkeypatch.setattr(schema_graph, "emit_dlt_schema_graph", emit)
     monkeypatch.setattr(purge, "_rows_written_whole", AsyncMock(return_value={row_id}))
+    monkeypatch.setattr(purge, "_remove_stale_schema_nodes", AsyncMock())
 
     await purge._replace_changed_rows(
         doc, manifest, {row_id: manifest_row_revision(manifest["rows"][0], [], [])}, ctx

@@ -102,6 +102,42 @@ async def test_revisions_are_built_with_the_runs_model_settings(monkeypatch):
     assert entered == [(dataset.id, dataset.owner_id, llm_config, embedding_config)]
 
 
+@pytest.mark.asyncio
+async def test_a_user_who_may_not_delete_leaves_the_revisions_waiting(monkeypatch, builders):
+    """Building a revision replaces a document's graph, which needs delete permission.
+    The rest of the run does not: a collaborator who may write still cognifies the new
+    documents, and the edited ones are reported as still holding their earlier revision."""
+    from cognee.modules.users.exceptions import PermissionDeniedError
+
+    chunk_level, whole = builders
+    dataset = SimpleNamespace(id=uuid4(), owner_id=uuid4(), name="ds")
+    monkeypatch.setattr(
+        revisions_module,
+        "pending_document_revisions",
+        AsyncMock(return_value=[_revision(False, []), _revision(False, [])]),
+    )
+    monkeypatch.setattr(
+        importlib.import_module("cognee.modules.data.methods"),
+        "get_authorized_dataset",
+        AsyncMock(return_value=None),
+    )
+    failures: dict = {}
+
+    await cognify_module._apply_pending_revisions(
+        dataset,
+        object(),
+        data=None,
+        llm_config=None,
+        embedding_config=None,
+        failures=failures,
+        **BUILD,
+    )
+
+    assert [type(error) for error in failures[dataset.id]] == [PermissionDeniedError] * 2
+    chunk_level.assert_not_awaited()
+    whole.assert_not_awaited()
+
+
 def test_revisions_that_could_not_be_built_are_written_on_the_datasets_run():
     failed, fine = uuid4(), uuid4()
     result = {

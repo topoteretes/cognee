@@ -46,12 +46,17 @@ class DltRows(list[DltRowData]):
         *,
         loaded_tables: Iterable[str],
         emptied_tables: Iterable[str] = (),
+        source_tables: Iterable[str] | None = None,
         changes: Any = None,
         after_commit: Callable[[], Awaitable[None]] | None = None,
     ):
         super().__init__(rows)
         self.loaded_tables = frozenset(loaded_tables)
         self.emptied_tables = frozenset(emptied_tables)
+        # The tables the source has now, when the load read a whole database: a stored
+        # table that is not among them was dropped or renamed. None when the load may
+        # have read part of a source.
+        self.source_tables = None if source_tables is None else frozenset(source_tables)
         # For a table source read through its row state (``dlt_row_state.SourceChanges``):
         # what the rows are, the whole source or its changes, and what was found with them.
         self.changes = changes
