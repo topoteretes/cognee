@@ -108,3 +108,40 @@ async def test_a_table_that_was_never_emptied_is_read_as_the_table(
     await _load(ROWS, write_disposition)
 
     assert (await _load(ROWS[:1], write_disposition)).emptied_tables == frozenset()
+
+
+def _site(feeds_both: bool):
+    """Two tables: each from a resource of its own, or both fed by one resource."""
+    dlt = pytest.importorskip("dlt")
+    columns = {"id": {"data_type": "bigint"}}
+
+    @dlt.resource(name="pages", columns=columns, primary_key="id")
+    def pages():
+        yield {"id": 1}
+
+    @dlt.transformer(data_from=pages, name="titles", columns=columns, primary_key="id")
+    def titles(page):
+        yield {"id": page["id"]}
+
+    @dlt.transformer(data_from=pages, name="bodies", columns=columns, primary_key="id")
+    def bodies(page):
+        yield {"id": page["id"]}
+
+    @dlt.resource(name="authors", columns=columns, primary_key="id")
+    def authors():
+        yield {"id": 1}
+
+    @dlt.source
+    def site():
+        return (titles, bodies) if feeds_both else (pages, authors)
+
+    return site()
+
+
+def test_a_source_whose_tables_one_resource_feeds_is_staged_in_one_load():
+    """Staged a table at a time, each load drew on the shared resource again: one that
+    keeps state between runs had nothing left for the second table."""
+    fed_by_one = _site(feeds_both=True)
+
+    assert ingest._load_parts(fed_by_one, None) == [fed_by_one]
+    assert len(ingest._load_parts(_site(feeds_both=False), None)) == 2

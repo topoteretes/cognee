@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import dataclasses
 import hashlib
 import json
 import os
@@ -282,55 +283,21 @@ async def ingest_dlt_source(
     default_max_rows = get_ingestion_config().dlt_max_rows_per_table
     effective_max_rows = max_rows_per_table if max_rows_per_table is not None else default_max_rows
 
-    async def read_rows(staged: "StagedSource") -> tuple[list[DltRowData], Any, frozenset[str]]:
-        from .dlt_row_state import read_source_changes, reset_row_state
+    from .dlt_row_state import SourceRead
 
-        try:
-            # The staged tables cognee emptied after an earlier replace load: on a load
-            # that is not a replace they hold what arrived since, not the tables.
-            emptied = (
-                frozenset()
-                if write_disposition == "replace"
-                else await _emptied_staged_tables(staged)
-            )
-            found = None
-            if stored_manifest is not None and staged.schema:
-                if effective_max_rows > 0:
-                    await reset_row_state(staged, stored_manifest.source_name)
-                else:
-                    found = await read_source_changes(staged, stored_manifest, primary_key, emptied)
-            if found is None:
-                found = (
-                    await _read_rows_from_tables(
-                        dlt_db_name=staged.dlt_db_name,
-                        dataset_name=staged.dataset_name,
-                        schema=staged.schema,
-                        primary_key=primary_key,
-                        relational_config=staged.relational_config,
-                        max_rows_per_table=effective_max_rows,
-                    ),
-                    None,
-                )
-        except InvalidDLTArgumentError:
-            raise
-        except Exception as e:
-            raise DLTIngestionError(
-                message=f"Failed to read rows from DLT database '{staged.dlt_db_name}': {e}"
-            ) from e
-        if write_disposition == "replace":
-            # The next replace load rewrites these tables from the source: the rows just
-            # read are all cognee keeps of them. A merge or append load that follows finds
-            # them emptied (above) and is applied to the rows cognee stored.
-            await _empty_staged_tables(staged)
-        return (*found, emptied)
-
-    staged, (row_data_list, changes, emptied_tables) = await _stage_dlt_source(
-        dlt_source, dataset_name, dataset_id, primary_key, write_disposition, read_rows
+    reader = SourceRead(
+        stored_manifest,
+        primary_key,
+        effective_max_rows,
+        empty_after_read=write_disposition == "replace",
+    )
+    staged, (row_data_list, changes) = await _stage_dlt_source(
+        dlt_source, dataset_name, dataset_id, primary_key, write_disposition, reader
     )
     return DltRows(
         row_data_list,
         loaded_tables=staged.schema,
-        emptied_tables=emptied_tables,
+        emptied_tables=reader.emptied,
         changes=changes,
     )
 
@@ -472,12 +439,15 @@ async def _stage_dlt_source(
     dataset_id: UUID,
     primary_key: str | None,
     write_disposition: str | None,
-    use_staged: Callable[[StagedSource], Awaitable[Any]] | None = None,
+    reader: Any | None = None,
 ) -> tuple[StagedSource, Any]:
-    """``stage_dlt_source``, and what ``use_staged`` returns for the staged source.
+    """``stage_dlt_source``, and what ``reader`` made of the staged source.
 
-    ``use_staged`` runs while the staging locks of the load are still held, so the rows it
-    reads are the ones this load staged and what it removes is no other load's.
+    With a ``reader`` (``dlt_row_state.SourceRead``) the source is staged in parts
+    (``_load_parts``), and ``reader.read`` takes each load before the next is staged,
+    while the staging locks are still held: the rows it reads are the ones that load
+    staged, and what it removes is no other load's. When it returns False every part is
+    staged again. ``reader.finish`` gets the source as all its loads staged it.
     """
     apply_dlt_runtime_defaults()
 
@@ -515,29 +485,8 @@ async def _stage_dlt_source(
         run_kwargs["columns"] = DOCUMENT_COLUMN_HINTS
         strip_nul_from_rows(dlt_source)
 
-    # The add pipeline processes items concurrently (two CSVs in one add() reach the
-    # dlt_csv_loader in parallel), so staging is exclusive per pipeline and dataset.
-    pipeline_name = pipeline_name_for_source(dlt_source, dataset_id)
-    async with _staging(pipeline_name, dlt_db_name):
-        # A delete of the dataset holds this lock from its first step to its last
-        # (claim_dlt_staging), so a run that waited for it gets here with the dataset
-        # gone. Staged now, its rows would outlive the dataset, and a dataset created
-        # again under the same name and owner, which has the same id, would read them
-        # back. Nothing is created before this: the staging database neither.
-        await _require_dataset(dataset_id)
-        if relational_config.db_provider == "postgres":
-            await create_pg_database_if_not_exists(
-                db_name=dlt_db_name,
-                host=relational_config.db_host,
-                port=relational_config.db_port,
-                username=relational_config.db_username,
-                password=relational_config.db_password,
-            )
-        pipeline = dlt.pipeline(
-            pipeline_name=pipeline_name,
-            destination=destination,
-            dataset_name=dataset_name,
-        )
+    async def _load(pipeline, dlt_source) -> StagedSource:
+        """Run the pipeline for ``dlt_source`` and say what it staged."""
         try:
             # dlt's pipeline.run() is synchronous and potentially long-running;
             # run it on a walk thread to avoid blocking the async event loop.
@@ -640,9 +589,120 @@ async def _stage_dlt_source(
             schema=filtered_schema,
             relational_config=relational_config,
         )
-        # Still under the staging locks: what the caller does with the staged rows cannot
-        # meet another load of this pipeline.
-        return staged, None if use_staged is None else await use_staged(staged)
+        return staged
+
+    # The add pipeline processes items concurrently (two CSVs in one add() reach the
+    # dlt_csv_loader in parallel), so staging is exclusive per pipeline and dataset.
+    pipeline_name = pipeline_name_for_source(dlt_source, dataset_id)
+    async with _staging(pipeline_name, dlt_db_name):
+        # A delete of the dataset holds this lock from its first step to its last
+        # (claim_dlt_staging), so a run that waited for it gets here with the dataset
+        # gone. Staged now, its rows would outlive the dataset, and a dataset created
+        # again under the same name and owner, which has the same id, would read them
+        # back. Nothing is created before this: the staging database neither.
+        await _require_dataset(dataset_id)
+        if relational_config.db_provider == "postgres":
+            await create_pg_database_if_not_exists(
+                db_name=dlt_db_name,
+                host=relational_config.db_host,
+                port=relational_config.db_port,
+                username=relational_config.db_username,
+                password=relational_config.db_password,
+            )
+        pipeline = dlt.pipeline(
+            pipeline_name=pipeline_name,
+            destination=destination,
+            dataset_name=dataset_name,
+        )
+        if reader is None:
+            return await _load(pipeline, dlt_source), None
+        while True:
+            schema: dict = {}
+            for part in _load_parts(dlt_source, primary_key):
+                staged = await _load(pipeline, part)
+                schema.update(staged.schema)
+                if not await reader.read(staged):
+                    break
+            else:
+                staged = dataclasses.replace(staged, schema=schema)
+                return staged, await reader.finish(staged)
+
+
+def _load_parts(dlt_source, primary_key: str | None) -> list:
+    """``dlt_source`` as the parts it is staged in, one after the other: a table at a
+    time where its foreign keys allow, so staging never holds the whole source at once.
+
+    A table is staged after the tables it points at, so the rows its foreign keys point
+    at are known when it is read. Tables are staged together when a foreign key between
+    them does not point at its target's key (the target row is then found by reading
+    it, ``dlt_row_state``), and when they point at each other. A source whose tables
+    cannot be told before it runs (a single resource, a resource that names its tables
+    per item or declares no columns) is one part.
+    """
+    from dlt.common.schema.utils import normalize_table_identifiers
+    from dlt.extract.source import DltSource
+
+    from .dlt_row_state import foreign_key_groups
+
+    if not isinstance(dlt_source, DltSource) or len(dlt_source.resources.selected) < 2:
+        return [dlt_source]
+    if any(resource.is_transformer for resource in dlt_source.resources.selected.values()):
+        # A transformer is fed by another resource, which may feed several: run apart,
+        # each load would draw on it again, and one that keeps state between runs (a
+        # cursor, a one-shot iterator) would have nothing left for the second.
+        return [dlt_source]
+    resource_of: dict[str, str] = {}
+    tables = []
+    for resource in dlt_source.resources.selected.values():
+        if resource.has_dynamic_table_name:
+            return [dlt_source]
+        table = normalize_table_identifiers(
+            resource.compute_table_schema(), dlt_source.schema.naming
+        )
+        if not table.get("columns"):
+            return [dlt_source]
+        resource_of[table["name"]] = resource.name
+        tables.append(table)
+    hints = _dlt_key_hints(tables)
+    keys = {
+        table["name"]: _choose_primary_key(
+            primary_key, hints[table["name"]], list(table["columns"])
+        )
+        for table in tables
+    }
+
+    # Tables that are staged together, then the order of those groups.
+    group = {name: name for name in keys}
+
+    def find(name: str) -> str:
+        while group[name] != name:
+            name = group[name]
+        return name
+
+    points_at: dict[str, set[str]] = {name: set() for name in keys}
+    for name in keys:
+        for ref_table, _, target_key_columns in foreign_key_groups(
+            hints[name]["foreign_keys"], keys
+        ):
+            if ref_table not in keys or ref_table == name:
+                continue
+            points_at[name].add(ref_table)
+            if target_key_columns is None:
+                group[find(name)] = find(ref_table)
+    waiting = {root: set() for root in {find(name) for name in keys}}
+    for name, targets in points_at.items():
+        waiting[find(name)] |= {find(target) for target in targets} - {find(name)}
+    ordered: list[list[str]] = []
+    while waiting:
+        ready = sorted(root for root, targets in waiting.items() if not targets & set(waiting))
+        if not ready:
+            # What is left points at each other: staged together, last.
+            ordered.append(sorted(name for name in keys if find(name) in waiting))
+            break
+        for root in ready:
+            ordered.append(sorted(name for name in keys if find(name) == root))
+            del waiting[root]
+    return [dlt_source.with_resources(*(resource_of[name] for name in names)) for names in ordered]
 
 
 def _purge_forgotten_table(pipeline, owner_name: str, destination, scope: str) -> None:
@@ -1377,20 +1437,34 @@ def _own_columns(table_info: dict):
     return {k: v for k, v in raw_columns.items() if not _is_dlt_column(k)}
 
 
+def _choose_primary_key(provided_pk: str | None, table_info: dict, column_names: list) -> list[str]:
+    """The columns a table's rows are keyed on: the caller's column when the table has it,
+    else the schema's key, else ``id``, else the first column.
+
+    A composite key is every one of its columns; the fallbacks are one column.
+    """
+    if provided_pk and provided_pk in column_names:
+        return [provided_pk]
+    schema_pk = table_info.get("primary_key")
+    if schema_pk:
+        return list(schema_pk) if isinstance(schema_pk, list) else [schema_pk]
+    if "id" in column_names or not column_names:
+        return ["id"]
+    return [column_names[0]]
+
+
 def _resolve_primary_key(
     provided_pk: str | None,
     table_info: dict,
     column_names: list,
     table_name: str = "",
 ) -> list[str]:
-    """Resolve a table's primary key columns with validation and logging.
-
-    A composite key is every one of its columns; the fallbacks are one column.
-    """
+    """``_choose_primary_key``, saying when the key is a guess."""
+    chosen = _choose_primary_key(provided_pk, table_info, column_names)
     if provided_pk and provided_pk in column_names:
-        return [provided_pk]
+        return chosen
 
-    if provided_pk and provided_pk not in column_names:
+    if provided_pk:
         logger.warning(
             "Table '%s': provided primary_key '%s' not found in columns %s. "
             "Falling back to auto-detection.",
@@ -1398,19 +1472,11 @@ def _resolve_primary_key(
             provided_pk,
             column_names,
         )
-
-    # Check schema-level primary_key
-    schema_pk = table_info.get("primary_key")
-    if schema_pk:
-        return list(schema_pk) if isinstance(schema_pk, list) else [schema_pk]
-
-    # Fallback to 'id' column
+    if table_info.get("primary_key"):
+        return chosen
     if "id" in column_names:
         logger.info("Table '%s': no explicit primary key found, using 'id' column.", table_name)
-        return ["id"]
-
-    # Last resort: first column (with warning)
-    if column_names:
+    elif column_names:
         logger.warning(
             "Table '%s': no primary key detected, falling back to first column '%s'. "
             "This may cause incorrect upsert behavior if values are not unique. "
@@ -1418,9 +1484,7 @@ def _resolve_primary_key(
             table_name,
             column_names[0],
         )
-        return [column_names[0]]
-
-    return ["id"]
+    return chosen
 
 
 def _key_value(row, key_columns: list[str]) -> str:

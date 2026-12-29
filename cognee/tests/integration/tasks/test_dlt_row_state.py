@@ -64,6 +64,110 @@ def rows_read(monkeypatch):
     return read
 
 
+@pytest.fixture
+def loads(monkeypatch):
+    """For every load a sync read: the tables it staged, and how many rows the tables
+    of the loads before it still held in staging."""
+    from sqlalchemy import text
+
+    state_module = importlib.import_module("cognee.tasks.ingestion.dlt_row_state")
+    seen: list[tuple[list[str], int]] = []
+    earlier: list[str] = []
+    read = state_module.SourceRead.read
+
+    async def recording(self, staged):
+        left = 0
+        async with ingest_module._staging_connection(staged) as conn:
+            for table in earlier:
+                qualified = ingest_module._qualified_table(staged.relational_config, table)
+                left += (await conn.execute(text(f"SELECT COUNT(*) FROM {qualified}"))).scalar()
+        seen.append((sorted(bare(name) for name in staged.schema), left))
+        earlier.extend(staged.schema)
+        return await read(self, staged)
+
+    monkeypatch.setattr(state_module.SourceRead, "read", recording)
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_a_source_is_staged_a_table_at_a_time_after_the_tables_it_points_at(
+    embedded, tmp_path, loads
+):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+
+    assert loads == [(["customers"], 0), (["orders"], 0)], (
+        "orders point at customers, and customers were emptied before orders were staged"
+    )
+    assert len(await _rows()) == 5
+    assert len(await _references()) == 3
+
+    loads.clear()
+    source.run("UPDATE orders SET status = 'shipped' WHERE id = 11")
+    await source.sync()
+
+    assert [tables for tables, _ in loads] == [["customers"], ["orders"]]
+    assert (await _manifest())["version"] == 2
+    assert ("orders:11", "customers:1") in await _references()
+
+
+@pytest.mark.asyncio
+async def test_tables_a_key_to_a_unique_column_links_are_staged_together(embedded, tmp_path, loads):
+    source = Source(
+        tmp_path / "stock.db",
+        """
+        CREATE TABLE products (sku TEXT UNIQUE, id INTEGER PRIMARY KEY);
+        CREATE TABLE stock (
+            id INTEGER PRIMARY KEY, sku TEXT REFERENCES products (sku), amount REAL
+        );
+        CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO products VALUES ('a-1', 1);
+        INSERT INTO stock VALUES (1, 'a-1', 2.5);
+        INSERT INTO notes VALUES (1, 'restock on monday');
+        """,
+    )
+    await source.sync()
+
+    assert sorted(tables for tables, _ in loads) == [["notes"], ["products", "stock"]]
+
+
+@pytest.mark.asyncio
+async def test_a_changed_key_found_in_a_later_load_stages_every_table_again(
+    embedded, tmp_path, loads, rows_read
+):
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    await source.sync()
+    loads.clear()
+    rows_read.clear()
+
+    source.run(
+        """
+        ALTER TABLE orders RENAME TO old_orders;
+        CREATE TABLE orders (
+            id INTEGER, customer_id INTEGER REFERENCES customers (id), status TEXT,
+            PRIMARY KEY (id, customer_id)
+        );
+        INSERT INTO orders SELECT * FROM old_orders;
+        DROP TABLE old_orders;
+        """
+    )
+    await source.sync()
+
+    assert [tables for tables, _ in loads] == [["customers"], ["orders"]] * 2, (
+        "customers were read by their changes before orders showed another key"
+    )
+    assert "base" not in await _manifest()
+    assert sorted(await _rows()) == [
+        "customers:1",
+        "customers:2",
+        "orders:10:1",
+        "orders:11:1",
+        "orders:12:2",
+    ]
+    assert len(await _references()) == 3
+
+
 @pytest.mark.asyncio
 async def test_a_changed_source_is_read_and_recorded_by_its_changes(embedded, tmp_path, rows_read):
     source = Source(tmp_path / "shop.db")
@@ -158,6 +262,35 @@ async def test_a_changed_row_keeps_the_edges_of_the_rows_that_point_at_it(
         "the orders that point at it are not read: their edges are read from the graph"
     )
     assert len(_row_texts(embedded)) == 1
+    assert await _references() == {
+        ("orders:10", "customers:1"),
+        ("orders:11", "customers:1"),
+        ("orders:12", "customers:2"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_sync_of_one_table_leaves_the_rows_of_the_others(embedded, tmp_path, rows_read):
+    """A sync may read some of a source's tables (a ``query`` on one of them). The rows of
+    the tables it did not stage are not gone from the source."""
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    source.run("UPDATE customers SET name = 'Ada L.' WHERE id = 1")
+    await source.sync()
+    assert "base" in await _manifest(), "the stored manifest is one of changes"
+    rows_read.clear()
+
+    source.run("UPDATE orders SET status = 'closed' WHERE id = 10")
+    await source.sync(query="SELECT * FROM orders WHERE id > 0")
+
+    assert rows_read == ["orders:10"]
+    assert set(await _rows()) == {
+        "customers:1",
+        "customers:2",
+        "orders:10",
+        "orders:11",
+        "orders:12",
+    }
     assert await _references() == {
         ("orders:10", "customers:1"),
         ("orders:11", "customers:1"),
