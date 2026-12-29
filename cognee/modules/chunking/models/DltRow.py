@@ -16,3 +16,9 @@ class DltRow(DocumentChunk):
     """
 
     name: str
+    # Hash of what cognee emits for the row (``dlt_utils.manifest_row_revision``): its
+    # text, its value and time cells, its table's foreign keys and the source's node sets.
+    # The row's id follows its content only, so this is what tells that a row already in
+    # the graph was built from other settings (``purge_stale_dlt_source_artifacts``). None
+    # on a row written before rows were kept across runs.
+    row_revision: str | None = None

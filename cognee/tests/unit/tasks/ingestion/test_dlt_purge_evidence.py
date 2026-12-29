@@ -35,6 +35,15 @@ def _patch(monkeypatch, order, graph_error=None):
         "cognee.modules.graph.methods.delete_data_nodes_and_edges"
     )
     monkeypatch.setattr(graph_module, "delete_data_nodes_and_edges", _delete_graph)
+
+    async def _no_rows_to_tell_apart(dataset_id, data_id):
+        return None
+
+    # A source whose rows cannot be told apart in the graph is purged whole.
+    purge_module = importlib.import_module(
+        "cognee.tasks.ingestion.purge_stale_dlt_source_artifacts"
+    )
+    monkeypatch.setattr(purge_module, "_applied_rows", _no_rows_to_tell_apart)
     monkeypatch.setattr(
         "cognee.modules.provenance.edge_evidence.delete_edge_evidence", _delete_evidence
     )

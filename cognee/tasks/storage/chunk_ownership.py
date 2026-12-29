@@ -75,8 +75,14 @@ def _edge_key(edge) -> EdgeKey:
     return (str(edge[0]), str(edge[1]), str(edge[2]))
 
 
+# The chunk types whose output is owned per chunk. A ``DltRow`` is the chunk of a dlt table
+# source: one row, owned by itself, so a changed or removed row is replaced alone and the
+# rows around it are left as they are.
+_CHUNK_TYPE_NAMES = frozenset({"DocumentChunk", "DltRow"})
+
+
 def _is_chunk(data_point) -> bool:
-    return type(data_point).__name__ == "DocumentChunk"
+    return type(data_point).__name__ in _CHUNK_TYPE_NAMES
 
 
 def _document_scoped_type_names() -> set:
