@@ -203,7 +203,7 @@ class NodeEdgeVectorSearch:
         """Stores search results as node distances per collection, with stable shapes.
 
         Ensures all collections are present in the output, even if empty:
-        - Batch mode: missing/empty collections become [[]] * query_list_length
+        - Batch mode: missing/empty collections become one empty list per query
         - Single mode: missing/empty collections become []
         """
         self.node_distances = {}
@@ -225,7 +225,7 @@ class NodeEdgeVectorSearch:
         ]
         found = iter(await asyncio.gather(*search_tasks))
         return [
-            next(found) if collection in existing else [[]] * len(query_batch)
+            next(found) if collection in existing else [[] for _ in query_batch]
             for collection in collections
         ]
 
@@ -239,7 +239,7 @@ class NodeEdgeVectorSearch:
                 collection_name=collection_name, query_texts=query_batch, limit=None
             )
         except CollectionNotFoundError:
-            return [[]] * len(query_batch)
+            return [[] for _ in query_batch]
 
     async def _run_single_search(
         self,
