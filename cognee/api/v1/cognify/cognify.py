@@ -194,6 +194,7 @@ async def _apply_pending_revisions(
     from cognee.modules.data.methods.get_selected_dataset_data import get_selected_dataset_data
     from cognee.modules.users.exceptions import PermissionDeniedError
     from cognee.tasks.ingestion.pending_document_revisions import (
+        blank_built_revision,
         pending_document_revisions,
         publish_document_revision,
     )
@@ -238,6 +239,7 @@ async def _apply_pending_revisions(
                     graph_db_config=graph_db_config,
                 )
                 await publish_document_revision(revision.data_id, dataset.id, revision.item)
+                await blank_built_revision(dataset, revision)
             except Exception as error:
                 failures.setdefault(dataset.id, []).append(error)
                 logger.exception(

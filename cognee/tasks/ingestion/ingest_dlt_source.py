@@ -28,6 +28,7 @@ from cognee.modules.graph.methods.sanitize_relational_payload import sanitize_re
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.ingestion.dlt_row_data import DltRowData, DltRows
 from cognee.tasks.ingestion.dlt_utils import (
+    BLANKED_CONTENT,
     CURSOR_TABLES_ATTR,
     DOCUMENT_COLUMN_HINTS,
     FORGET_TABLE_ATTR,
@@ -1276,6 +1277,31 @@ async def read_staged_documents(
                     )
                 )
     return DltRows(rows, loaded_tables=staged.schema)
+
+
+async def blank_staged_documents(staged: StagedSource, ids_by_table: dict[str, list]) -> None:
+    """Replace the ``content`` of these staged document rows, by table and row id, with
+    ``BLANKED_CONTENT`` (``BLANK_STAGED_CONTENT_ATTR``). Under the staging locks, so no
+    load is writing the rows. The space is reused by later loads; nothing is vacuumed."""
+    from cognee.modules.data.methods.get_existing_data_ids import id_batches
+
+    if not any(ids_by_table.values()):
+        return
+    async with (
+        _staging(staged.pipeline_name, staged.dlt_db_name),
+        _staging_connection(staged) as conn,
+    ):
+        for table_name, ids in ids_by_table.items():
+            table = _qualified_table(staged.relational_config, table_name)
+            for batch in id_batches(list(ids)):
+                await conn.execute(
+                    text(
+                        f"UPDATE {table} SET content = :blank "
+                        f"WHERE {_quote_identifier(DOCUMENT_ID_COLUMN)} IN :ids "
+                        "AND content <> :blank"
+                    ).bindparams(bindparam("ids", value=batch, expanding=True)),
+                    {"blank": BLANKED_CONTENT},
+                )
 
 
 def _document_loads_schema(staged: StagedSource) -> str | None:
