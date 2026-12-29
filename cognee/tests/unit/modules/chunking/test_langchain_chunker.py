@@ -117,3 +117,41 @@ async def test_read_raises_for_chunks_over_max_chunk_size():
         pytest.raises(ValueError, match="larger than the maximum"),
     ):
         [chunk async for chunk in chunker.read()]
+
+
+async def _read_chunks(document, text, **kwargs):
+    async def get_text():
+        yield text
+
+    chunker = LangchainChunker(document, max_chunk_size=512, get_text=get_text, **kwargs)
+    with patch(
+        "cognee.modules.chunking.LangchainChunker.get_vector_engine_async",
+        new=AsyncMock(return_value=_mock_vector_engine()),
+    ):
+        return [chunk async for chunk in chunker.read()]
+
+
+@pytest.mark.asyncio
+async def test_repeated_chunk_text_keeps_its_own_id():
+    """Two equal chunks in one document stay two nodes, as with TextChunker."""
+    chunks = await _read_chunks(
+        _make_document(),
+        "alpha beta gamma\n\nalpha beta gamma",
+        chunk_size=3,
+        chunk_overlap=0,
+    )
+
+    assert [chunk.text for chunk in chunks] == ["alpha beta gamma", "alpha beta gamma"]
+    assert chunks[0].id != chunks[1].id
+
+
+@pytest.mark.asyncio
+async def test_chunk_ids_are_scoped_to_their_document():
+    """The same passage in two documents must not share one chunk node."""
+    text = "shared legal footer"
+    first = await _read_chunks(_make_document(), text)
+    second = await _read_chunks(_make_document(), text)
+
+    assert first[0].text == second[0].text == text
+    assert first[0].id != second[0].id
+    assert first[0].content_hash == second[0].content_hash
