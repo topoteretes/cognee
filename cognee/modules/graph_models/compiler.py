@@ -47,14 +47,16 @@ def _metadata_property(entity: EntitySpec) -> dict:
 def _build_entity_type_def(entity: EntitySpec) -> dict:
     # The "{Name}Type" marker every instance carries as `is_type`. Its `name`
     # defaults to the entity name and identity is by name, so all markers of one
-    # entity type merge into a single graph node.
+    # entity type merge into a single graph node. It is indexed by `name` too:
+    # the marker has no other fields, so copying the entity's index_fields
+    # would point at fields it does not have and drop it from the vector index.
     return {
         "properties": {
             "name": {"default": entity.name, "type": "string"},
             "metadata": {
                 "additionalProperties": True,
                 "default": {
-                    "index_fields": _index_fields(entity),
+                    "index_fields": ["name"],
                     "identity_fields": ["name"],
                 },
                 "type": "object",

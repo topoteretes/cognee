@@ -19,16 +19,15 @@ const PRIMITIVE_TYPE_MAP: Record<string, string> = {
  *     metadata: dict = {"index_fields": ["name"]}
  */
 function buildEntityTypeDef(entity: CleanEntitySchema): JsonObject {
-  const indexFields =
-    entity.indexFields && entity.indexFields.length > 0
-      ? entity.indexFields
-      : ["name"];
+  // Indexed by `name` only: the marker has no other fields, so copying the
+  // entity's indexFields would point at fields it does not have and drop it
+  // from the vector index.
   return {
     properties: {
       name: { default: entity.name, type: "string" },
       metadata: {
         additionalProperties: true,
-        default: { index_fields: indexFields },
+        default: { index_fields: ["name"] },
         type: "object",
       },
     },
