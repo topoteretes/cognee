@@ -1330,3 +1330,127 @@ async def test_navigation_is_deterministic_and_never_calls_llm_or_vectors():
     assert forward == backward
     llm_call.assert_not_awaited()
     vector_call.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finding_type", ["CodeInsight", "CodeLintFinding"])
+@pytest.mark.parametrize(
+    "finding_name",
+    [
+        "Dead code candidate: function auth/tokens.parse_header",
+        "parse_header",
+    ],
+)
+async def test_seed_name_resolves_the_symbol_a_finding_shares_its_name_with(
+    finding_type, finding_name
+):
+    """A unique symbol plus findings named after it resolves to the symbol (issue #7001)."""
+    nodes, edges = _shop_graph()
+    nodes.append(
+        (
+            "dead-parse",
+            {
+                "name": finding_name,
+                "type": finding_type,
+                "repo": REPO,
+                "fact_properties": {"source": "dead_code", "confidence": 1.0},
+            },
+        )
+    )
+    edges.append(("dead-parse", "parse", "evidences", {}))
+
+    with _patch_graph(nodes, edges):
+        result = await CodeRetriever(
+            config={"operation": "neighbors", "name": "parse_header"}
+        ).get_retrieved_objects("")
+
+    assert result["anchor"]["id"] == "parse"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finding_type", ["CodeInsight", "CodeLintFinding"])
+async def test_seed_name_prefers_substring_symbol_over_exact_finding(finding_type):
+    """Even an exact-tier finding yields to a substring-tier non-finding candidate."""
+    nodes, edges = _shop_graph()
+    nodes.append(
+        (
+            "exact-finding",
+            {
+                "name": "parse_head",
+                "type": finding_type,
+                "repo": REPO,
+                "fact_properties": {"source": "lint", "confidence": 0.9},
+            },
+        )
+    )
+    edges.append(("exact-finding", "parse", "evidences", {}))
+
+    with _patch_graph(nodes, edges):
+        result = await CodeRetriever(
+            config={"operation": "neighbors", "name": "parse_head"}
+        ).get_retrieved_objects("")
+
+    assert result["anchor"]["id"] == "parse"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finding_type", ["CodeInsight", "CodeLintFinding"])
+async def test_seed_name_falls_back_to_finding_when_no_non_finding_matches(finding_type):
+    """An explicit finding title still resolves when no non-finding node matches."""
+    nodes, edges = _shop_graph()
+    title = "Dead code candidate: function auth/tokens.parse_header"
+    nodes.append(
+        (
+            "dead-parse",
+            {
+                "name": title,
+                "type": finding_type,
+                "repo": REPO,
+                "fact_properties": {"source": "dead_code", "confidence": 1.0},
+            },
+        )
+    )
+    edges.append(("dead-parse", "parse", "evidences", {}))
+
+    with _patch_graph(nodes, edges):
+        result = await CodeRetriever(
+            config={"operation": "neighbors", "name": title}
+        ).get_retrieved_objects("")
+
+    assert result["anchor"]["id"] == "dead-parse"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finding_type", ["CodeInsight", "CodeLintFinding"])
+async def test_seed_name_stays_ambiguous_between_two_real_candidates(finding_type):
+    """Two non-finding matches stay ambiguous and omit findings from candidate lists."""
+    nodes, edges = _shop_graph()
+    nodes.append(
+        (
+            "finding-tokens",
+            {
+                "name": "tokens",
+                "type": finding_type,
+                "repo": REPO,
+                "fact_properties": {"source": "dead_code", "confidence": 1.0},
+            },
+        )
+    )
+
+    with _patch_graph(nodes, edges):
+        with pytest.raises(CodeSeedNotFoundError) as ambiguous:
+            await CodeRetriever(
+                config={"operation": "neighbors", "name": "tokens"}
+            ).get_retrieved_objects("")
+        subgraph = await CodeRetriever(
+            config={"operation": "subgraph", "seeds": ["parse_header", "tokens"]}
+        ).get_retrieved_objects("")
+
+    assert (ambiguous.value.error_code, ambiguous.value.error_param) == ("ambiguous", "name")
+    assert "finding-tokens" not in str(ambiguous.value)
+    assert len(subgraph["seeds_missing"]) == 1
+    assert {c["id"] for c in subgraph["seeds_missing"][0]["candidates"]} == {
+        "parse",
+        "test",
+        "validate",
+    }

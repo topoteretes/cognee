@@ -87,6 +87,10 @@ _FACT_TYPE_BY_KIND = {
 # (an ORM model's storage, a relation method's association), as node types;
 # extract_code_graph._DECLARATION_VIEW_KINDS holds the same kinds.
 _DECLARATION_VIEW_TYPES = frozenset({_TYPE_BY_KIND["storage"], _TYPE_BY_KIND["association"]})
+# Enola findings (insights, lints) can carry the name of the symbol they
+# report on. They yield to non-finding candidates in seed resolution,
+# while remaining resolvable when nothing else matches (issue #7001).
+_FINDING_VIEW_TYPES = frozenset({_TYPE_BY_KIND["insight"], _TYPE_BY_KIND["lint"]})
 _OPERATIONS = {
     "query_facts",
     "explore",
@@ -962,18 +966,27 @@ class _CodeGraphSnapshot:
         """The nodes whose name matches term best: exact, else short name, else substring."""
         lowered = term.strip().casefold()
         ranked: list[tuple[int, str]] = []
+        finding_ranked: list[tuple[int, str]] = []
         for candidate_id, node in self.nodes.items():
             candidate_name = str(node.get("name") or "")
             if repo and node.get("repo") != repo:
                 continue
             tier = _match_tier(candidate_name, lowered)
-            if tier >= 0:
+            if tier < 0:
+                continue
+            if node.get("type") in _FINDING_VIEW_TYPES:
+                finding_ranked.append((tier, candidate_id))
+            else:
                 ranked.append((tier, candidate_id))
-        if not ranked:
+        # Non-finding matches take precedence across tiers so a finding named
+        # after a symbol cannot shadow or ambiguate it (#7001), while explicit
+        # finding-only queries (e.g. a finding's full title) still resolve.
+        pool = ranked or finding_ranked
+        if not pool:
             return []
-        best_tier = max(tier for tier, _ in ranked)
+        best_tier = max(tier for tier, _ in pool)
         return sorted(
-            (candidate_id for tier, candidate_id in ranked if tier == best_tier),
+            (candidate_id for tier, candidate_id in pool if tier == best_tier),
             key=self.node_sort_key,
         )
 
