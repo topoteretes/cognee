@@ -1,6 +1,8 @@
 import asyncio
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
@@ -55,6 +57,11 @@ BLOCK_WORKERS_SCRIPT = "delete globalThis.Worker; delete globalThis.SharedWorker
 SKIPPED_REQUEST_HEADERS = frozenset({"host", "connection", "content-length", "accept-encoding"})
 # HTTPX has decoded the body, so its original framing no longer applies.
 SKIPPED_RESPONSE_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+# A page is rendered for its text. These are its largest downloads and carry none.
+BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
+# Every routed body is held in Python before Playwright takes it, so each one is
+# capped (decompressed size). WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES overrides it.
+DEFAULT_MAX_BROWSER_RESPONSE_BYTES = 25 * 1024 * 1024
 
 
 async def _browser_http_client(
@@ -78,19 +85,62 @@ async def _browser_http_client(
     )
 
 
-async def _fetch_for_browser(client: httpx.AsyncClient, request) -> httpx.Response:
-    """Fetch a routed browser request through ``client``, following redirects."""
+async def _fetch_for_browser(
+    client: httpx.AsyncClient, request, max_bytes: int | None = None
+) -> tuple[httpx.Response, bytes]:
+    """Fetch a routed browser request through ``client``, following redirects.
+
+    Returns the final response and its decoded body. The response's ``history``
+    lists the redirects that led to it.
+
+    Redirects are followed here, one hop at a time, rather than by HTTPX: HTTPX
+    reads and decodes the whole body of every redirect before it moves on, with no
+    limit. Here a redirect is closed unread, so ``max_bytes`` bounds everything
+    read for the request.
+
+    Raises:
+        ValueError: if the decoded body is larger than ``max_bytes``. A partial
+            body is never returned.
+        httpx.TooManyRedirects: after ``client.max_redirects`` redirects.
+    """
     headers = {
         name: value
         for name, value in (await request.all_headers()).items()
         if name.lower() not in SKIPPED_REQUEST_HEADERS
     }
-    return await client.request(
+    outgoing = client.build_request(
         request.method, request.url, headers=headers, content=request.post_data_buffer
     )
+    redirects: list[httpx.Response] = []
+    while True:
+        response = await client.send(outgoing, stream=True, follow_redirects=False)
+        # HTTPX builds the next hop as it would itself (a 303, or a 301/302 after a
+        # POST, becomes a GET); it is None when the response is not a redirect.
+        if response.next_request is None:
+            break
+        await response.aclose()
+        redirects.append(response)
+        if len(redirects) > client.max_redirects:
+            raise httpx.TooManyRedirects(
+                "Exceeded maximum allowed redirects.", request=response.next_request
+            )
+        outgoing = response.next_request
+    try:
+        chunks = []
+        size = 0
+        async for chunk in response.aiter_bytes():
+            size += len(chunk)
+            if max_bytes is not None and size > max_bytes:
+                raise ValueError("Browser response exceeds max_browser_response_bytes")
+            chunks.append(chunk)
+    finally:
+        await response.aclose()
+    response.history = redirects
+    # Joined once: Playwright takes bytes (not a bytearray), so this is the only copy.
+    return response, b"".join(chunks)
 
 
-def _fulfillment(response: httpx.Response) -> dict:
+def _fulfillment(response: httpx.Response, body: bytes) -> dict:
     """Arguments for ``route.fulfill()`` that hand ``response`` to the browser."""
     headers: dict[str, str] = {}
     for name, value in response.headers.multi_items():
@@ -101,7 +151,7 @@ def _fulfillment(response: httpx.Response) -> dict:
         # newline in any other header stalls the request in Chromium.
         separator = "\n" if name.lower() == "set-cookie" else ", "
         headers[name] = f"{headers[name]}{separator}{value}" if name in headers else value
-    return {"status": response.status_code, "headers": headers, "body": response.content}
+    return {"status": response.status_code, "headers": headers, "body": body}
 
 
 def _is_main_frame_navigation(request, page) -> bool:
@@ -165,6 +215,8 @@ class DefaultUrlCrawler:
         robots_cache_ttl: float = 3600.0,
         proxy_url: str | None = None,
         ca_bundle: str | None = None,
+        max_browser_response_bytes: int | None = None,
+        browser_route_concurrency: int | None = None,
     ):
         """Initialize the DefaultUrlCrawler.
 
@@ -183,7 +235,32 @@ class DefaultUrlCrawler:
             ca_bundle: PEM file of certificate authorities to trust (defaults to
                 WEB_SCRAPER_CA_BUNDLE), e.g. for a proxy that re-signs TLS. It
                 replaces the default trusted CAs.
+            max_browser_response_bytes: Largest decoded body a Playwright render
+                takes for one request (defaults to WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES,
+                else 25 MiB). A larger response fails that request; it is never
+                truncated.
+            browser_route_concurrency: Requests one Playwright page fetches at once
+                (defaults to ``concurrency``). The limit is per page. A request keeps
+                its slot until the browser has taken the body, so a page holds at
+                most this many bodies of up to ``max_browser_response_bytes`` each,
+                plus one more: the response to a redirected page navigation, kept
+                until the page is navigated to its final URL.
         """
+        if max_browser_response_bytes is None:
+            configured = os.getenv("WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES")
+            max_browser_response_bytes = (
+                int(configured) if configured else DEFAULT_MAX_BROWSER_RESPONSE_BYTES
+            )
+        if browser_route_concurrency is None:
+            browser_route_concurrency = concurrency
+        if max_browser_response_bytes <= 0:
+            raise ValueError("max_browser_response_bytes must be positive")
+        if concurrency <= 0 or browser_route_concurrency <= 0:
+            raise ValueError("Crawler and browser route concurrency must be positive")
+        self.max_browser_response_bytes = max_browser_response_bytes
+        self.browser_route_concurrency = browser_route_concurrency
+        # Created on the first render; see _render_with_playwright.
+        self._browser_executor: ThreadPoolExecutor | None = None
         self.concurrency = concurrency
         self._sem = asyncio.Semaphore(concurrency)
         self.crawl_delay = crawl_delay
@@ -236,7 +313,10 @@ class DefaultUrlCrawler:
             )
 
     async def close(self):
-        """Close the HTTP client."""
+        """Close the HTTP client and the render threads."""
+        if self._browser_executor is not None:
+            self._browser_executor.shutdown(wait=False, cancel_futures=True)
+            self._browser_executor = None
         if self._client:
             await self._client.aclose()
             self._client = None
@@ -470,6 +550,53 @@ class DefaultUrlCrawler:
     async def _render_with_playwright(
         self, url: str, js_wait: float = 1.0, timeout: float | None = None
     ) -> str:
+        """Render ``url`` with Playwright on a render thread with its own event loop.
+
+        A render runs for seconds and drives every request of the page through
+        Python. On its own thread it does not hold up the caller's event loop or
+        the default executor, which ``loop.getaddrinfo`` (DNS) also uses.
+        Playwright still base64- and JSON-encodes each fulfilled body while holding
+        the GIL, which pauses every thread for that call; ``max_browser_response_bytes``
+        bounds how long.
+        """
+        if self._browser_executor is None:
+            self._browser_executor = ThreadPoolExecutor(
+                max_workers=self.concurrency, thread_name_prefix="cognee-browser"
+            )
+        cancelled = threading.Event()
+        lock = threading.Lock()
+        running = []
+
+        async def render():
+            with lock:
+                if cancelled.is_set():
+                    raise asyncio.CancelledError
+                running.append((asyncio.get_running_loop(), asyncio.current_task()))
+            try:
+                # _render_browser uses no event-loop state of self (client, locks,
+                # semaphores); it builds its own HTTP client on this loop.
+                return await self._render_browser(url, js_wait, timeout)
+            finally:
+                with lock:
+                    running.clear()
+
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                self._browser_executor, lambda: asyncio.run(render())
+            )
+        except asyncio.CancelledError:
+            # Cancel the render on its own loop as well as its awaiting caller.
+            # The lock prevents scheduling on a loop that is already closing.
+            cancelled.set()
+            with lock:
+                if running:
+                    loop, task = running[0]
+                    loop.call_soon_threadsafe(task.cancel)
+            raise
+
+    async def _render_browser(
+        self, url: str, js_wait: float = 1.0, timeout: float | None = None
+    ) -> str:
         """Fetch and render a URL using Playwright for JavaScript content.
 
         Args:
@@ -502,12 +629,16 @@ class DefaultUrlCrawler:
         follow_up: tuple[str, dict] | None = None
         page = None
         client = None
+        route_slots = None
 
         async def guard_request(route) -> None:
             # SSRF guard for every browser request: it is fetched through a client
             # that checks the address of every connection, redirect hops included.
             nonlocal redirected_navigation, follow_up
             request = route.request
+            if request.resource_type in BLOCKED_RESOURCE_TYPES:
+                await route.abort("blockedbyclient")
+                return
             is_page_navigation = _is_main_frame_navigation(request, page)
             if (
                 is_page_navigation
@@ -518,35 +649,45 @@ class DefaultUrlCrawler:
                 follow_up = None
                 await route.fulfill(**fulfillment)
                 return
-            try:
-                response = await _fetch_for_browser(client, request)
-            except SSRFProtectionError as error:
-                logger.warning(f"Blocked Playwright request to {request.url}: {error}")
-                if is_page_navigation:
-                    blocked_navigations.append(error)
-                await route.abort("blockedbyclient")
-                return
-            except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
-                # ValueError: a URL that cannot be parsed, e.g. a malformed Location
-                # header. An unanswered route would stall the page until it timed out.
-                logger.warning(f"Playwright request to {request.url} failed: {error}")
-                await route.abort()
-                return
-            fulfillment = _fulfillment(response)
-            if is_page_navigation and response.history:
-                # A response fulfilled onto the first URL would resolve the page's
-                # relative links and origin against it. Stop this navigation and
-                # navigate to the final URL, which is answered with this response.
-                redirected_navigation = (str(response.url), fulfillment)
-                await route.abort("aborted")
-                return
-            await route.fulfill(**fulfillment)
+            # The slot is held until the browser has taken the body, so at most
+            # browser_route_concurrency bodies of this page are in memory at once,
+            # plus the redirected navigation's response kept below.
+            async with route_slots:
+                try:
+                    response, body = await _fetch_for_browser(
+                        client, request, self.max_browser_response_bytes
+                    )
+                except SSRFProtectionError as error:
+                    logger.warning(f"Blocked Playwright request to {request.url}: {error}")
+                    if is_page_navigation:
+                        blocked_navigations.append(error)
+                    await route.abort("blockedbyclient")
+                    return
+                except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
+                    # ValueError: a URL that cannot be parsed, e.g. a malformed Location
+                    # header, or a body over max_browser_response_bytes. An unanswered
+                    # route would stall the page until it timed out.
+                    logger.warning(f"Playwright request to {request.url} failed: {error}")
+                    await route.abort()
+                    return
+                fulfillment = _fulfillment(response, body)
+                if is_page_navigation and response.history:
+                    # A response fulfilled onto the first URL would resolve the page's
+                    # relative links and origin against it. Stop this navigation and
+                    # navigate to the final URL, which is answered with this response.
+                    # It replaces any older pending response, which is dropped.
+                    redirected_navigation = (str(response.url), fulfillment)
+                    follow_up = None
+                    await route.abort("aborted")
+                    return
+                await route.fulfill(**fulfillment)
 
         attempt = 0
         while True:
             blocked_navigations.clear()
             redirected_navigation = None
             follow_up = None
+            route_slots = asyncio.Semaphore(self.browser_route_concurrency)
             try:
                 client = await _browser_http_client(timeout_val, self.proxy_url, self.ca_bundle)
                 async with client, async_playwright() as p:
@@ -588,9 +729,11 @@ class DefaultUrlCrawler:
                             follow_up = None
                             if redirected_navigation is None or time.monotonic() > deadline:
                                 break
-                            target, fulfillment = redirected_navigation
+                            # Moved, not copied: the body stays referenced only by
+                            # follow_up, which drops it once it is served.
+                            target = redirected_navigation[0]
+                            follow_up = (_navigation_key(target), redirected_navigation[1])
                             redirected_navigation = None
-                            follow_up = (_navigation_key(target), fulfillment)
                         content = await page.content()
                         logger.info(
                             f"Successfully rendered {url} with Playwright (size={len(content)} bytes)"
@@ -649,7 +792,7 @@ class DefaultUrlCrawler:
                     # SSRF guard: validate the target before any outbound request
                     # (including the robots.txt fetch) so internal/reserved hosts
                     # are never contacted.
-                    await validate_outbound_url(url)
+                    await asyncio.wait_for(validate_outbound_url(url), self.timeout)
 
                     # Check robots.txt
                     allowed = await self._is_url_allowed(url)

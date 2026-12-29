@@ -38,3 +38,5 @@ class DefaultCrawlerConfig(BaseModel):
     # WEB_SCRAPER_CA_BUNDLE apply. See DefaultUrlCrawler.
     proxy_url: str | None = None
     ca_bundle: str | None = None
+    browser_route_concurrency: int | None = Field(default=None, gt=0)
+    max_browser_response_bytes: int | None = Field(default=None, gt=0)
