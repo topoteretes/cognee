@@ -7,6 +7,7 @@ from cognee.modules.agent_memory.sanitization import (
     MAX_SERIALIZED_VALUE_LENGTH,
     MAX_TRACE_CONTAINER_ITEMS,
     sanitize_value,
+    truncate_text,
 )
 
 
@@ -91,3 +92,30 @@ def test_object_keys_are_deterministic():
 
     assert sanitize_value({Opaque(): 1}) == {"<Opaque>": 1}
     assert sanitize_value({WithId(): 1}) == {"WithId:abc": 1}
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [
+        (-1, ""),
+        (0, ""),
+        (1, "h"),
+        (2, "he"),
+        (3, "..."),
+        (4, "h..."),
+        (11, "hello world"),
+        (20, "hello world"),
+    ],
+)
+def test_truncate_text_respects_small_limits(limit, expected):
+    assert truncate_text("hello world", limit) == expected
+
+
+def test_truncate_text_never_exceeds_the_limit():
+    for limit in range(-2, 20):
+        assert len(truncate_text("hello world", limit)) <= max(limit, 0)
+
+
+def test_truncate_text_keeps_short_values_unchanged():
+    assert truncate_text("hi", 2) == "hi"
+    assert truncate_text("", 0) == ""

@@ -12,8 +12,14 @@ MAX_TRACE_CONTAINER_ITEMS = 20
 
 def truncate_text(value: str, limit: int) -> str:
     """Bound stored trace strings so unusually large params/returns do not create oversized trace payloads."""
+    if limit <= 0:
+        return ""
     if len(value) <= limit:
         return value
+    if limit < 3:
+        # No room for the "..." marker; hard-truncate so the result
+        # never exceeds the limit (a negative slice would not).
+        return value[:limit]
     return value[: limit - 3] + "..."
 
 
