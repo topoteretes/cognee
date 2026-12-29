@@ -1,5 +1,6 @@
 import asyncio
 import os
+from contextlib import nullcontext
 
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.llm.tokenizer.TikToken import TikTokenTokenizer
@@ -8,6 +9,10 @@ from cognee.shared.logging_utils import get_logger
 logger = get_logger()
 
 CONNECTION_TEST_TIMEOUT_SECONDS = 30
+# A local server loads the model on the first request, and Ollama cancels a load
+# whose client gave up. So the LLM test waits as long as Ollama lets a load stall
+# (OLLAMA_LOAD_TIMEOUT, 5 minutes by default).
+LOCAL_CONNECTION_TEST_TIMEOUT_SECONDS = 300
 
 
 async def get_max_chunk_tokens() -> int:
@@ -190,27 +195,43 @@ def get_llm_tokenizer() -> TikTokenTokenizer:
 async def test_llm_connection() -> None:
     """
     Test connectivity to the LLM endpoint using a simple completion call.
+
+    A local server (``is_local_llm``) gets ``LOCAL_CONNECTION_TEST_TIMEOUT_SECONDS``
+    and a single attempt: it may load the model before it answers, and what it
+    reports at once (not running, model not pulled) is raised as it is. Retried,
+    that failure would only surface once the retry floor has passed.
     """
     from litellm.exceptions import AuthenticationError
+
+    # NOTE: Import must be done in function to avoid circular import issue
+    from cognee.infrastructure.llm.config import get_llm_context_config, is_local_llm
 
     # Imported here: this module loads during cognee's startup, before the
     # context variables caller_scope depends on can be imported.
     from cognee.infrastructure.llm.pipeline_stage import caller_scope
+    from cognee.infrastructure.llm.retry_config import single_attempt
+
+    llm_config = get_llm_context_config()
+    local = is_local_llm(llm_config.llm_provider, llm_config.llm_model)
+    timeout = LOCAL_CONNECTION_TEST_TIMEOUT_SECONDS if local else CONNECTION_TEST_TIMEOUT_SECONDS
+    attempts = single_attempt() if local else nullcontext()
 
     try:
         logger.info("Testing connection to LLM endpoint...")
-        with caller_scope("test_llm_connection"):
+        if local:
+            logger.info(f"Local LLM server: waiting up to {timeout}s for it to load the model.")
+        with caller_scope("test_llm_connection"), attempts:
             await asyncio.wait_for(
                 LLMGateway.acreate_structured_output(
                     text_input="test",
                     system_prompt='Respond to me with the following string: "test"',
                     response_model=str,
                 ),
-                timeout=CONNECTION_TEST_TIMEOUT_SECONDS,
+                timeout=timeout,
             )
     except asyncio.TimeoutError:
         msg = (
-            f"LLM connection test timed out after {CONNECTION_TEST_TIMEOUT_SECONDS}s. "
+            f"LLM connection test timed out after {timeout}s. "
             "Check that your LLM endpoint is reachable and responding. "
             "Set COGNEE_SKIP_CONNECTION_TEST=true to bypass this check."
         )
