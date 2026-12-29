@@ -1,3 +1,6 @@
+import asyncio
+import math
+import os
 from typing import Any
 from uuid import UUID
 
@@ -42,6 +45,31 @@ from cognee.shared.session_id import normalize_session_id
 logger = get_logger()
 
 
+def _resolve_search_timeout(timeout: float | None) -> float | None:
+    """Resolve and validate the search timeout from the argument or environment."""
+    raw = timeout if timeout is not None else os.getenv("COGNEE_SEARCH_TIMEOUT_SECONDS")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, bool):
+        raise CogneeValidationError(
+            message="timeout must be a positive number of seconds.",
+            name="InvalidSearchTimeout",
+        )
+    try:
+        resolved = float(raw)
+    except (TypeError, ValueError) as error:
+        raise CogneeValidationError(
+            message="timeout must be a positive number of seconds.",
+            name="InvalidSearchTimeout",
+        ) from error
+    if not math.isfinite(resolved) or resolved <= 0:
+        raise CogneeValidationError(
+            message="timeout must be a positive number of seconds.",
+            name="InvalidSearchTimeout",
+        )
+    return resolved
+
+
 async def search(
     query_text: str,
     query_type: SearchType = SearchType.HYBRID_COMPLETION,
@@ -74,6 +102,7 @@ async def search(
     embedding_config: EmbeddingConfig | None = None,
     code_query: dict[str, Any] | None = None,
     max_routed_datasets: int | None = None,
+    timeout: float | None = None,
 ) -> list[SearchResult]:
     """
     Query the memory built by ``cognee.add()`` and ``cognee.cognify()``, in any retrieval mode.
@@ -307,6 +336,10 @@ async def search(
             to, for this call only (positive integer); ``None`` (the default) uses
             ``DATASET_ROUTING_TOP_K`` (default 3). Where routing does not run anyway
             (CODE, backend access control off, a single readable dataset) it has no effect.
+        timeout: Maximum time in seconds to wait for the search to complete (positive
+            number). When ``None`` (the default), falls back to the
+            ``COGNEE_SEARCH_TIMEOUT_SECONDS`` environment variable if set, or waits
+            without a timeout.
 
     Returns:
         list: With backend access control on (the default), one dict per searched dataset
@@ -334,6 +367,7 @@ async def search(
         PermissionDeniedError: A requested dataset the user cannot read.
         NoDataError: No searched dataset has searchable memory.
         QueryValidationError: A ``node_name`` scope the chosen type cannot apply.
+        TimeoutError: The search did not finish within ``timeout`` seconds.
 
     Performance & Optimization:
         - CHUNKS, CHUNKS_LEXICAL, SUMMARIES and CODE make no LLM call; answering types add
@@ -371,6 +405,7 @@ async def search(
         )
     # Before the remote branch, so a call is refused the same way locally and under serve().
     validate_max_routed_datasets(max_routed_datasets, dataset_ids if dataset_ids else datasets)
+    effective_timeout = _resolve_search_timeout(timeout)
     if code_query is not None and query_type is not SearchType.CODE:
         raise CogneeValidationError(
             message="code_query requires query_type=SearchType.CODE.",
@@ -401,7 +436,7 @@ async def search(
                 ),
                 name="RemoteSearchResponseModelUnsupported",
             )
-        return await client.search(
+        remote_coro = client.search(
             query_text,
             search_type=query_type,
             datasets=datasets,
@@ -418,6 +453,9 @@ async def search(
             retriever_specific_config=retriever_specific_config,
             **{key: value for key, value in agentic_overrides.items() if value is not None},
         )
+        if effective_timeout is not None:
+            return await asyncio.wait_for(remote_coro, timeout=effective_timeout)
+        return await remote_coro
 
     async with record_operation("search") as operation_context:
         with new_span("memory.retrieve") as span:
@@ -516,7 +554,7 @@ async def search(
                 retriever_specific_config = dict(retriever_specific_config or {})
                 retriever_specific_config.update(code_query)
 
-            filtered_search_results = await search_function(
+            search_coro = search_function(
                 query_text=query_text,
                 query_type=query_type,
                 dataset_ids=dataset_ids if dataset_ids else datasets,
@@ -541,6 +579,12 @@ async def search(
                 embedding_config=embedding_config,
                 max_routed_datasets=max_routed_datasets,
             )
+            if effective_timeout is not None:
+                filtered_search_results = await asyncio.wait_for(
+                    search_coro, timeout=effective_timeout
+                )
+            else:
+                filtered_search_results = await search_coro
 
             n = len(filtered_search_results) if filtered_search_results else 0
             span.set_attribute(COGNEE_RESULT_COUNT, n)

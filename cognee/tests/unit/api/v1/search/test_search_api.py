@@ -230,3 +230,117 @@ async def test_api_search_remote_client_forwards_max_routed_datasets(monkeypatch
     await api_search_mod.search(query_text="q", query_type=SearchType.CHUNKS, max_routed_datasets=2)
 
     assert captured["max_routed_datasets"] == 2
+
+
+@pytest.mark.asyncio
+async def test_api_search_timeout_raises_when_exceeded(monkeypatch, api_search_mod):
+    import asyncio
+
+    async def dummy_set_session_user_context_variable(_user):
+        return None
+
+    async def slow_search_function(**_kwargs):
+        await asyncio.sleep(1.0)
+        return ["late"]
+
+    monkeypatch.setattr(
+        api_search_mod,
+        "set_session_user_context_variable",
+        dummy_set_session_user_context_variable,
+    )
+    monkeypatch.setattr(api_search_mod, "search_function", slow_search_function)
+
+    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+        await api_search_mod.search(
+            query_text="q",
+            query_type=SearchType.CHUNKS,
+            user=_make_user(),
+            timeout=0.02,
+        )
+
+
+@pytest.mark.asyncio
+async def test_api_search_timeout_from_env_var(monkeypatch, api_search_mod):
+    import asyncio
+
+    monkeypatch.setenv("COGNEE_SEARCH_TIMEOUT_SECONDS", "0.02")
+
+    async def dummy_set_session_user_context_variable(_user):
+        return None
+
+    async def slow_search_function(**_kwargs):
+        await asyncio.sleep(1.0)
+        return ["late"]
+
+    monkeypatch.setattr(
+        api_search_mod,
+        "set_session_user_context_variable",
+        dummy_set_session_user_context_variable,
+    )
+    monkeypatch.setattr(api_search_mod, "search_function", slow_search_function)
+
+    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+        await api_search_mod.search(
+            query_text="q",
+            query_type=SearchType.CHUNKS,
+            user=_make_user(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_api_search_timeout_succeeds_within_bound(monkeypatch, api_search_mod):
+    async def dummy_set_session_user_context_variable(_user):
+        return None
+
+    async def fast_search_function(**_kwargs):
+        return ["ok"]
+
+    monkeypatch.setattr(
+        api_search_mod,
+        "set_session_user_context_variable",
+        dummy_set_session_user_context_variable,
+    )
+    monkeypatch.setattr(api_search_mod, "search_function", fast_search_function)
+
+    out = await api_search_mod.search(
+        query_text="q",
+        query_type=SearchType.CHUNKS,
+        user=_make_user(),
+        timeout=2.0,
+    )
+
+    assert out == ["ok"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_timeout", [0, -1, True, "not-a-number", float("nan"), float("inf")])
+async def test_api_search_rejects_invalid_timeout(monkeypatch, api_search_mod, bad_timeout):
+    _refuse_remote(monkeypatch)
+
+    with pytest.raises(CogneeValidationError, match="positive number"):
+        await api_search_mod.search(
+            query_text="q",
+            query_type=SearchType.CHUNKS,
+            timeout=bad_timeout,
+        )
+
+
+@pytest.mark.asyncio
+async def test_api_search_remote_client_respects_timeout(monkeypatch, api_search_mod):
+    import asyncio
+    import importlib
+
+    class SlowRemote:
+        async def search(self, _query_text, **_kwargs):
+            await asyncio.sleep(1.0)
+            return []
+
+    state_mod = importlib.import_module("cognee.api.v1.serve.state")
+    monkeypatch.setattr(state_mod, "get_remote_client", lambda: SlowRemote())
+
+    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+        await api_search_mod.search(
+            query_text="q",
+            query_type=SearchType.CHUNKS,
+            timeout=0.02,
+        )
