@@ -54,13 +54,11 @@ def score_rows_against_queries(
     if not rows or not query_vectors:
         return scores
     row_ids = [parse_id(str(row_id)) for row_id, _ in rows]
-    # np.array copies: the inputs may be read-only arrays, and scoring must never
-    # write into the caller's data.
-    queries, valid_queries = _normalized(
-        np.array(query_vectors, dtype=np.float32, copy=True)
-    )
+    # _normalized copies through astype and never writes into its input, so the
+    # caller's arrays -- read-only ones included -- are safe as they are.
+    queries, valid_queries = _normalized(np.asarray(query_vectors, dtype=np.float32))
     vectors, valid_vectors = _normalized(
-        np.array([vector for _, vector in rows], dtype=np.float32, copy=True)
+        np.asarray([vector for _, vector in rows], dtype=np.float32)
     )
     distances = 1.0 - queries @ vectors.T  # (queries, rows)
     distances[~valid_queries] = MAX_DISTANCE
