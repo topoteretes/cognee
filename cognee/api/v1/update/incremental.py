@@ -86,13 +86,13 @@ from cognee.modules.data.methods import (
     get_data,
     is_data_processed,
     mark_data_processed,
-    merged_external_metadata,
     publish_updated_data,
 )
 from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.data.methods.remove_unreferenced_files import remove_unreferenced_files
 from cognee.modules.data.models import Data
 from cognee.modules.data.processing.document_types.Document import Document
+from cognee.modules.engine.models.node_set import parse_node_set_names, validate_node_set_names
 from cognee.modules.engine.utils.temporal_hints import document_temporal_hints
 from cognee.modules.graph.methods.delete_chunks_incremental import (
     delete_chunks_incremental,
@@ -125,6 +125,7 @@ from cognee.tasks.documents.classify_documents import document_class_for, update
 from cognee.tasks.graph.extract_graph_and_summarize import extract_graph_and_summarize
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.data_item_to_text_file import data_item_to_text_file
+from cognee.tasks.ingestion.ingest_data import union_node_sets
 from cognee.tasks.ingestion.save_data_item_to_storage import save_data_item_to_storage
 from cognee.tasks.provenance.record_provenance import record_data_item_content
 from cognee.tasks.storage.add_data_points import add_data_points
@@ -349,11 +350,55 @@ def _require_stored_chunks_tile(stored_chunks: list[dict], old_text: str) -> Non
         )
 
 
-def _build_document(
-    data: Data,
-    staged: Optional["StagedContent"] = None,
-    node_set: list[str] | None = None,
-) -> Document:
+def _require_node_set_unchanged(old_data: Data, data, node_set: list[str] | None) -> None:
+    """Refuse an update that asks for a node set other than the one stored.
+
+    This path replaces chunks and never touches document metadata, so it runs
+    only when the membership stays as it is: no node set requested, or the
+    stored one requested again. Node sets are compared as sets, so order and
+    repeats do not count, and by their exact names: another spelling is another
+    node set in the graph and for retrieval filters. The requested node set is
+    resolved as on a re-add: the call's and a ``DataItem``'s own together, and
+    an explicit empty list is a request to clear.
+
+    The stored names are the ones in the row's ``external_metadata``, which the
+    fresh chunks are tagged from. A row whose ``node_set`` column names another
+    membership is refused too: the full rebuild writes both from the request.
+
+    The refusal does not name the stored node sets: it reaches the response and
+    the log of a caller who may hold write access without read access.
+
+    Raises:
+        InvalidNodeSetError: If a requested node set is not a list of names.
+        IncrementalUpdateNotPossible: If the membership would change.
+    """
+    item_node_set = data.node_set if isinstance(data, DataItem) else None
+    validate_node_set_names(node_set)
+    validate_node_set_names(item_node_set)
+    if node_set is None and item_node_set is None:
+        return
+    requested = union_node_sets(node_set, item_node_set) or []
+
+    metadata = old_data.external_metadata if isinstance(old_data.external_metadata, dict) else {}
+    stored = metadata.get("node_set") or []
+    stored_is_names = isinstance(stored, list) and all(isinstance(name, str) for name in stored)
+    if not stored_is_names or set(parse_node_set_names(stored)) != set(
+        parse_node_set_names(old_data.node_set)
+    ):
+        raise IncrementalUpdateNotPossible(
+            "the document's node set column and its external_metadata name different "
+            "node sets; the full rebuild writes both from the request",
+            RefusalReason.UNSUPPORTED_METADATA,
+        )
+    if set(requested) != set(stored):
+        raise IncrementalUpdateNotPossible(
+            "the update changes the document's node set; chunk-level update does not "
+            "reconcile node set membership",
+            RefusalReason.UNSUPPORTED_METADATA,
+        )
+
+
+def _build_document(data: Data, staged: Optional["StagedContent"] = None) -> Document:
     """Mirror classify_documents' Document construction for this data row.
 
     The class comes from ``document_class_for`` — the same dispatch
@@ -375,7 +420,7 @@ def _build_document(
         name=name,
         mime_type=staged.mime_type if staged else data.mime_type,
         source_mime_type=staged.original_mime_type if staged else data.original_mime_type,
-        external_metadata=json.dumps(merged_external_metadata(data, node_set), indent=4),
+        external_metadata=json.dumps(data.external_metadata or {}, indent=4),
         importance_weight=data.importance_weight if data.importance_weight is not None else 0.5,
     )
     update_node_set(document)  # NodeSet tagging parity with classify_documents
@@ -715,6 +760,8 @@ async def incremental_update(
     mismatch is refused rather than discovered as a tiling failure.
     ``extractor`` is the resolved cognify extractor (``resolve_extractor``)
     that fills the extract-and-summarize step for the fresh chunks.
+    ``node_set`` is only compared with the document's stored node set: a
+    different one is refused, and the fresh chunks carry the stored one.
     """
     graph_engine = await get_graph_engine()
     if not getattr(graph_engine, "supports_incremental_chunk_updates", False):
@@ -895,7 +942,6 @@ async def _run_incremental_update(
                         data_id,
                         dataset,
                         user,
-                        node_set,
                         graph_model,
                         custom_prompt,
                         pipeline_run.pipeline_run_id,
@@ -991,6 +1037,9 @@ async def _stage_and_plan(
         raise IncrementalUpdateNotPossible(
             "data row disappeared before the update ran", RefusalReason.NO_BASELINE
         )
+    # Compared with the row read inside the lock, so a concurrent update that
+    # changed the node set cannot slip a stale comparison through.
+    _require_node_set_unchanged(old_data, data, node_set)
 
     old_text = await _read_processed_text(old_data.raw_data_location)
     stored_chunks = await _get_stored_chunks(data_id)
@@ -1013,7 +1062,7 @@ async def _stage_and_plan(
                 RefusalReason.UNSUPPORTED_METADATA,
             )
 
-        document = _build_document(old_data, staged, node_set)
+        document = _build_document(old_data, staged)
         # The chunker cognify cut this document with: a per-type rule can pick
         # another one than the call's. Compared, planned and extracted with it below.
         chunker = chunker_for_document(document, chunker)
@@ -1193,7 +1242,6 @@ async def _write_and_publish(
     data_id: UUID,
     dataset,
     user: User,
-    node_set: list[str] | None,
     graph_model: type[BaseModel],
     custom_prompt: str | None,
     pipeline_run_id: UUID,
@@ -1316,7 +1364,7 @@ async def _write_and_publish(
         for chunk_id in plan.reused
         if chunk_id not in redated
     )
-    await publish_updated_data(data_id, dataset_id, staged, surviving_tokens + new_tokens, node_set)
+    await publish_updated_data(data_id, dataset_id, staged, surviving_tokens + new_tokens)
 
     added_chunks = len(to_extract) + len(reused_chunks)
     kept_count = len(stored_chunks) - len(replaced)

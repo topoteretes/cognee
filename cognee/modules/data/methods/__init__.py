@@ -25,7 +25,6 @@ from .publish_updated_data import (
     StagedContent,
     is_data_processed,
     mark_data_processed,
-    merged_external_metadata,
     publish_updated_data,
     reset_data_pipeline_status,
 )
