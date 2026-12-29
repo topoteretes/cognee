@@ -321,6 +321,15 @@ def _report_revision_failures(result, failures: dict[UUID, list[Exception]]) -> 
             )
 
 
+async def _after_items_ran() -> None:
+    """The cognify run's step after its items: the tree document sources describe, then the
+    values of DLT table sources that no row holds any more. Both read what the run wrote."""
+    from cognee.tasks.ingestion.dlt_unheld_values import remove_unheld_dlt_values
+
+    await reconcile_document_structure()
+    await remove_unheld_dlt_values()
+
+
 def _pending_items_are_code_only(items, dataset_id, incremental_loading) -> bool:
     """Classify exactly the rows selected under the dataset lock, without another read."""
     from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
@@ -1353,7 +1362,7 @@ async def cognify(
                 extras=run_extras,
                 # Reconcile the structure document sources describe, also when an
                 # item failed: one bad page must not freeze the tree of the rest.
-                after_items_ran=reconcile_document_structure,
+                after_items_ran=_after_items_ran,
                 # Fold the vector fragments this run wrote, once per dataset,
                 # after the run is recorded complete; bounded per run, so a
                 # bloated store drains over several cognify runs.
