@@ -11,6 +11,7 @@ import importlib
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -49,6 +50,30 @@ def test_recall_rejects_body_without_query(monkeypatch):
 
     assert response.status_code == 422, response.text
     assert calls == [], "retrieval ran for a request that omitted query"
+
+
+@pytest.mark.parametrize("query", ["", " ", "\t\n\r", "\u00a0\u2003"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_recall_rejects_blank_query_before_retrieval(monkeypatch, query, stream):
+    calls = _spy(monkeypatch, "cognee.api.v1.recall", "recall")
+    client = _client(recall_router_module, "get_recall_router", "/api/v1/recall")
+
+    response = client.post("/api/v1/recall", json={"query": query, "stream": stream})
+
+    assert response.status_code == 400, response.text
+    assert response.json() == {"error": "Query must contain non-whitespace text."}
+    assert calls == [], "retrieval ran for a blank query"
+
+
+def test_recall_preserves_nonblank_query_whitespace(monkeypatch):
+    calls = _spy(monkeypatch, "cognee.api.v1.recall", "recall")
+    client = _client(recall_router_module, "get_recall_router", "/api/v1/recall")
+    query = "  explain this code:\n    return value\n"
+
+    response = client.post("/api/v1/recall", json={"query": query})
+
+    assert response.status_code == 200, response.text
+    assert calls[0]["query_text"] == query
 
 
 def test_search_rejects_body_without_query(monkeypatch):
