@@ -17,6 +17,10 @@ from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.data.models import Data
 from cognee.modules.users.methods import get_default_user
+from cognee.tests.integration.tasks.connectors.waiting_revisions import (
+    waiting_by_external_id,
+    waiting_revisions,
+)
 from fake_asana import FakeAsana, serve_over_http
 
 from cognee_connector_asana import asana_source
@@ -116,12 +120,10 @@ async def test_an_edit_replaces_only_that_tasks_document(clean_environment):
     await _sync(fake)
     after = await _ids()
 
-    assert set(after) == set(before)
-    assert after["task:2"] != before["task:2"]
-    assert {k: v for k, v in after.items() if k != "task:2"} == {
-        k: v for k, v in before.items() if k != "task:2"
-    }
-    assert "Rewritten." in _stored_text((await _documents())["task:2"])
+    assert after == before
+    waiting = await waiting_by_external_id(DATASET)
+    assert set(waiting) == {"task:2"}
+    assert "Rewritten." in waiting["task:2"].data
 
 
 @pytest.mark.asyncio
@@ -139,8 +141,10 @@ async def test_a_comment_edit_replaces_the_document_although_modified_at_did_not
     after = await _ids()
 
     assert fake.tasks["1"]["modified_at"] == stamp
-    assert after["task:1"] != before["task:1"] and after["task:2"] == before["task:2"]
-    assert "- Grace: edited" in _stored_text((await _documents())["task:1"])
+    assert after == before
+    waiting = await waiting_by_external_id(DATASET)
+    assert set(waiting) == {"task:1"}
+    assert "- Grace: edited" in waiting["task:1"].data
 
 
 @pytest.mark.asyncio
@@ -166,10 +170,11 @@ async def test_a_task_that_cannot_be_read_keeps_its_document_until_it_leaves(cle
         stopped = await _sync(fake)
         assert stopped.cognee_sync_stats["failed"] == 1
         assert await _ids() == before, "the old document stays, untouched"
+        assert await waiting_revisions(DATASET) == {}
 
     fake.heal()
     await _sync(fake)
-    assert "Rewritten." in _stored_text((await _documents())["task:2"])
+    assert "Rewritten." in (await waiting_by_external_id(DATASET))["task:2"].data
 
     fake.edit_task("2")
     fake.fail("/tasks/2", 404)
@@ -230,8 +235,8 @@ async def test_deselecting_a_project_rewrites_the_shared_task_and_forgets_the_re
     after = await _ids()
 
     assert set(after) == {"project:P1", "task:1"}
-    assert after["task:1"] != before["task:1"]
-    assert "Blog" not in _stored_text((await _documents())["task:1"])
+    assert after["task:1"] == before["task:1"]
+    assert "Blog" not in (await waiting_by_external_id(DATASET))["task:1"].data
 
 
 @pytest.mark.asyncio
@@ -258,13 +263,12 @@ async def test_a_task_in_two_projects_stores_both_node_sets_and_deselecting_one_
     await _sync(fake, project_gids=["P1"])
     only_p1 = await _documents()
 
-    assert {key: _node_set(doc) for key, doc in only_p1.items()} == {
-        "project:P1": ["asana:P1"],
-        "task:1": ["asana:P1"],
-        "task:2": ["asana:P1"],
-    }
-    assert only_p1["task:1"].id != both["task:1"].id
-    assert only_p1["task:2"].id == both["task:2"].id
+    # The shared task keeps its document, which waits for the revision in one project only.
+    assert set(only_p1) == {"project:P1", "task:1", "task:2"}
+    assert {key: doc.id for key, doc in only_p1.items()} == {key: both[key].id for key in only_p1}
+    waiting = await waiting_by_external_id(DATASET)
+    assert {key: item.node_set for key, item in waiting.items()} == {"task:1": ["asana:P1"]}
+    assert _node_set(only_p1["task:2"]) == ["asana:P1"]
 
 
 @pytest.mark.asyncio
@@ -295,11 +299,10 @@ async def test_two_asana_connections_in_one_dataset_stay_apart(clean_environment
         for d in rows
         if d.system_metadata["table_name"] == "asana_a"
     }
-    assert a_after["task:2"].id != a_before["task:2"]
-    assert "Only in A." in _stored_text(a_after["task:2"])
-    assert {k: d.id for k, d in a_after.items() if k != "task:2"} == {
-        k: v for k, v in a_before.items() if k != "task:2"
-    }
+    assert {k: d.id for k, d in a_after.items()} == a_before
+    waiting = await waiting_revisions(DATASET)
+    assert set(waiting) == {a_before["task:2"]}
+    assert "Only in A." in waiting[a_before["task:2"]].data
 
     team_b.delete_task("2")
     await _sync(team_b, "asana_b")

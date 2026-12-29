@@ -94,6 +94,7 @@ async def run_pipeline(
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
     before_run: Callable[[list, Dataset], Awaitable[None]] | None = None,
+    before_selection: Callable[[Dataset, User], Awaitable[None]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
     reserved_run: ReservedPipelineRun | None = None,
 ):
@@ -122,7 +123,8 @@ async def run_pipeline(
     ``data=None`` runs the whole dataset; ``data=[]`` selects nothing: no task runs, but
     the run is still recorded and its hooks fire.
     ``before_run`` is awaited with each dataset's selected rows and the dataset, under
-    that dataset's lock, before its tasks run.
+    that dataset's lock, before its tasks run. ``before_selection`` is awaited with each
+    dataset and the user under that lock too, before the dataset's rows are read.
 
     Whether the run needs the LLM drives the first-use LLM connection probe
     (skipped-but-never-marked-done when not needed; embeddings are always
@@ -184,6 +186,7 @@ async def run_pipeline(
             after_run_completed=after_run_completed,
             after_items_ran=after_items_ran,
             before_run=before_run,
+            before_selection=before_selection,
             data_item_executor=data_item_executor,
             reserved_run=reserved_run,
         )
@@ -223,6 +226,7 @@ async def run_pipeline_per_dataset(
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
     before_run: Callable[[list, Dataset], Awaitable[None]] | None = None,
+    before_selection: Callable[[Dataset, User], Awaitable[None]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
     reserved_run: ReservedPipelineRun | None = None,
 ):
@@ -241,6 +245,9 @@ async def run_pipeline_per_dataset(
     ``get_selected_dataset_data``). With ``data`` None the run covers pending rows when
     incremental loading or caching is enabled, otherwise every row; an empty list runs
     over none (an add whose sources had nothing new).
+    ``before_selection`` is awaited with the dataset and the user under the lock, before
+    the rows are read: what it changes on them (a completion stamp it clears) is what
+    the run selects.
     The remaining arguments pass through to ``run_tasks``.
     Callers normally use ``run_pipeline``, which authorizes the user and datasets first.
     """
@@ -248,6 +255,9 @@ async def run_pipeline_per_dataset(
     # The actual work of a single run, factored out so it can run either under
     # the per-dataset lock (normal case) or directly (re-entrant case below).
     async def _run_body():
+        if before_selection is not None:
+            await before_selection(dataset, user)
+
         # Read under the dataset lock, so the run sees each selected row as it is now.
         body_data = (
             await get_selected_dataset_data(dataset.id, data)

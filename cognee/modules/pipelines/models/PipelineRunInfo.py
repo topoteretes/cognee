@@ -50,6 +50,11 @@ class PipelineRunInfo(BaseModel):
     # (``cognee/tasks/ingestion/dlt_utils.py``). Any value but ``"completed"`` means data
     # removed upstream is still in the dataset. Left out of the serialized run when unset.
     dlt_cleanup: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Set by ``cognify()`` when it does not raise: documents edited in their dlt source
+    # whose new revision could not be built. They keep the revision before and the next
+    # cognify tries again. The count and the first error's class and scrubbed message.
+    # Left out of the serialized run when unset.
+    pending_revision_error: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     model_config = {
         "arbitrary_types_allowed": True,

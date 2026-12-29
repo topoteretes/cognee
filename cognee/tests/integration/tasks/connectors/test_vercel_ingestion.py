@@ -21,6 +21,7 @@ from cognee.modules.data.models import Data
 from cognee.modules.users.methods import get_default_user
 from cognee.tasks.ingestion.connectors import vercel as vercel_module
 from cognee.tasks.ingestion.connectors import vercel_source
+from cognee.tests.integration.tasks.connectors.waiting_revisions import waiting_by_external_id
 from cognee.tests.unit.tasks.connectors.fake_vercel import (
     CANARIES,
     CANARY_EMAIL,
@@ -159,11 +160,10 @@ async def test_a_state_change_replaces_only_that_document_and_a_rename_only_the_
     await _sync(fake)
     after = await _ids()
 
-    assert set(after) == set(before)
-    assert after["deployment:dpl_fail"] == before["deployment:dpl_fail"]
-    assert after["deployment:dpl_ready"] != before["deployment:dpl_ready"]
-    assert after["project:prj_web"] != before["project:prj_web"]
-    assert "State: READY" in _stored_text((await _documents())["deployment:dpl_ready"])
+    assert after == before
+    waiting = await waiting_by_external_id(DATASET)
+    assert set(waiting) == {"deployment:dpl_ready", "project:prj_web"}
+    assert "State: READY" in waiting["deployment:dpl_ready"].data
 
 
 @pytest.mark.asyncio
@@ -203,8 +203,8 @@ async def test_a_live_deployment_the_listing_missed_keeps_its_document_and_the_r
 
     after = await _ids()
     assert source.cognee_sync_stats["failed"] == 0
-    assert after["deployment:dpl_ready"] == before["deployment:dpl_ready"]
-    assert after["deployment:dpl_fail"] != before["deployment:dpl_fail"]
+    assert after == before
+    assert set(await waiting_by_external_id(DATASET)) == {"deployment:dpl_fail"}
 
 
 @pytest.mark.asyncio
@@ -245,10 +245,12 @@ async def test_a_run_that_cannot_confirm_a_deletion_forgets_nothing(clean_enviro
 
     assert "deployment:dpl_ready" in after
     assert source.cognee_sync_stats["deleted"] == 0
+    assert after == before
+    waiting = set(await waiting_by_external_id(DATASET))
     if trouble in ("rate_limit", "auth_after_rows"):
-        assert after["deployment:dpl_fail"] != before["deployment:dpl_fail"], "rows are kept"
+        assert waiting == {"deployment:dpl_fail"}, "rows are kept"
     else:
-        assert after == before, "nothing was read, nothing was written"
+        assert waiting == set(), "nothing was read, nothing was written"
 
 
 @pytest.mark.asyncio

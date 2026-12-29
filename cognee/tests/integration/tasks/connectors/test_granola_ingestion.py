@@ -19,6 +19,7 @@ from cognee.modules.users.methods import get_default_user
 from cognee.tasks.ingestion.connectors import granola as granola_module
 from cognee.tasks.ingestion.connectors import granola_source
 from cognee.tasks.ingestion.connectors.granola import GranolaError
+from cognee.tests.integration.tasks.connectors.waiting_revisions import waiting_revisions
 from cognee.tests.unit.tasks.connectors.fake_granola import FakeGranola, note_id
 
 DATASET = "granola_integration_test"
@@ -111,9 +112,10 @@ async def test_a_quiet_sync_and_an_edit_replace_only_what_changed(clean_environm
     await _sync(fake)
     after = await _documents()
 
-    assert after[note_id(1)].id == before[note_id(1)]
-    assert after[note_id(2)].id != before[note_id(2)]
-    assert "Revised: ship Friday" in _text(after[note_id(2)])
+    assert {key: doc.id for key, doc in after.items()} == before
+    waiting = await waiting_revisions(DATASET)
+    assert set(waiting) == {before[note_id(2)]}
+    assert "Revised: ship Friday" in waiting[before[note_id(2)]].data
 
 
 @pytest.mark.asyncio

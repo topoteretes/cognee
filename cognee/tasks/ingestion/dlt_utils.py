@@ -54,7 +54,8 @@ def pipeline_name_for_scope(scope: str, dataset_id) -> str:
 # Version 1 scopes cleanup by staging table and handles a confirmed empty table.
 # Version 2 reads the per-row node_set column (NODE_SET_COLUMN).
 # Version 3 reads the per-row structure column (STRUCTURE_COLUMN).
-DOCUMENT_SYNC_VERSION = 3
+# Version 4 keeps a document's id when its row changes.
+DOCUMENT_SYNC_VERSION = 4
 
 # A document-mode row may carry its own node sets in this column, as a JSON
 # list of names (see resolve_dlt_sources._row_node_set). Every name is

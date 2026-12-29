@@ -98,6 +98,7 @@ async def sync(tmp_path, monkeypatch):
             setattr(source, DOCUMENT_SOURCE_ATTR, tag)
         forgotten.clear()
         sweeps.clear()
+        waiting = await _pending(engine)
         items, cleanup = await resolve.resolve_dlt_sources(
             [source for source, _ in sources],
             dataset_name="brain",
@@ -118,6 +119,8 @@ async def sync(tmp_path, monkeypatch):
             ),
             forgotten=set().union(*forgotten) if forgotten else set(),
             sweeps=list(sweeps),
+            # The stored documents this sync found edited: a revision now waits for them.
+            changed=set(await _pending(engine)) - set(waiting),
         )
 
     def resource(rows, name="docs", key="id"):
@@ -194,6 +197,17 @@ async def _commit(engine, items, dataset_id=DATASET):
         await session.commit()
 
 
+async def _pending(engine) -> dict:
+    """The revision that waits for each stored document that has one, by document id."""
+    async with engine.get_async_session() as session:
+        rows = (await session.execute(select(Data.id, Data.system_metadata))).all()
+    return {
+        data_id: meta[resolve.PENDING_REVISION_KEY]
+        for data_id, meta in rows
+        if meta.get(resolve.PENDING_REVISION_KEY)
+    }
+
+
 async def _forget(engine, ids):
     async with engine.get_async_session() as session:
         await session.execute(delete(Data).where(Data.id.in_(list(ids))))
@@ -226,12 +240,14 @@ async def test_a_sync_resolves_only_what_the_dataset_may_not_hold(sync):
     # a re-sent unchanged, b edited, c deleted, f new; d and e not sent.
     changed = await sync([_row("a"), _row("b", "v2"), {"id": "c", "_deleted": True}, _row("f")])
 
-    assert changed.ids == ["a", "b", "f"]
-    # The edited row's previous version and the deleted row are forgotten; nothing else.
-    assert changed.forgotten == {before["b"], before["c"]}
+    # The edited row is not added: its document keeps its id and waits for the revision.
+    assert changed.ids == ["a", "f"]
+    assert changed.changed == {before["b"]}
+    # The deleted row is forgotten; nothing else.
+    assert changed.forgotten == {before["c"]}
     after = await sync.stored()
     assert sorted(after) == ["a", "b", "d", "e", "f"]
-    assert after["a"] == before["a"] and after["d"] == before["d"]
+    assert all(after[key] == before[key] for key in "abde")
 
 
 @pytest.mark.asyncio
@@ -275,9 +291,10 @@ async def test_a_load_is_read_whatever_its_order_against_committed_loads(sync, m
         AsyncMock(return_value={("docs", "9999999999.000000")}),
     )
 
+    stored = await sync.stored()
     edited = await sync([_row("a", "v2")])
 
-    assert edited.ids == ["a"]
+    assert edited.changed == {stored["a"]}
 
 
 @pytest.mark.asyncio
@@ -299,12 +316,13 @@ async def test_a_new_mapping_version_reads_every_staged_row_once(sync, monkeypat
 async def test_a_load_is_not_committed_while_its_document_is_missing(sync):
     """Two syncs resolve before either add commits, and the source reverts an edit between them.
 
-    Ids derive from content, so the reverted row has its stored id back and its add skips
-    it, then the first sync's sweep forgets that stored version. Recording the second
-    sync's load would leave the edit in the dataset with no sync ever reading the row again.
+    The first sync marks the document as waiting for the edit. The second one finds the
+    reverted row is what the document holds, so nothing waits for it any more: the document
+    ends up as the source has it.
     """
     await sync([_row("a")])
     original = (await sync.stored())["a"]
+    held = (await _metadata(sync.engine, "a"))[resolve.REVISION_KEY]
     edited = await sync([_row("a", "v2")], commit=False)
     reverted = await sync([_row("a")], commit=False)
     await sync.commit(edited.items)
@@ -312,10 +330,9 @@ async def test_a_load_is_not_committed_while_its_document_is_missing(sync):
     await edited.cleanup()
     await reverted.cleanup()
 
-    healed = await sync([])
-
-    assert healed.ids == ["a"]
     assert await sync.stored() == {"a": original}
+    assert (await _metadata(sync.engine, "a"))[resolve.REVISION_KEY] == held
+    assert await _pending(sync.engine) == {}
 
 
 @pytest.mark.asyncio
@@ -347,13 +364,25 @@ async def test_the_sweep_is_asked_for_exactly_the_stale_documents(sync):
     await sync([_row("a"), _row("b")])
     before = await sync.stored()
 
-    edited = await sync([_row("a", "v2")])
+    synced = await sync([_row("a", "v2"), {"id": "b", "_deleted": True}])
 
-    (sweep,) = edited.sweeps
-    assert sweep["candidates"] == {before["a"]}
-    assert sweep["fresh"] == {item.data_id for item in edited.items}
+    (sweep,) = synced.sweeps
+    assert sweep["candidates"] == {before["b"]}
+    assert sweep["fresh"] == {before["a"]}
     assert sweep["sources"] == ("notes",)
     assert sweep["document_scopes"] == {("notes", "docs")}
+    assert synced.changed == {before["a"]}
+
+
+@pytest.mark.asyncio
+async def test_an_edited_row_is_no_stale_document(sync):
+    """An edit keeps the document, so there is nothing for the sweep to forget."""
+    await sync([_row("a")])
+
+    edited = await sync([_row("a", "v2")])
+
+    assert edited.sweeps == []
+    assert edited.forgotten == set()
 
 
 @pytest.mark.asyncio
@@ -382,36 +411,40 @@ async def test_settling_checks_and_records_under_the_dataset_lock(sync, monkeypa
     )
     monkeypatch.setattr(resolve, "get_existing_data_ids", partial(logged, "check", exist))
 
-    await sync([_row("a", "v2")])
+    await sync([_row("a", "v2"), _row("b")])
+    events.clear()
+    await sync([_row("a", "v3"), {"id": "b", "_deleted": True}])
 
     assert events[events.index("lock") :] == ["lock", "sweep", "check", "record", "unlock"]
 
 
 @pytest.mark.asyncio
 async def test_two_sources_in_one_add_are_swept_and_recorded_together(sync):
-    """A stale document of the second source is forgotten, the first source's fresh ids are
-    kept for the whole sweep, and both sources' loads are recorded."""
+    """A stale document of each source is forgotten in one sweep, each source's fresh ids are
+    kept for the whole of it, and both sources' loads are recorded."""
 
-    def both(version):
-        """The two sources emitting their row at ``version``; None emits nothing."""
-        rows = lambda key: [] if version is None else [_row(key, version)]
+    def both(rows_of):
+        """The two sources, each emitting the rows ``rows_of`` gives its key."""
         return [
-            (sync.resource(rows("a"), name="docs"), "notes"),
-            (sync.resource(rows("w"), name="wikis"), "wiki"),
+            (sync.resource(rows_of("a"), name="docs"), "notes"),
+            (sync.resource(rows_of("w"), name="wikis"), "wiki"),
         ]
 
-    await sync.sources(both("v1"))
+    await sync.sources(both(lambda key: [_row(key), _row(f"{key}-gone")]))
     before = await sync.stored()
 
-    edited = await sync.sources(both("v2"))
+    synced = await sync.sources(
+        both(lambda key: [_row(key, "v2"), {"id": f"{key}-gone", "_deleted": True}])
+    )
 
-    (sweep,) = edited.sweeps
-    assert sweep["candidates"] == {before["a"], before["w"]}
-    assert sweep["fresh"] == {item.data_id for item in edited.items}
+    (sweep,) = synced.sweeps
+    assert sweep["candidates"] == {before["a-gone"], before["w-gone"]}
+    assert sweep["fresh"] == {before["a"], before["w"]}
     assert sweep["document_scopes"] == {("notes", "docs"), ("wiki", "wikis")}
     assert set(sweep["sources"]) == {"notes", "wiki"}
+    assert synced.changed == {before["a"], before["w"]}
     assert sorted(await sync.names()) == ["t-a", "t-w"]
-    assert (await sync.sources(both(None))).items == []
+    assert (await sync.sources(both(lambda key: []))).items == []
 
 
 @pytest.mark.asyncio
@@ -441,18 +474,26 @@ async def test_a_stale_document_that_survives_the_sweep_costs_one_key_not_the_ta
 ):
     """Without delete permission the sweep forgets nothing. Its loads are still recorded, so
     the next syncs read the key that has two documents, not every row of the table."""
-    await sync([_row(key) for key in "abc"])
-    await sync([_row("a", "v2")])
+    await sync.earlier_release([_row("a"), _row("a2")], key="id")
+    stored = await sync.stored()
+    # Two documents under one external id, as an edit left them before a document kept its id.
+    extra = SimpleNamespace(
+        data_id=uuid4(),
+        label="a again",
+        system_metadata={"source": "notes", "table_name": "docs", "external_id": "a"},
+    )
+    await _commit(sync.engine, [extra])
 
     async def no_permission(*_args, **_kwargs):
         return DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION
 
     monkeypatch.setattr(resolve, "_delete_dlt_orphans", no_permission)
-    await sync([_row("a", "v3")])
+    await sync([])
 
     again = await sync([])
 
     assert again.ids == ["a"]
+    assert stored["a2"] in (await sync.stored()).values()
 
 
 @pytest.mark.asyncio
@@ -488,7 +529,10 @@ async def test_documents_keep_the_ids_their_primary_key_gave_them(sync):
     assert await sync.stored() == before
     assert (await sync([], key="key")).ids == []
     edited = await sync([{**_row("a", "v2"), "key": "k-a"}], key="key")
-    assert edited.forgotten == {before["a"]}
+    assert edited.forgotten == set()
+    assert edited.changed == {before["a"]}
+    assert edited.items == []
+    assert await sync.stored() == before
 
 
 @pytest.mark.asyncio
@@ -526,13 +570,13 @@ async def test_a_load_read_for_one_table_is_still_read_for_the_others(sync):
         return source()
 
     await sync.source(two_tables([_row("k")], [_row("m")]))
-    # dlt loads both edits in one load, then the add fails.
-    await sync.source(two_tables([_row("k", "v2")], [_row("m", "v2")]), commit=False)
+    # dlt loads a new row of each table in one load, then the add fails.
+    await sync.source(two_tables([_row("k2")], [_row("m2")]), commit=False)
     await sync.source(two_tables([], []).with_resources("r2"))
 
     both = await sync.source(two_tables([], []))
 
-    assert both.ids == ["k"]
+    assert both.ids == ["k2"]
 
 
 @pytest.mark.asyncio
@@ -707,3 +751,120 @@ async def _store_rows(engine, dataset_id, count):
         )
         await session.commit()
     return ids
+
+
+async def _metadata(engine, key):
+    async with engine.get_async_session() as session:
+        rows = (await session.execute(select(Data.system_metadata))).scalars().all()
+    (meta,) = [meta for meta in rows if meta.get("external_id") == key]
+    return meta
+
+
+@pytest.mark.asyncio
+async def test_an_edit_keeps_the_document_and_leaves_the_new_revision_waiting(sync):
+    await sync([_row("a")])
+    before = await sync.stored()
+    held = await _metadata(sync.engine, "a")
+
+    edited = await sync([_row("a", "v2")])
+
+    stored = await _metadata(sync.engine, "a")
+    assert edited.items == []
+    assert await sync.stored() == before
+    assert stored[resolve.REVISION_KEY] == held[resolve.REVISION_KEY]
+    assert stored[resolve.PENDING_REVISION_KEY] not in (None, held[resolve.REVISION_KEY])
+    # The row waits in staging; no later sync has to read it again.
+    assert (await sync([])).ids == []
+
+
+@pytest.mark.asyncio
+async def test_an_edit_sent_again_before_it_is_built_changes_nothing(sync):
+    await sync([_row("a")])
+    await sync([_row("a", "v2")])
+    waiting = await _pending(sync.engine)
+
+    again = await sync([_row("a", "v2")])
+
+    assert again.items == []
+    assert again.changed == set()
+    assert await _pending(sync.engine) == waiting
+
+
+@pytest.mark.asyncio
+async def test_an_edit_undone_before_it_is_built_no_longer_waits(sync):
+    await sync([_row("a")])
+    held = (await _metadata(sync.engine, "a"))[resolve.REVISION_KEY]
+    await sync([_row("a", "v2")])
+
+    undone = await sync([_row("a")])
+
+    assert await _pending(sync.engine) == {}
+    assert (await _metadata(sync.engine, "a"))[resolve.REVISION_KEY] == held
+    assert undone.ids == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_a_document_stored_before_revisions_gets_one_when_its_row_is_read(sync):
+    """Its id says its content is the row's, so it is left as it is and stamped."""
+    await sync.earlier_release([_row("a")], key="id")
+    assert resolve.REVISION_KEY not in await _metadata(sync.engine, "a")
+
+    upgraded = await sync([])
+
+    stored = await _metadata(sync.engine, "a")
+    assert len(upgraded.items) == 1 and upgraded.changed == set()
+    assert stored[resolve.RECORD_KEY] == "a"
+    assert stored[resolve.REVISION_KEY] == upgraded.items[0].system_metadata[resolve.REVISION_KEY]
+
+
+@pytest.mark.asyncio
+async def test_two_sources_staging_one_table_and_key_get_a_document_each(sync):
+    rows = [_row("a")]
+    notes = await sync.sources([(sync.resource(rows), "notes")])
+
+    wiki = await sync.sources([(sync.resource(rows), "wiki")])
+
+    assert notes.items[0].data_id != wiki.items[0].data_id
+
+
+@pytest.mark.asyncio
+async def test_rows_that_share_their_record_follow_their_content(sync):
+    """Two rows of one key and no id of their own cannot be told apart, so neither has a
+    record to keep an id for: an edit of one is a new document, as it was."""
+    first = await sync.replaced(
+        [{"title": "one", "content": "1"}, {"title": "two", "content": "2"}]
+    )
+
+    edited = await sync.replaced(
+        [{"title": "one", "content": "1"}, {"title": "two", "content": "2 edited"}]
+    )
+
+    kept, replaced = (item.data_id for item in sorted(first.items, key=lambda i: i.label))
+    assert kept in {item.data_id for item in edited.items}
+    assert replaced not in {item.data_id for item in edited.items}
+    assert edited.forgotten == {replaced}
+    assert edited.changed == set()
+
+
+@pytest.mark.asyncio
+async def test_a_column_cognee_does_not_render_does_not_make_a_document_look_edited(sync):
+    """SDK-1465: a connector that starts sending another field changed every row's content
+    hash, and with it every document's id, so the whole table was extracted again."""
+    await sync([_row("a"), _row("b")])
+    before = await sync.stored()
+
+    widened = await sync([{**_row("a"), "reactions": 3}, {**_row("b"), "reactions": 0}])
+
+    assert widened.changed == set()
+    assert widened.forgotten == set()
+    assert await sync.stored() == before
+
+
+@pytest.mark.asyncio
+async def test_a_changed_node_set_is_a_new_revision(sync):
+    await sync([_row("a")])
+    before = await sync.stored()
+
+    tagged = await sync([{**_row("a"), "cognee_node_set": ["team"]}])
+
+    assert tagged.changed == {before["a"]}

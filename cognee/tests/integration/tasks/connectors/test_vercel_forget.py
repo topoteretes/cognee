@@ -409,13 +409,15 @@ async def test_the_user_scenario_replayed_end_to_end(clean_environment):
     await _sync(fake)
     after = await _documents()
     assert after["deployment:dpl_fail"] == documents["deployment:dpl_fail"]
-    assert after["deployment:dpl_ready"] != documents["deployment:dpl_ready"]
+    assert after["deployment:dpl_ready"] == documents["deployment:dpl_ready"], (
+        "an edited deployment keeps its document"
+    )
     assert not await _graph_has(ALPHA) and await _graph_has(GAMMA)
 
     # 4a promoted to production: the same deployment, new text
     fake.update("dpl_ready", readySubstate="PROMOTED")
     await _sync(fake)
-    assert (await _documents())["deployment:dpl_ready"] != after["deployment:dpl_ready"]
+    assert (await _documents())["deployment:dpl_ready"] == after["deployment:dpl_ready"]
 
     # 4b the project moved to another team: the run stops, nothing changes
     snapshot = await _documents()

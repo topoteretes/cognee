@@ -39,10 +39,12 @@ async def _sync(rows, **kwargs) -> list[str]:
     with (
         patch.object(
             resolve,
-            "_stable_row_ids",
-            new=AsyncMock(side_effect=lambda found, *_: [uuid4() for _ in found]),
+            "_document_identities",
+            new=AsyncMock(
+                side_effect=lambda found, *_: [resolve._DocumentIdentity(uuid4()) for _ in found]
+            ),
         ),
-        patch.object(resolve, "_refresh_row_structure", new=AsyncMock()),
+        patch.object(resolve, "_refresh_row_metadata", new=AsyncMock()),
     ):
         items, _ = await resolve.resolve_dlt_sources(
             resource,

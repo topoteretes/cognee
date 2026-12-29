@@ -20,6 +20,7 @@ from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.engine.operations.setup import setup
 from cognee.modules.integrations import ingestion
 from cognee.modules.users.methods import get_default_user
+from cognee.tests.integration.tasks.connectors.waiting_revisions import waiting_by_external_id
 from fake_linear import FakeLinear
 
 from cognee_connector_linear.cognee_host import sync as sync_module
@@ -123,6 +124,7 @@ async def test_a_comment_edit_replaces_only_its_issue_after_the_seed(linear):
     await sync_module.sync_linear(linear.credential, ["team-1"])
 
     after = {d.system_metadata["external_id"]: d.id for d in await _documents()}
-    assert after["issue:i2"] != before["issue:i2"]
-    assert after["issue:i1"] == before["issue:i1"]
-    assert after["project:p1"] == before["project:p1"]
+    assert after == before
+    waiting = await waiting_by_external_id(DATASET)
+    assert set(waiting) == {"issue:i2"}
+    assert "Bob found a blocker." in waiting["issue:i2"].data
