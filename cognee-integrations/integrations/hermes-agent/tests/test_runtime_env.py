@@ -563,7 +563,12 @@ def test_the_spawn_writes_the_pidfile(runtime, tmp_path):
         popen.return_value.pid = 4321
         sb._spawn(8011, "", "", str(tmp_path / "server.log"), python="/runtime/bin/python")
     record = json.loads(runtime_env._pidfile(8011).read_text())
-    assert record == {"pid": 4321, "port": 8011, "python": "/runtime/bin/python"}
+    assert record == {
+        "pid": 4321,
+        "port": 8011,
+        "python": "/runtime/bin/python",
+        "coding_memory": False,
+    }
 
 
 def test_a_ready_runtime_still_stops_a_server_on_hermess_older_cognee(runtime, monkeypatch):
