@@ -31,6 +31,7 @@ from cognee.infrastructure.loaders.external.dlt_csv_loader import DltCsvLoader  
 from cognee.infrastructure.loaders.LoaderInterface import LoaderResult  # noqa: E402
 from cognee.modules.ingestion.exceptions import IngestionError  # noqa: E402
 from cognee.tasks.ingestion.data_item import DataItem  # noqa: E402
+from cognee.tasks.ingestion.dlt_row_data import DltRows  # noqa: E402
 
 CSV_BYTES = b"id,name\n1,Ada\n2,Alan\n"
 
@@ -77,7 +78,9 @@ class TestLoad:
 
         monkeypatch.setattr(create_module, "create_dlt_source_from_csv", fake_create)
         monkeypatch.setattr(
-            ingest_dlt_source_module, "ingest_dlt_source", AsyncMock(return_value=["row"])
+            ingest_dlt_source_module,
+            "ingest_dlt_source",
+            AsyncMock(return_value=DltRows(["row"], loaded_tables=["people"])),
         )
         monkeypatch.setattr(
             resolve_module, "_build_source_manifest_item", AsyncMock(return_value=manifest_item)
@@ -126,7 +129,9 @@ class TestLoad:
     @pytest.mark.asyncio
     async def test_empty_source_fails_loudly(self, csv_file, monkeypatch):
         monkeypatch.setattr(
-            ingest_dlt_source_module, "ingest_dlt_source", AsyncMock(return_value=[])
+            ingest_dlt_source_module,
+            "ingest_dlt_source",
+            AsyncMock(return_value=DltRows([], loaded_tables=[])),
         )
         monkeypatch.setattr(
             resolve_module, "_build_source_manifest_item", AsyncMock(return_value=None)

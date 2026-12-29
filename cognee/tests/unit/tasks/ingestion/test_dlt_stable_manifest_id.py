@@ -143,7 +143,7 @@ async def test_duplicate_source_identity_is_rejected_loudly():
             "ingest_dlt_source",
             new=AsyncMock(return_value=DltRows(["row"], loaded_tables=["orders"])),
         ),
-        patch.object(resolve_module, "_unread_stored_tables", new=AsyncMock(return_value=None)),
+        patch.object(resolve_module, "_kept_stored_rows", new=AsyncMock(return_value=None)),
         patch.object(
             resolve_module,
             "_build_source_manifest_item",
@@ -208,7 +208,7 @@ async def test_update_pinned_dlt_source_is_unwrapped_and_resolved():
 
     with (
         patch.object(resolve_module, "ingest_dlt_source", new=ingest),
-        patch.object(resolve_module, "_unread_stored_tables", new=AsyncMock(return_value=None)),
+        patch.object(resolve_module, "_kept_stored_rows", new=AsyncMock(return_value=None)),
         patch.object(resolve_module, "get_unique_data_id", new=AsyncMock(return_value=manifest_id)),
         patch.object(
             resolve_module, "_build_source_manifest_item", new=AsyncMock(return_value=manifest)

@@ -64,7 +64,10 @@ class DltCsvLoader(LoaderInterface):
             csv_source_name,
         )
         from cognee.tasks.ingestion.ingest_dlt_source import ingest_dlt_source
-        from cognee.tasks.ingestion.resolve_dlt_sources import _build_source_manifest_item
+        from cognee.tasks.ingestion.resolve_dlt_sources import (
+            _build_source_manifest_item,
+            _kept_stored_rows,
+        )
 
         if dataset_name is None or dataset_id is None or user is None:
             raise IngestionError(
@@ -88,6 +91,14 @@ class DltCsvLoader(LoaderInterface):
             max_rows_per_table=max_rows_per_table,
         )
 
+        # A merge or append load of a file whose staged table cognee emptied after an
+        # earlier replace load staged what arrived since, not the file: the stored rows
+        # it does not replace are kept.
+        kept = None
+        if rows.emptied_tables:
+            kept = await _kept_stored_rows(
+                source_name, dataset_name, user, dataset_id, rows, write_disposition
+            )
         manifest_item = await _build_source_manifest_item(
             rows,
             source_name,
@@ -95,6 +106,7 @@ class DltCsvLoader(LoaderInterface):
             user,
             column_value_columns=column_value_columns,
             temporal_columns=temporal_columns,
+            unread=kept,
         )
         if manifest_item is None:
             raise IngestionError(

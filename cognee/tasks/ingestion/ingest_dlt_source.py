@@ -6,7 +6,7 @@ import os
 import re
 import threading
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -270,29 +270,121 @@ async def ingest_dlt_source(
     Returns:
         List[DltRowData]: Per-row data objects for downstream processing.
     """
-    staged = await stage_dlt_source(
-        dlt_source, dataset_name, dataset_id, primary_key, write_disposition
-    )
-
     from cognee.tasks.ingestion.config import get_ingestion_config
 
     default_max_rows = get_ingestion_config().dlt_max_rows_per_table
     effective_max_rows = max_rows_per_table if max_rows_per_table is not None else default_max_rows
-    try:
-        row_data_list = await _read_rows_from_tables(
-            dlt_db_name=staged.dlt_db_name,
-            dataset_name=staged.dataset_name,
-            schema=staged.schema,
-            primary_key=primary_key,
-            relational_config=staged.relational_config,
-            max_rows_per_table=effective_max_rows,
-        )
-    except Exception as e:
-        raise DLTIngestionError(
-            message=f"Failed to read rows from DLT database '{staged.dlt_db_name}': {e}"
-        ) from e
 
-    return DltRows(row_data_list, loaded_tables=staged.schema)
+    async def read_rows(staged: "StagedSource") -> tuple[list[DltRowData], frozenset[str]]:
+        try:
+            rows = await _read_rows_from_tables(
+                dlt_db_name=staged.dlt_db_name,
+                dataset_name=staged.dataset_name,
+                schema=staged.schema,
+                primary_key=primary_key,
+                relational_config=staged.relational_config,
+                max_rows_per_table=effective_max_rows,
+            )
+        except Exception as e:
+            raise DLTIngestionError(
+                message=f"Failed to read rows from DLT database '{staged.dlt_db_name}': {e}"
+            ) from e
+        if write_disposition == "replace":
+            # The next replace load rewrites these tables from the source: the rows just
+            # read are all cognee keeps of them. A merge or append load that follows finds
+            # them emptied (below) and is applied to the rows cognee stored.
+            await _empty_staged_tables(staged)
+            return rows, frozenset()
+        return rows, await _emptied_staged_tables(staged)
+
+    staged, (row_data_list, emptied_tables) = await _stage_dlt_source(
+        dlt_source, dataset_name, dataset_id, primary_key, write_disposition, read_rows
+    )
+    return DltRows(row_data_list, loaded_tables=staged.schema, emptied_tables=emptied_tables)
+
+
+# cognee's own table in a staging dataset, like ``_DOCUMENT_LOADS_TABLE``: the staged tables
+# whose rows cognee deleted after a ``replace`` load read them. It lives with the tables it
+# describes, is written in the transaction that empties them, and goes when the staging copy
+# is dropped. A table stays in it for good: the rows a later merge or append load stages are
+# the ones that arrived since, never the whole table again.
+_EMPTIED_TABLES_TABLE = "_cognee_emptied_tables"
+
+
+def _emptied_tables_table(staged: "StagedSource") -> str:
+    schema_name = _document_loads_schema(staged)
+    table = _quote_identifier(_EMPTIED_TABLES_TABLE)
+    return table if schema_name is None else f"{_quote_identifier(schema_name)}.{table}"
+
+
+async def _empty_staged_tables(staged: "StagedSource") -> None:
+    """Delete every row of the tables a load staged, record that (``_EMPTIED_TABLES_TABLE``)
+    and give their space back.
+
+    Called under the staging locks of the load. On PostgreSQL a truncate returns the
+    space at once. On SQLite the deleted rows stay readable in the file's free pages, and
+    the file keeps its size, until it is vacuumed.
+    """
+    if not staged.schema:
+        return
+    tables = [_qualified_table(staged.relational_config, table) for table in staged.schema]
+    emptied = _emptied_tables_table(staged)
+    sqlite = staged.relational_config.db_provider == "sqlite"
+    async with _staging_connection(staged) as conn:
+        if sqlite:
+            for table in tables:
+                await conn.execute(text(f"DELETE FROM {table}"))
+        else:
+            await conn.execute(text(f"TRUNCATE TABLE {', '.join(tables)}"))
+        await conn.execute(
+            text(f"CREATE TABLE IF NOT EXISTS {emptied} (table_name VARCHAR NOT NULL PRIMARY KEY)")
+        )
+        await conn.execute(
+            text(f"DELETE FROM {emptied} WHERE table_name IN :tables").bindparams(
+                bindparam("tables", value=list(staged.schema), expanding=True)
+            )
+        )
+        await conn.execute(
+            text(f"INSERT INTO {emptied} (table_name) VALUES (:table_name)"),
+            [{"table_name": table_name} for table_name in sorted(staged.schema)],
+        )
+    if sqlite:
+        await asyncio.to_thread(_vacuum_sqlite_staging, staged)
+
+
+async def _emptied_staged_tables(staged: "StagedSource") -> frozenset[str]:
+    """The tables of ``staged`` whose rows cognee deleted after an earlier load."""
+    if not staged.schema:
+        return frozenset()
+    schema_name = _document_loads_schema(staged)
+    async with _staging_connection(staged) as conn:
+        exists = await conn.run_sync(
+            lambda sync_conn: inspect(sync_conn).has_table(
+                _EMPTIED_TABLES_TABLE, schema=schema_name
+            )
+        )
+        if not exists:
+            return frozenset()
+        result = await conn.execute(
+            text(
+                f"SELECT table_name FROM {_emptied_tables_table(staged)} "
+                "WHERE table_name IN :tables"
+            ).bindparams(bindparam("tables", value=list(staged.schema), expanding=True))
+        )
+        return frozenset(row[0] for row in result)
+
+
+def _vacuum_sqlite_staging(staged: "StagedSource") -> None:
+    import sqlite3
+
+    path = os.path.join(
+        staged.relational_config.db_path, f"{staged.dlt_db_name}__{staged.dataset_name}"
+    )
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("VACUUM")
+    finally:
+        connection.close()
 
 
 async def _require_dataset(dataset_id: UUID) -> None:
@@ -335,6 +427,25 @@ async def stage_dlt_source(
 
     ``schema`` holds the tables the source loaded this run, plus, for a document source,
     the tables of its current resources (``ingest_dlt_source`` describes the arguments).
+    """
+    staged, _ = await _stage_dlt_source(
+        dlt_source, dataset_name, dataset_id, primary_key, write_disposition
+    )
+    return staged
+
+
+async def _stage_dlt_source(
+    dlt_source,
+    dataset_name: str,
+    dataset_id: UUID,
+    primary_key: str | None,
+    write_disposition: str | None,
+    use_staged: Callable[[StagedSource], Awaitable[Any]] | None = None,
+) -> tuple[StagedSource, Any]:
+    """``stage_dlt_source``, and what ``use_staged`` returns for the staged source.
+
+    ``use_staged`` runs while the staging locks of the load are still held, so the rows it
+    reads are the ones this load staged and what it removes is no other load's.
     """
     apply_dlt_runtime_defaults()
 
@@ -441,61 +552,65 @@ async def stage_dlt_source(
                 if table.get("resource") in resource_names and not table.get("parent")
             }
 
-    # Scope the read-back to the tables this source actually loaded. The
-    # staging DB is shared by the sources of one dataset, so it can still hold
-    # tables from other sources ingested earlier; reading those would leak rows
-    # across sources.
-    # Completed jobs identify tables written this time; document sources also
-    # reconcile their own retained tables on a zero-change run (above).
-    loaded_tables: set = set(retained_tables)
-    if load_info is not None:
-        for package in load_info.load_packages:
-            for job in package.jobs.get("completed_jobs", []):
-                loaded_tables.add(job.job_file_info.table_name)
+        # Scope the read-back to the tables this source actually loaded. The
+        # staging DB is shared by the sources of one dataset, so it can still hold
+        # tables from other sources ingested earlier; reading those would leak rows
+        # across sources.
+        # Completed jobs identify tables written this time; document sources also
+        # reconcile their own retained tables on a zero-change run (above).
+        loaded_tables: set = set(retained_tables)
+        if load_info is not None:
+            for package in load_info.load_packages:
+                for job in package.jobs.get("completed_jobs", []):
+                    loaded_tables.add(job.job_file_info.table_name)
 
-    # Validate load_info for failed jobs
-    if load_info is not None:
-        for package in load_info.load_packages:
-            failed_jobs = [job for job in package.jobs.get("failed_jobs", [])]
-            if failed_jobs:
-                failure_messages = [
-                    f"Table '{job.job_file_info.table_name}': {job.failed_message}"
-                    for job in failed_jobs
-                ]
-                raise DLTIngestionError(
-                    message=f"DLT load had {len(failed_jobs)} failed job(s) for dataset "
-                    f"'{original_dataset_name}':\n" + "\n".join(failure_messages)
-                )
+        # Validate load_info for failed jobs
+        if load_info is not None:
+            for package in load_info.load_packages:
+                failed_jobs = [job for job in package.jobs.get("failed_jobs", [])]
+                if failed_jobs:
+                    failure_messages = [
+                        f"Table '{job.job_file_info.table_name}': {job.failed_message}"
+                        for job in failed_jobs
+                    ]
+                    raise DLTIngestionError(
+                        message=f"DLT load had {len(failed_jobs)} failed job(s) for dataset "
+                        f"'{original_dataset_name}':\n" + "\n".join(failure_messages)
+                    )
 
-    # Extract schema from the dlt database
-    try:
-        _, filtered_schema = await _extract_dlt_schema(
-            relational_config, dlt_db_name, dataset_name, loaded_tables
+        # Extract schema from the dlt database
+        try:
+            _, filtered_schema = await _extract_dlt_schema(
+                relational_config, dlt_db_name, dataset_name, loaded_tables
+            )
+        except Exception as e:
+            raise DLTIngestionError(
+                message=f"Failed to extract schema from DLT database '{dlt_db_name}': {e}"
+            ) from e
+        _apply_key_hints(filtered_schema, key_hints)
+
+        # Once the load is known to be good: a load with a failed job keeps the rows it
+        # had. The delete only takes rows older than the newest completed load's, and no
+        # load writes or restores one of those. Before the caller uses the staged rows,
+        # so a failure here leaves them as the load staged them.
+        try:
+            await asyncio.to_thread(_prune_pipeline_state, pipeline)
+        except Exception as e:
+            raise DLTIngestionError(
+                message=f"The dlt load for dataset '{original_dataset_name}' finished but its "
+                f"older pipeline state rows could not be deleted: {e}"
+            ) from e
+
+        staged = StagedSource(
+            dlt_db_name=dlt_db_name,
+            dataset_name=dataset_name,
+            pipeline_name=pipeline_name,
+            schema=filtered_schema,
+            relational_config=relational_config,
         )
-    except Exception as e:
-        raise DLTIngestionError(
-            message=f"Failed to extract schema from DLT database '{dlt_db_name}': {e}"
-        ) from e
-    _apply_key_hints(filtered_schema, key_hints)
-
-    # Last, once the load is known to be good: a load with a failed job keeps the rows it
-    # had. Outside the staging locks, which the delete does not need: it only takes rows
-    # older than the newest completed load's, and no load writes or restores one of those.
-    try:
-        await asyncio.to_thread(_prune_pipeline_state, pipeline)
-    except Exception as e:
-        raise DLTIngestionError(
-            message=f"The dlt load for dataset '{original_dataset_name}' finished but its "
-            f"older pipeline state rows could not be deleted: {e}"
-        ) from e
-
-    return StagedSource(
-        dlt_db_name=dlt_db_name,
-        dataset_name=dataset_name,
-        pipeline_name=pipeline_name,
-        schema=filtered_schema,
-        relational_config=relational_config,
-    )
+        # Still under the staging locks: what the caller does with the staged rows cannot
+        # meet another load of this pipeline.
+        return staged, None if use_staged is None else await use_staged(staged)
 
 
 def _purge_forgotten_table(pipeline, owner_name: str, destination, scope: str) -> None:
