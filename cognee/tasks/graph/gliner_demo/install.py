@@ -84,13 +84,20 @@ class GlinerInstallError(CogneeConfigurationError):
     def __init__(self, message: str, step: str, installer: str | None = None):
         self.step = step
         self.installer = installer
+        if step == "installer":
+            remediation = (
+                "Install pip for this interpreter with `python -m ensurepip`, or install uv, "
+                "then retry the automatic installation (or set LLM_API_KEY to extract with an LLM)."
+            )
+        else:
+            remediation = (
+                f"Install cognee with the GLiNER extra: {INSTALL_EXTRA_HINT} "
+                "(or set LLM_API_KEY to extract with an LLM)."
+            )
         super().__init__(
             f"Could not install the GLiNER runtime automatically: {message}",
             "GlinerInstallError",
-            remediation=(
-                f"Install cognee with the GLiNER extra: {INSTALL_EXTRA_HINT} "
-                "(or set LLM_API_KEY to extract with an LLM)."
-            ),
+            remediation=remediation,
         )
 
 
