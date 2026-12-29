@@ -552,10 +552,12 @@ private channel is synced only when both the app and the Slack user who connecte
 the workspace are members. Errors and logs carry the API method and Slack's error code, never
 the token, a channel id, a URL or a response body.
 
-cognee turns off two dlt defaults before it builds a dlt source or pipeline, unless they are
+cognee changes three dlt defaults before it builds a dlt source or pipeline, unless they are
 set: `LOAD__DELETE_COMPLETED_JOBS=true`, so a completed load package, which holds the rendered
 text of each row, is deleted once loaded (a failed one is kept for the retry), and
-`RUNTIME__DLTHUB_TELEMETRY=false`, so dlt sends no telemetry of its own. The staging database
+`RUNTIME__DLTHUB_TELEMETRY=false`, so dlt sends no telemetry of its own. It also sets
+`LOAD__TRUNCATE_STAGING_DATASET=true`, so the copy of a load's rows that a merge writes first is
+emptied once the load is done. The staging database
 keeps the text of every synced row until the channel is retired or the connection is
 disconnected with `delete_data=true`. A deleted conversation disappears from the graph and,
 once its tombstone is loaded, from staging. An answer that quoted a message stays in the

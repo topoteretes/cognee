@@ -206,10 +206,15 @@ def apply_dlt_runtime_defaults() -> None:
       with the rendered text of every row, under its pipelines directory, outside
       cognee's data root, so a forgotten or deleted record stays on disk. A failed
       package is kept either way, for the retry.
+    - ``LOAD__TRUNCATE_STAGING_DATASET=true``: a merge load writes its rows to
+      ``<dataset>_staging`` first and dlt leaves them there, a second copy of the
+      text of every row of the last load that nothing reads. dlt empties those tables
+      once the load is done.
     """
     if os.getenv("TELEMETRY_DISABLED"):
         os.environ.setdefault("RUNTIME__DLTHUB_TELEMETRY", "false")
     os.environ.setdefault("LOAD__DELETE_COMPLETED_JOBS", "true")
+    os.environ.setdefault("LOAD__TRUNCATE_STAGING_DATASET", "true")
 
 
 def metadata_source(metadata) -> str | None:
