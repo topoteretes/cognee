@@ -20,6 +20,7 @@ from cognee.modules.retrieval.coding_rules_retriever import CodingRulesRetriever
 from cognee.modules.retrieval.completion_retriever import CompletionRetriever
 from cognee.modules.retrieval.cypher_search_retriever import CypherSearchRetriever
 from cognee.modules.retrieval.exceptions.exceptions import QueryValidationError
+from cognee.modules.retrieval.mmr_retriever import MMRRetriever
 from cognee.modules.retrieval.graph_completion_context_extension_retriever import (
     GraphCompletionContextExtensionRetriever,
 )
@@ -394,6 +395,16 @@ async def get_search_type_retriever_instance(
         ),
         SearchType.CHUNKS_LEXICAL: (BM25ChunksRetriever, {"top_k": top_k}),
         SearchType.GRAPH_REPORT: (GraphReportRetriever, {"top_n": top_k}),
+        SearchType.CHUNKS_MMR: (
+            MMRRetriever,
+            {
+                "top_k": top_k,
+                "fetch_k": retriever_specific_config.get("fetch_k", 20),
+                "lambda_mult": retriever_specific_config.get("lambda_mult", 0.5),
+                "node_name": node_name,
+                "node_name_filter_operator": node_name_filter_operator,
+            },
+        ),
         SearchType.CODING_RULES: (
             CodingRulesRetriever,
             {"rules_nodeset_name": node_name},
