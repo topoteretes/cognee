@@ -166,33 +166,22 @@ async def _resolve_host_ips(host: str) -> list:
     return ips
 
 
-async def validate_outbound_url(url: str) -> list:
-    """Validate a user-supplied URL before Cognee fetches it server-side.
+async def validate_outbound_host(host: str | None) -> list:
+    """Validate that ``host`` is a resolvable, public (non-internal) address.
 
     Returns:
         The addresses the host was checked at. A fetcher must connect to these, or
         validate again when it connects: a check alone does not stop DNS rebinding.
 
     Raises:
-        SSRFProtectionError: if outbound HTTP is disabled, the scheme is not
-            ``http``/``https``, the URL has no host, the host cannot be
-            resolved, or the host resolves to an internal / reserved address.
+        SSRFProtectionError: if ``host`` is empty, cannot be resolved, or is /
+            resolves to an internal, loopback, link-local, or reserved address.
     """
-    require_http_requests_allowed()
-
-    parsed = urlparse(url)
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in ALLOWED_SCHEMES:
-        raise SSRFProtectionError(
-            f"URL scheme '{scheme or '(none)'}' is not allowed; only http/https are permitted."
-        )
-
-    host = parsed.hostname
     if not host:
         raise SSRFProtectionError("URL does not contain a valid host.")
 
     # If the host is an IP literal, validate it directly. This covers cases like
-    # http://169.254.169.254 and http://[::1] without a DNS lookup.
+    # 169.254.169.254 and [::1] without a DNS lookup.
     try:
         literal_ip = ipaddress.ip_address(host)
     except ValueError:
@@ -220,3 +209,27 @@ async def validate_outbound_url(url: str) -> list:
                 f"URL host '{host}' resolves to a non-public address ({ip}) and is blocked."
             )
     return resolved_ips
+
+
+async def validate_outbound_url(url: str) -> list:
+    """Validate a user-supplied URL before Cognee fetches it server-side.
+
+    Returns:
+        The addresses the host was checked at. A fetcher must connect to these, or
+        validate again when it connects: a check alone does not stop DNS rebinding.
+
+    Raises:
+        SSRFProtectionError: if outbound HTTP is disabled, the scheme is not
+            ``http``/``https``, the URL has no host, the host cannot be
+            resolved, or the host resolves to an internal / reserved address.
+    """
+    require_http_requests_allowed()
+
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise SSRFProtectionError(
+            f"URL scheme '{scheme or '(none)'}' is not allowed; only http/https are permitted."
+        )
+
+    return await validate_outbound_host(parsed.hostname)
