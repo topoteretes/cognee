@@ -52,9 +52,10 @@ def guess_file_type(file: BinaryIO | str, name: str | None = None) -> filetype.T
     ext = None
     # An explicitly provided name wins over a path string: callers pass a logical
     # name (e.g. an upload's original filename) that may differ from the local path.
+    # An extensionless or empty name falls back to the path's extension.
     if name is not None:
         ext = Path(name).suffix
-    elif isinstance(file, str):
+    if not ext and isinstance(file, str):
         ext = Path(file).suffix
 
     # File extensions are case-insensitive: a file named "data.CSV" must be

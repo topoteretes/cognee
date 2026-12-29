@@ -54,3 +54,15 @@ def test_explicit_name_takes_precedence_over_path_string():
     file_type = guess_file_type("/data/report.PDF", name="notes.csv")
     assert file_type.mime == "text/csv"
     assert file_type.extension == "csv"
+
+
+def test_extensionless_name_falls_back_to_path_string():
+    """An extensionless or empty name must not lose the path's extension.
+
+    The explicit name only wins when it carries an extension; otherwise the
+    path string's extension is used, as suggested in review.
+    """
+    for name in ("export", ""):
+        file_type = guess_file_type("a.csv", name=name)
+        assert file_type.mime == "text/csv"
+        assert file_type.extension == "csv"
