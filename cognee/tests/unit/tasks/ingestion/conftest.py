@@ -36,6 +36,14 @@ def dlt_settings_restored():
 
 
 @pytest.fixture(autouse=True)
+def no_row_state(monkeypatch):
+    """A table source is read through the rows cognee applied only where a graph keeps
+    them (``stored_table_manifest``). These tests have no graph: sources are read whole."""
+    resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
+    monkeypatch.setattr(resolve, "stored_table_manifest", AsyncMock(return_value=None))
+
+
+@pytest.fixture(autouse=True)
 def dataset_exists(monkeypatch):
     """A load checks that its dataset exists before it stages (``_require_dataset``).
     These tests stage for dataset ids no dataset row exists for: no relational database

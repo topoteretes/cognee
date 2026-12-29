@@ -242,10 +242,17 @@ async def ingest_dlt_source(
     primary_key: str | None = None,
     write_disposition: str | None = "replace",
     max_rows_per_table: int | None = None,
+    stored_manifest: Any | None = None,
 ) -> DltRows:
     """
     Ingests a dlt (re)source by running the dlt pipeline on it.
     Returns a list of DltRowData, one per row in the ingested tables.
+
+    With ``stored_manifest`` (``dlt_row_state.StoredManifest``: what cognee stores for
+    this source), the staged rows are compared in the staging database with the rows
+    cognee applied, and only the ones that are new or changed are returned
+    (``dlt_row_state``); ``DltRows.changes`` says what was found with them. A row limit
+    leaves the source read as it is: part of a source says nothing about the rest.
 
     Supports both SQLite and PostgreSQL as the dlt destination, based on
     the cognee relational config.
@@ -275,16 +282,37 @@ async def ingest_dlt_source(
     default_max_rows = get_ingestion_config().dlt_max_rows_per_table
     effective_max_rows = max_rows_per_table if max_rows_per_table is not None else default_max_rows
 
-    async def read_rows(staged: "StagedSource") -> tuple[list[DltRowData], frozenset[str]]:
+    async def read_rows(staged: "StagedSource") -> tuple[list[DltRowData], Any, frozenset[str]]:
+        from .dlt_row_state import read_source_changes, reset_row_state
+
         try:
-            rows = await _read_rows_from_tables(
-                dlt_db_name=staged.dlt_db_name,
-                dataset_name=staged.dataset_name,
-                schema=staged.schema,
-                primary_key=primary_key,
-                relational_config=staged.relational_config,
-                max_rows_per_table=effective_max_rows,
+            # The staged tables cognee emptied after an earlier replace load: on a load
+            # that is not a replace they hold what arrived since, not the tables.
+            emptied = (
+                frozenset()
+                if write_disposition == "replace"
+                else await _emptied_staged_tables(staged)
             )
+            found = None
+            if stored_manifest is not None and staged.schema:
+                if effective_max_rows > 0:
+                    await reset_row_state(staged, stored_manifest.source_name)
+                else:
+                    found = await read_source_changes(staged, stored_manifest, primary_key, emptied)
+            if found is None:
+                found = (
+                    await _read_rows_from_tables(
+                        dlt_db_name=staged.dlt_db_name,
+                        dataset_name=staged.dataset_name,
+                        schema=staged.schema,
+                        primary_key=primary_key,
+                        relational_config=staged.relational_config,
+                        max_rows_per_table=effective_max_rows,
+                    ),
+                    None,
+                )
+        except InvalidDLTArgumentError:
+            raise
         except Exception as e:
             raise DLTIngestionError(
                 message=f"Failed to read rows from DLT database '{staged.dlt_db_name}': {e}"
@@ -292,15 +320,19 @@ async def ingest_dlt_source(
         if write_disposition == "replace":
             # The next replace load rewrites these tables from the source: the rows just
             # read are all cognee keeps of them. A merge or append load that follows finds
-            # them emptied (below) and is applied to the rows cognee stored.
+            # them emptied (above) and is applied to the rows cognee stored.
             await _empty_staged_tables(staged)
-            return rows, frozenset()
-        return rows, await _emptied_staged_tables(staged)
+        return (*found, emptied)
 
-    staged, (row_data_list, emptied_tables) = await _stage_dlt_source(
+    staged, (row_data_list, changes, emptied_tables) = await _stage_dlt_source(
         dlt_source, dataset_name, dataset_id, primary_key, write_disposition, read_rows
     )
-    return DltRows(row_data_list, loaded_tables=staged.schema, emptied_tables=emptied_tables)
+    return DltRows(
+        row_data_list,
+        loaded_tables=staged.schema,
+        emptied_tables=emptied_tables,
+        changes=changes,
+    )
 
 
 # cognee's own table in a staging dataset, like ``_DOCUMENT_LOADS_TABLE``: the staged tables
@@ -1007,6 +1039,9 @@ _DOCUMENT_LOADS_TABLE = "_cognee_document_loads"
 # any change to that mapping: pairs recorded under another version count as not committed,
 # and the next sync reads every staged row once and sweeps the documents it replaces.
 DOCUMENT_MAPPING_VERSION = 1
+# The columns a read through a table source's row state adds to each row (``dlt_row_state``).
+_ROW_KEY_COLUMN = "_cognee_row_key"
+_DETECTION_HASH_COLUMN = "_cognee_detection_hash"
 _DLT_LOAD_ID_COLUMN = "_dlt_load_id"
 
 
@@ -1234,24 +1269,22 @@ async def _read_single_table(
     relational_config,
     max_rows: int = 0,
     column_in: tuple[str, list] | None = None,
+    select: Any | None = None,
 ) -> list[DltRowData]:
     """Read rows from a single table and return DltRowData objects.
 
     At most ``max_rows`` rows are read.  Pass 0 or a negative value to
     read all rows (no limit). With ``column_in`` (column, values), only the
-    rows whose column holds one of the values.
+    rows whose column holds one of the values. With ``select``, a statement of the
+    caller's that returns rows of this table, the rows it returns; the key and
+    detection hash it may add to them (``dlt_row_state``) are kept on each row.
     """
     foreign_keys = table_info.get("foreign_keys", [])
 
-    # extract_schema() returns columns as a list of dicts for SQLite
-    # (e.g. [{"name": "col", "type": "TEXT"}, ...]) or a dict for Postgres.
-    # dlt's bookkeeping columns are left out, as they are from the row data.
-    raw_columns = table_info.get("columns", [])
+    raw_columns = _own_columns(table_info)
     if isinstance(raw_columns, list):
-        raw_columns = [c for c in raw_columns if not _is_dlt_column(c["name"])]
         column_names = [c["name"] for c in raw_columns]
     else:
-        raw_columns = {k: v for k, v in raw_columns.items() if not _is_dlt_column(k)}
         column_names = list(raw_columns.keys())
 
     # Auto-detect primary key with validation
@@ -1272,6 +1305,8 @@ async def _read_single_table(
         statement = statement.bindparams(
             bindparam("values", value=list(column_in[1]), expanding=True)
         )
+    if select is not None:
+        statement = select
 
     result = await conn.execute(statement)
     rows = result.mappings().all()
@@ -1296,6 +1331,8 @@ async def _read_single_table(
     row_data_list = []
     for row in rows:
         row_dict = {k: v for k, v in row.items() if not _is_dlt_column(k)}
+        row_key = row_dict.pop(_ROW_KEY_COLUMN, None)
+        detection_hash = row_dict.pop(_DETECTION_HASH_COLUMN, None)
         pk_value = _key_value(row_dict, pk_columns)
 
         content_hash = _row_content_hash(row_dict)
@@ -1312,10 +1349,25 @@ async def _read_single_table(
                 foreign_keys=foreign_keys,
                 dlt_db_name=dlt_db_name,
                 dataset_name=dataset_name,
+                row_key=row_key,
+                detection_hash=detection_hash,
             )
         )
 
     return row_data_list
+
+
+def _own_columns(table_info: dict):
+    """A staged table's columns as its schema lists them, without dlt's bookkeeping
+    columns, which are left out of the row data too.
+
+    extract_schema() returns columns as a list of dicts for SQLite
+    (e.g. [{"name": "col", "type": "TEXT"}, ...]) or a dict for Postgres.
+    """
+    raw_columns = table_info.get("columns", [])
+    if isinstance(raw_columns, list):
+        return [c for c in raw_columns if not _is_dlt_column(c["name"])]
+    return {k: v for k, v in raw_columns.items() if not _is_dlt_column(k)}
 
 
 def _resolve_primary_key(

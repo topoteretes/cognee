@@ -24,9 +24,9 @@ def _get_source_document(data_point: DataPoint):
 
 def manifest_tables(doc_id: str, manifest: dict) -> dict[str, dict]:
     """The tables of a source manifest, as ``emit_dlt_schema_graph`` takes them. A table's
-    key and size come from its rows, which every manifest carries. Table nodes are scoped
-    to their source document: another source's table of the same name is a different
-    table."""
+    key and size come from its rows in a manifest of the whole source; one of changes
+    (version 2) shows only some rows and records both. Table nodes are scoped to their
+    source document: another source's table of the same name is a different table."""
     rows_of: dict[str, list[dict]] = {}
     for row in manifest.get("rows", []):
         rows_of.setdefault(row["table_name"], []).append(row)
@@ -37,8 +37,12 @@ def manifest_tables(doc_id: str, manifest: dict) -> dict[str, dict]:
             "source_label": manifest.get("source_label"),
             "schema_info": table_meta.get("schema_info"),
             "foreign_keys": table_meta.get("foreign_keys", []),
-            "primary_key": rows_of[table_name][0]["primary_key_column"],
-            "row_count": len(rows_of[table_name]),
+            "primary_key": table_meta["primary_key"]
+            if "primary_key" in table_meta
+            else rows_of[table_name][0]["primary_key_column"],
+            "row_count": table_meta["row_count"]
+            if "row_count" in table_meta
+            else len(rows_of[table_name]),
         }
         for table_name, table_meta in manifest.get("tables", {}).items()
     }

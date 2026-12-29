@@ -112,7 +112,9 @@ async def update(
             replacement may carry any filename; the new name lands on the row. Can be:
             - Single text string: "Your text content here"
             - DLT resource or source: replaces a DLT source manifest under the same
-              source name (the whole source is re-ingested and re-cognified)
+              source name. Like a changed CSV file, it keeps the source's memory: the
+              rows that changed are read and built again, the others are left as
+              they are (the whole source when its rows cannot be compared).
             - Absolute file path: "/path/to/document.pdf"
             - File URL: "file:///absolute/path/to/document.pdf" or "file://relative/path.txt"
             - S3 path: "s3://my-bucket/documents/file.pdf"
@@ -376,7 +378,8 @@ async def update(
         await check_dlt_replacement(replacement, pinned_id, dataset.name, user)
 
     # The rebuild never deletes the document: its memory is dropped and its row
-    # refreshed in place, then cognify rebuilds the graph.
+    # refreshed in place, then cognify rebuilds the graph. A table source keeps
+    # its memory and has its changed rows replaced (replace_document_content).
     await replace_document_content(
         pinned_id,
         data,
@@ -444,14 +447,26 @@ async def replace_document_content(
     and metadata. A re-add that fails leaves a document with no graph that the next
     cognify() rebuilds from its stored content, not a document that is gone. The row keeps
     its id, owner and pre-fork legacy id by construction.
+
+    A table source (a DLT source manifest) keeps its memory: its re-add compares the source
+    with the rows cognee applied, which needs them in the graph, and cognify then replaces
+    the rows that changed, as it does for a source added again. Its memory is dropped
+    after the re-add when the new content turned out not to be that table source.
     """
     from cognee.modules.data.methods import reset_data_pipeline_status
+    from cognee.shared.pipeline_names import ADD_PIPELINE_NAME
     from cognee.tasks.ingestion.data_item import DataItem
 
-    await forget(data_id=data_id, dataset_id=dataset_id, memory_only=True, user=user)
-    # forget() clears the cognify stamp; the add stamp must go too, or the
-    # pinned re-add is skipped as already added and the row is never refreshed.
-    await reset_data_pipeline_status(data_id, dataset_id)
+    table_source = await _is_table_source(data_id, dataset_id, added=False)
+    if table_source:
+        # Only the add stamp, so the pinned re-add runs: the cognify stamp tells the
+        # re-add that the stored manifest was built, and new content clears it.
+        await reset_data_pipeline_status(data_id, dataset_id, (ADD_PIPELINE_NAME,))
+    else:
+        await forget(data_id=data_id, dataset_id=dataset_id, memory_only=True, user=user)
+        # forget() clears the cognify stamp; the add stamp must go too, or the
+        # pinned re-add is skipped as already added and the row is never refreshed.
+        await reset_data_pipeline_status(data_id, dataset_id)
 
     if isinstance(data, DataItem):
         data.data_id = data_id
@@ -476,6 +491,25 @@ async def replace_document_content(
         # the row left. The memory dropped above is not rebuilt yet, so the
         # error states that, not just that the content was stored.
         raise StoredFileNotRemovedError(error.not_removed, REBUILD_INTERRUPTED) from error
+
+    if table_source and not await _is_table_source(data_id, dataset_id, added=True):
+        await forget(data_id=data_id, dataset_id=dataset_id, memory_only=True, user=user)
+
+
+async def _is_table_source(data_id: UUID, dataset_id: UUID, *, added: bool) -> bool:
+    """Whether the document is a DLT source manifest and, with ``added``, one the add
+    pipeline completed: a re-add that went to another document leaves this one unadded."""
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+    from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
+    from cognee.shared.pipeline_names import ADD_PIPELINE_NAME
+    from cognee.tasks.ingestion.dlt_utils import is_dlt_source_manifest
+
+    async with get_relational_engine().get_async_session() as session:
+        stored = await session.get(Data, data_id)
+    if stored is None or not is_dlt_source_manifest(stored):
+        return False
+    return not added or is_item_stamped(stored, ADD_PIPELINE_NAME, dataset_id)
 
 
 def _full_rebuild_reason(

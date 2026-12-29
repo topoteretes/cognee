@@ -472,6 +472,8 @@ async def ingest_data(
                 original_file_name=_display_file_name(
                     cached.get("original_file_metadata"), actual_file_path
                 ),
+                # A table source under another node set is built whole.
+                node_set=effective_node_set,
             )
 
             if loader_engine is None:
