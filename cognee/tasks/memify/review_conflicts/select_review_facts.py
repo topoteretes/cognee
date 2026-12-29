@@ -27,19 +27,16 @@ from .models import ReviewScope
 MIN_GROUP_VALUES = 2
 MIN_GROUP_DOCUMENTS = 2
 
-# Two statements pair when, with their literals masked, they share at least this
+# Two statements pair when, with their figures masked, they share at least this
 # many content words.
 MIN_SHARED_CONTENT_WORDS = 2
 
 # A figure (a number with its unit, a date, a code, an amount), which two paired
-# statements must differ in; and a capitalised name, so that two statements naming
-# the same people do not count that as shared content. The units listed only make one
-# number given in two units (48 hours, 48 days) count as two figures; a number with
-# any other unit is compared by its digits.
-_LITERAL = re.compile(
-    r"\d+(?:[.,:/-]\d+)*\s*(?:million|thousand|metres|meters|hours|days|%)?"
-    r"|\b[A-Z][a-z]+(?:\s[A-Z][a-z]+)*\b"
-)
+# statements must differ in. The units listed only make one number given in two units
+# (48 hours, 48 days) count as two figures; a number with any other unit is compared by
+# its digits. Names are not told apart from other words: a capital may only open a
+# sentence, and the review call rejects a pair that shares nothing but a name.
+_FIGURE = re.compile(r"\d+(?:[.,:/-]\d+)*\s*(?:million|thousand|metres|meters|hours|days|%)?")
 
 # Function words are not content: two statements sharing only these do not pair.
 _STOPWORDS = frozenset(
@@ -122,12 +119,12 @@ def _extract_statement_body(fact: dict) -> str:
     return (fact["properties"].get("edge_text") or "").split(":", 1)[-1]
 
 
-def _extract_literals(body: str) -> set[str]:
-    return {match.group(0).strip() for match in _LITERAL.finditer(body)}
+def _extract_figures(body: str) -> set[str]:
+    return {match.group(0).strip() for match in _FIGURE.finditer(body)}
 
 
 def _extract_content_words(body: str) -> set[str]:
-    words = (word.lower().strip(".,;:()") for word in _LITERAL.sub(" ", body).split())
+    words = (word.lower().strip(".,;:()") for word in _FIGURE.sub(" ", body).split())
     return {word for word in words if len(word) > 2 and word not in _STOPWORDS}
 
 
@@ -138,8 +135,7 @@ def _collect_document_ids(fact: dict) -> set[str]:
 def _extract_statement_features(fact: dict) -> tuple[set[str], set[str], set[str]]:
     """The documents stating it, the figures it gives and the content words around them."""
     body = _extract_statement_body(fact)
-    figures = {literal for literal in _extract_literals(body) if literal[0].isdigit()}
-    return _collect_document_ids(fact), figures, _extract_content_words(body)
+    return _collect_document_ids(fact), _extract_figures(body), _extract_content_words(body)
 
 
 def _is_statement_pair(first: tuple, second: tuple) -> bool:
