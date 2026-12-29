@@ -33,6 +33,27 @@ def test_luhn():
 def test_iban():
     assert iban_valid("DE89370400440532013000")
     assert not iban_valid("DE89370400440532013001")
+    # Paper format: groups of four separated by spaces, as IBANs are printed.
+    assert iban_valid("DE89 3704 0044 0532 0130 00")
+    assert not iban_valid("DE89 3704 0044 0532 0130 01")
+    assert not iban_valid("")
+    assert not iban_valid("DE89")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "IBAN: DE89 3704 0044 0532 0130 00.",
+        "IBAN: GB29 NWBK 6016 1331 9268 19.",
+        # A short word after a paper-format IBAN whose length is a multiple
+        # of four must not be swallowed into the candidate.
+        "Pay BE68 5390 0754 7034 EUR please.",
+    ],
+)
+def test_content_detects_paper_format_iban(text):
+    record = FileRecord(path="/x/notes.txt", name="notes.txt", is_text=True)
+    findings = scan_content(record, text)
+    assert [finding.category for finding in findings] == ["bank_account"]
 
 
 def test_redact_email_and_generic():
