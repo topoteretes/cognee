@@ -14,7 +14,7 @@ import os
 import cognee.cli.echo as fmt
 from cognee.cli.api_client import CogneeApiClient, is_connection_error
 from cognee.cli.config import AUTO_QUERY_TYPE
-from cognee.cli.recall_output import print_recall_results
+from cognee.cli.recall_output import entry_text, print_recall_results, results_as_json
 
 SUPPORTED_COMMANDS = {
     "add",
@@ -291,11 +291,22 @@ def _dispatch_recall(client: CogneeApiClient, args: argparse.Namespace) -> None:
     # No -t means "let the server route"; the label is refined from the results.
     effective_query_type = args.query_type or AUTO_QUERY_TYPE
 
+    # In the JSON output the document is the whole of stdout, so the progress
+    # line goes to stderr: a script that pipes the output into a JSON parser
+    # gets the document, not a banner above it.
+    progress_to_stderr = getattr(args, "output_format", "pretty") == "json"
+
     if session_only:
-        fmt.echo(f"Searching session '{args.session_id}': '{args.query_text}'")
+        fmt.echo(
+            f"Searching session '{args.session_id}': '{args.query_text}'",
+            err=progress_to_stderr,
+        )
     else:
         datasets_msg = f" in datasets {args.datasets}" if args.datasets else " across all datasets"
-        fmt.echo(f"Recalling: '{args.query_text}' (type: {effective_query_type}){datasets_msg}")
+        fmt.echo(
+            f"Recalling: '{args.query_text}' (type: {effective_query_type}){datasets_msg}",
+            err=progress_to_stderr,
+        )
 
     results = client.recall(
         query=args.query_text,
@@ -304,15 +315,16 @@ def _dispatch_recall(client: CogneeApiClient, args: argparse.Namespace) -> None:
         top_k=args.top_k,
         system_prompt=getattr(args, "system_prompt", None),
         session_id=args.session_id,
+        include_references=getattr(args, "include_references", False),
     )
 
     output_format = getattr(args, "output_format", "pretty")
     if output_format == "json":
-        fmt.echo(json.dumps(results, indent=2, default=str))
+        fmt.echo(results_as_json(results))
         return
     if output_format == "simple":
         for i, result in enumerate(results, 1):
-            fmt.echo(f"{i}. {result}")
+            fmt.echo(f"{i}. {entry_text(result)}")
         return
 
     if not results:
