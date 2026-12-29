@@ -39,15 +39,31 @@ def table_source_name(source, dataset_name: str) -> str:
     return getattr(source, SOURCE_NAME_ATTR, None) or getattr(source, "name", None) or dataset_name
 
 
-# The one pipeline every source without a scope (database and CSV sources) stages
-# through, whatever its dataset: its working directory is shared across datasets.
+# The pipeline every source without a scope (database and CSV sources) staged through
+# before each got a pipeline of its own dataset: one working directory shared across
+# datasets, whose lock a load held for its whole run, so one long load held up every other
+# such load in the process, another dataset's included. Nothing loads through it any more;
+# ``drop_dlt_dataset`` still removes what an earlier release left in it.
 UNSCOPED_PIPELINE_NAME = "ingest_dlt_source"
 
 
 def pipeline_name_for_source(source, dataset_id) -> str:
+    """The dlt pipeline a source stages through: one per scope and dataset.
+
+    A connector names its scope (``PIPELINE_SCOPE_ATTR``). Any other source (a database, a
+    CSV file, a caller's own dlt source) is scoped by the name its manifest is stored under
+    (``table_source_name``), so each database has a pipeline, and so a cursor, of its own.
+    A load into one dataset never waits for a load into another. Two sources of one dataset
+    still load one after the other: both hold that dataset's staging lock.
+
+    A source the shared pipeline loaded before starts under its own with no dlt state. A
+    ``replace`` load, the default, has none to lose. An incremental one reads its source
+    from the start once: a ``merge`` load writes the same rows again, an ``append`` load
+    adds them to the staged table a second time.
+    """
     scope = getattr(source, PIPELINE_SCOPE_ATTR, None)
     if not isinstance(scope, str) or not scope:
-        return UNSCOPED_PIPELINE_NAME
+        scope = f"source:{table_source_name(source, '')}"
     return pipeline_name_for_scope(scope, dataset_id)
 
 

@@ -1285,11 +1285,10 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
     ``drop_name_keyed_dlt_staging`` checks ownership before moving it. Deleting a
     dataset here never touches name-keyed staging.
 
-    Sources with no pipeline scope (database and CSV sources) share the one
-    ``ingest_dlt_source`` directory across datasets. It is removed only when its last
-    load was into this dataset; otherwise what it holds of this dataset stays. It also
-    stays while a load is running in it: this dataset's staging lock is held here, so that
-    load is into another dataset, and its run makes the directory that dataset's.
+    An earlier release staged every source with no pipeline scope (database and CSV
+    sources) through one ``ingest_dlt_source`` directory shared across datasets. What is
+    left of it is removed only when its last load was into this dataset; otherwise what it
+    holds of this dataset stays. It also stays while its lock is held.
     """
     apply_dlt_runtime_defaults()
 
@@ -1309,8 +1308,8 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
         else:
             staging_dir = relational_config.db_path
         await asyncio.to_thread(_delete_dlt_files, db_name, staging_dir)
-        # Every CSV and database load holds the unscoped pipeline's lock for its whole run,
-        # whatever its dataset: taken only when free, so a delete never queues behind one.
+        # The pipeline an earlier release shared across datasets: its lock is taken only
+        # when free, so a delete never queues behind whatever holds it.
         unscoped_pipeline = _staging_lock(f"pipeline:{UNSCOPED_PIPELINE_NAME}")
         if unscoped_pipeline.try_acquire():
             try:

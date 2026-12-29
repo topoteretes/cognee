@@ -8,6 +8,7 @@ tests run the real pipeline on SQLite with two datasets that share a name.
 
 import asyncio
 import importlib
+import json
 from uuid import UUID
 
 import pytest
@@ -15,8 +16,10 @@ import pytest
 from cognee.tasks.ingestion.dlt_utils import (
     DOCUMENT_SOURCE_ATTR,
     PIPELINE_SCOPE_ATTR,
+    SOURCE_NAME_ATTR,
     UNSCOPED_PIPELINE_NAME,
     pipeline_name_for_scope,
+    pipeline_name_for_source,
 )
 from cognee.tasks.ingestion.exceptions.exceptions import InvalidDLTArgumentError
 
@@ -111,23 +114,74 @@ async def test_dropping_a_dataset_keeps_a_same_named_datasets_staging_and_cursor
 
 
 @pytest.mark.asyncio
-async def test_a_drop_never_waits_for_another_datasets_csv_or_database_load(
+async def test_a_csv_or_database_load_never_waits_for_another_datasets(
     staging, tmp_path, monkeypatch
 ):
-    """Every CSV and database load holds the unscoped pipeline's lock for its whole run,
-    whatever its dataset. A drop leaves that pipeline's directory to the load running in
-    it, and removes it once it is free and its last load was into the dropped dataset."""
+    """SDK-1465: every source without a scope staged through one pipeline, whose lock a load
+    held for its whole run, so one long load held up every other one in the process. Each
+    dataset's source has its own pipeline now, and a drop removes that one."""
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
+    alices = pipeline_name_for_source(_customers([]), ALICE)
+    bobs = pipeline_name_for_source(_customers([]), BOB)
+    assert len({alices, bobs, UNSCOPED_PIPELINE_NAME}) == 3
+
+    async with ingest._staging(bobs, f"dlt_database_{BOB.hex}"):  # Bob's load is running
+        await asyncio.wait_for(
+            ingest.ingest_dlt_source(
+                _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
+            ),
+            timeout=5,
+        )
+        pipelines = tmp_path / "pipelines"
+        assert (pipelines / alices).exists()
+        assert not (pipelines / UNSCOPED_PIPELINE_NAME).exists()
+
+        await asyncio.wait_for(ingest.drop_dlt_dataset(ALICE), timeout=5)
+
+    assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
+    assert not (pipelines / alices).exists()
+
+
+def test_two_databases_of_one_dataset_have_a_pipeline_each():
+    """dlt names every database source ``sql_database``. Scoped by that name, two databases
+    of one dataset shared a pipeline and with it a cursor, so one was read from the other's
+    position. The pipeline follows the name the manifest is stored under."""
+
+    def database(name):
+        source = _customers([])
+        setattr(source, SOURCE_NAME_ATTR, name)
+        return source
+
+    first = pipeline_name_for_source(database("sql_database_0123456789abcdef"), ALICE)
+    second = pipeline_name_for_source(database("sql_database_fedcba9876543210"), ALICE)
+
+    assert first != second
+    assert first == pipeline_name_for_source(database("sql_database_0123456789abcdef"), ALICE)
+    assert first == pipeline_name_for_scope("source:sql_database_0123456789abcdef", ALICE)
+    # A source without a name of its own keeps the pipeline of its dlt name.
+    assert pipeline_name_for_source(_customers([]), ALICE) == pipeline_name_for_scope(
+        "source:customers", ALICE
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_drop_removes_what_the_shared_pipeline_of_an_earlier_release_left(
+    staging, tmp_path, monkeypatch
+):
+    """Its directory holds state and schemas of the dataset it last loaded into. A drop
+    leaves it to a load running in it, and removes it once it is free."""
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
     await ingest.ingest_dlt_source(
         _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
     )
     unscoped_dir = tmp_path / "pipelines" / UNSCOPED_PIPELINE_NAME
-    assert unscoped_dir.exists()
+    unscoped_dir.mkdir()
+    (unscoped_dir / "state.json").write_text(
+        json.dumps({"destination_name": f"dlt_database_{ALICE.hex}"})
+    )
 
-    async with ingest._staging(UNSCOPED_PIPELINE_NAME, f"dlt_database_{BOB.hex}"):  # Bob's load
+    async with ingest._staging(UNSCOPED_PIPELINE_NAME, f"dlt_database_{BOB.hex}"):
         await asyncio.wait_for(ingest.drop_dlt_dataset(ALICE), timeout=5)
-
-    assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
     assert unscoped_dir.exists()
 
     await ingest.drop_dlt_dataset(ALICE)
