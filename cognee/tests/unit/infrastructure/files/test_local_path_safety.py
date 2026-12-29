@@ -3,7 +3,10 @@ from pathlib import Path
 
 import pytest
 
-from cognee.infrastructure.files.storage.LocalFileStorage import LocalFileStorage
+from cognee.infrastructure.files.storage.LocalFileStorage import (
+    LocalFileStorage,
+    get_parsed_path,
+)
 from cognee.infrastructure.files.utils.local_path_safety import (
     ALLOWED_LOCAL_FILE_ROOTS_ENV,
     resolve_local_path,
@@ -87,3 +90,18 @@ def test_repos_root_is_always_allowed(monkeypatch, tmp_path: Path):
     readme = repos_root / "github.com-org-repo" / "README.md"
 
     assert resolve_local_path(readme) == Path(os.path.realpath(readme))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Unix file:// host handling")
+def test_get_parsed_path_rejects_non_local_file_uri_host():
+    # file://server/share names a different machine; silently dropping the
+    # host would act on the local /share instead.
+    with pytest.raises(ValueError, match="non-local host"):
+        get_parsed_path("file://server.example/share/data.txt")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Unix file:// host handling")
+def test_get_parsed_path_accepts_local_file_uri_hosts():
+    assert get_parsed_path("file:///share/data.txt") == "/share/data.txt"
+    assert get_parsed_path("file://localhost/share/data.txt") == "/share/data.txt"
+    assert get_parsed_path("file://LOCALHOST/share/data.txt") == "/share/data.txt"
