@@ -49,6 +49,7 @@ logger = get_logger("gliner.install")
 
 GLINER_EXTRA = "gliner"
 INSTALL_EXTRA_HINT = 'pip install "cognee[gliner]"'
+UV_INSTALL_EXTRA_HINT = 'uv pip install "cognee[gliner]"'
 # Seconds between "still installing" status lines while an install step runs.
 HEARTBEAT_SECONDS = 15
 # Installer output lines worth relaying: what is being fetched and what landed.
@@ -62,6 +63,23 @@ _PROGRESS_PREFIXES = (
     "Installed",
     "Uninstalled",
 )
+
+
+def _install_extra_hint(installer: str | None) -> str:
+    return UV_INSTALL_EXTRA_HINT if installer == "uv" else INSTALL_EXTRA_HINT
+
+
+def _remediation(step: str, installer: str | None) -> str:
+    if step == "installer":
+        return (
+            "Run python -m ensurepip or install uv, then retry or install the GLiNER extra "
+            f"with {UV_INSTALL_EXTRA_HINT} or {INSTALL_EXTRA_HINT} "
+            "(or set LLM_API_KEY to extract with an LLM)."
+        )
+    return (
+        f"Install cognee with the GLiNER extra: {_install_extra_hint(installer)} "
+        "(or set LLM_API_KEY to extract with an LLM)."
+    )
 
 
 @dataclass
@@ -87,10 +105,7 @@ class GlinerInstallError(CogneeConfigurationError):
         super().__init__(
             f"Could not install the GLiNER runtime automatically: {message}",
             "GlinerInstallError",
-            remediation=(
-                f"Install cognee with the GLiNER extra: {INSTALL_EXTRA_HINT} "
-                "(or set LLM_API_KEY to extract with an LLM)."
-            ),
+            remediation=_remediation(step, installer),
         )
 
 
@@ -322,7 +337,7 @@ def install_gliner_runtime(
         logger.info(
             "Tip: if you keep using GLiNER, install cognee with the extra (%s) so it stays "
             "in your environment instead of being downloaded again.",
-            INSTALL_EXTRA_HINT,
+            _install_extra_hint(outcome.installer),
         )
         return outcome
     finally:

@@ -71,6 +71,43 @@ def test_installer_prefers_pip_then_uv_then_raises():
         install.installer_command()
 
 
+def test_missing_installer_remediation_bootstraps_pip_or_uv():
+    with (
+        patch("importlib.util.find_spec", return_value=None),
+        patch.object(install, "find_uv", return_value=None),
+        pytest.raises(install.GlinerInstallError, match="neither pip nor uv") as raised,
+    ):
+        install.installer_command()
+    assert (raised.value.step, raised.value.installer) == ("installer", None)
+    remediation = raised.value.remediation
+    assert "python -m ensurepip" in remediation
+    assert "install uv" in remediation
+    assert 'uv pip install "cognee[gliner]"' in remediation
+    assert "LLM_API_KEY" in remediation
+    assert not remediation.startswith(
+        'Install cognee with the GLiNER extra: pip install "cognee[gliner]"'
+    )
+
+
+def test_remediation_matches_the_active_installer_for_pip_and_uv_environments():
+    with patch("importlib.util.find_spec", return_value=object()):
+        pip_installer, _ = install.installer_command()
+    pip_error = install.GlinerInstallError("step failed", "torch", pip_installer)
+    assert pip_error.remediation.startswith(
+        'Install cognee with the GLiNER extra: pip install "cognee[gliner]"'
+    )
+
+    with (
+        patch("importlib.util.find_spec", return_value=None),
+        patch.object(install, "find_uv", return_value="/bin/uv"),
+    ):
+        uv_installer, _ = install.installer_command()
+    uv_error = install.GlinerInstallError("step failed", "torch", uv_installer)
+    assert uv_error.remediation.startswith(
+        'Install cognee with the GLiNER extra: uv pip install "cognee[gliner]"'
+    )
+
+
 UV_EXECUTABLE = "uv.exe" if sys.platform == "win32" else "uv"
 
 
@@ -238,6 +275,16 @@ def test_a_successful_install_suggests_the_extra(tmp_path, caplog):
     logged = " | ".join(record.getMessage() for record in caplog.records)
     assert (
         'Tip: if you keep using GLiNER, install cognee with the extra (pip install "cognee[gliner]")'
+        in logged
+    )
+
+
+def test_a_successful_uv_install_suggests_the_uv_extra_hint(tmp_path, caplog):
+    with caplog.at_level(logging.INFO):
+        _install(tmp_path, present=set(), installer="uv")
+    logged = " | ".join(record.getMessage() for record in caplog.records)
+    assert (
+        'Tip: if you keep using GLiNER, install cognee with the extra (uv pip install "cognee[gliner]")'
         in logged
     )
 
