@@ -21,6 +21,10 @@ class DltRowData:
     # row's key and the hash of its staged cells, both as the staging database computes them.
     row_key: str | None = None
     detection_hash: str | None = None
+    # The key of the row each of its foreign keys points at, as the staging database
+    # computes it, by the position of the key among its table's foreign keys
+    # (``dlt_row_state.foreign_key_groups``). None for a key with an empty cell.
+    fk_target_keys: dict[int, str | None] | None = None
 
 
 class DltRows(list[DltRowData]):

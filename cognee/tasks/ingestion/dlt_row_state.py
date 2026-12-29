@@ -36,6 +36,7 @@ from .dlt_row_data import DltRowData
 from .exceptions.exceptions import InvalidDLTArgumentError
 from .ingest_dlt_source import (
     _DETECTION_HASH_COLUMN,
+    _FK_TARGET_KEY_PREFIX,
     _ROW_KEY_COLUMN,
     StagedSource,
     _compute_schema_hash,
@@ -91,6 +92,14 @@ def column_types(table_info: dict) -> dict[str, str]:
 def key_columns(table_name: str, table_info: dict, primary_key: str | None) -> list[str]:
     """The columns a staged table's rows are keyed on, resolved as reading them does."""
     return _resolve_primary_key(primary_key, table_info, table_columns(table_info), table_name)
+
+
+def foreign_key_groups(foreign_keys: list, keys: dict[str, list[str]]) -> list:
+    """A table's foreign keys as ``(target table, [(column, target column), ...], target
+    key columns or None)``, in a fixed order: a row's ``fk_target_keys`` go by position."""
+    from .resolve_dlt_sources import _fk_keys
+
+    return list(_fk_keys(foreign_keys, keys))
 
 
 def _is_sqlite(staged: StagedSource) -> bool:
@@ -205,18 +214,21 @@ class SourceChanges:
     base: str | None
     # Every staged table: schema_info, foreign_keys, dlt_db_name, primary_key, row_count.
     tables: dict[str, dict]
-    # Unchanged rows the changed ones are linked with: rows with a foreign key to a
-    # changed row, whose edge to it is written again, and the rows changed ones point at.
+    # The node id applied for the unchanged row a changed row's foreign key points at, by
+    # (target table, the key's values joined as ``_resolve_fk_references`` joins them).
+    target_node_ids: dict[tuple[str, str], str] = field(default_factory=dict)
+    # Unchanged rows that changed rows point at through a foreign key to columns their
+    # table is not keyed on (a UNIQUE column): the row records cannot find those, so the
+    # rows are read. With the node id applied for each, by (table, row key).
     kept_rows: list[DltRowData] = field(default_factory=list)
-    # (table, row key) of the kept rows that are only pointed at.
-    target_only: set[tuple[str, str]] = field(default_factory=set)
-    # The node id applied for each kept row, by (table, row key).
     node_ids: dict[tuple[str, str], str] = field(default_factory=dict)
     # Applied rows that are no longer staged.
     removed: list[AppliedRow] = field(default_factory=list)
-    # Node ids the graph may hold for rows emitted now: the ones applied for them, and
-    # every one a manifest that still waits for cognify emitted.
-    replaced_node_ids: set[str] = field(default_factory=set)
+    # The nodes the graph may hold for each row emitted now, by (table, row key): the one
+    # applied for it, and every one a manifest that still waits for cognify emitted.
+    replaces: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    # Nodes a waiting manifest emitted for rows that are no longer staged.
+    dropped_node_ids: set[str] = field(default_factory=set)
     # Whether a manifest of changes waits for cognify, and this one takes over its rows.
     carries_waiting: bool = False
 
@@ -399,12 +411,13 @@ class RowState:
         self.applied_id, self.applied_emission = self.pending_id, self.pending_emission
         await self.clear_pending()
 
-    async def waiting_node_ids(self) -> set[str]:
-        """Every node id the pending records name."""
+    async def waiting_nodes(self) -> list[AppliedRow]:
+        """Every row and node the pending records name."""
         result = await self.conn.execute(
-            text(f"SELECT node_id FROM {self.pending} WHERE source_name = :s"), self._source
+            text(f"SELECT table_name, row_key, node_id FROM {self.pending} WHERE source_name = :s"),
+            self._source,
         )
-        return set(result.scalars().all())
+        return [AppliedRow(*record) for record in result]
 
     async def write_pending(
         self,
@@ -478,17 +491,37 @@ class RowState:
         ).one()
         return rows, rows == distinct
 
-    def keyed_rows_sql(self, table_name: str, table_info: dict, keys: list[str]) -> str:
-        """SQL for every staged row of a table with its key and detection hash."""
+    def keyed_rows_sql(
+        self, table_name: str, table_info: dict, keys: list[str], fk_groups: list = ()
+    ) -> str:
+        """SQL for every staged row of a table with its key, its detection hash and, for
+        each foreign key to the key of another table (``fk_groups``, by position), the
+        key of the row it points at: the same text that row's own key is."""
         table = _qualified_table(self.staged.relational_config, table_name)
+        targets = ""
+        for position, (_, pairs, target_key_columns) in enumerate(fk_groups):
+            if target_key_columns is None:
+                continue
+            columns = [column for column, _ in pairs]
+            empty = " OR ".join(f"t.{_quote_identifier(column)} IS NULL" for column in columns)
+            targets += (
+                f", CASE WHEN {empty} THEN NULL ELSE {row_key_sql(columns, 't')} END "
+                f"AS {_FK_TARGET_KEY_PREFIX}{position}"
+            )
         return (
             f"SELECT t.*, {row_key_sql(keys, 't')} AS {ROW_KEY_COLUMN}, "
-            f"{detection_hash_sql(self.staged, table_info, 't')} AS {DETECTION_HASH_COLUMN} "
-            f"FROM {table} t"
+            f"{detection_hash_sql(self.staged, table_info, 't')} AS {DETECTION_HASH_COLUMN}"
+            f"{targets} FROM {table} t"
         )
 
     def changed_rows_sql(
-        self, table_name: str, table_info: dict, keys: list[str], *, with_waiting: bool
+        self,
+        table_name: str,
+        table_info: dict,
+        keys: list[str],
+        fk_groups: list = (),
+        *,
+        with_waiting: bool,
     ) -> str:
         """SQL for the staged rows of a table that are not applied with their detection
         hash: new rows and rows whose cells changed. ``with_waiting`` adds the rows the
@@ -499,8 +532,9 @@ class RowState:
             if with_waiting
             else ""
         )
+        keyed = self.keyed_rows_sql(table_name, table_info, keys, fk_groups)
         return (
-            f"SELECT staged.* FROM ({self.keyed_rows_sql(table_name, table_info, keys)}) staged "
+            f"SELECT staged.* FROM ({keyed}) staged "
             f"LEFT JOIN {self.rows} applied ON applied.source_name = :s "
             f"AND applied.table_name = :t AND applied.row_key = staged.{ROW_KEY_COLUMN} "
             "WHERE applied.row_key IS NULL "
@@ -589,8 +623,6 @@ async def read_source_changes(
 
     Called under the staging locks of the load, before its staged rows are emptied.
     """
-    from .resolve_dlt_sources import _fk_keys
-
     async with _staging_connection(staged) as conn:
         await prepare_connection(staged, conn)
         state = await RowState.open(staged, conn, stored.source_name)
@@ -680,81 +712,89 @@ async def read_source_changes(
             tables=tables,
             carries_waiting=carries_waiting,
         )
-        if carries_waiting:
-            changes.replaced_node_ids |= await state.waiting_node_ids()
+        fk_groups = {
+            name: foreign_key_groups(meta["foreign_keys"], keys) for name, meta in tables.items()
+        }
 
         changed: dict[str, dict[str, DltRowData]] = {}
         for table_name, table_info in staged.schema.items():
             found = await read(
                 table_name,
                 state.changed_rows_sql(
-                    table_name, table_info, keys[table_name], with_waiting=carries_waiting
+                    table_name,
+                    table_info,
+                    keys[table_name],
+                    fk_groups[table_name],
+                    with_waiting=carries_waiting,
                 ),
                 s=stored.source_name,
                 t=table_name,
             )
             changed[table_name] = {row.row_key: row for row in found}
-            replaced = await state.applied(table_name, list(changed[table_name]))
-            changes.replaced_node_ids |= set(replaced.values())
+            applied = await state.applied(table_name, list(changed[table_name]))
+            for row_key, node_id in applied.items():
+                changes.replaces.setdefault((table_name, row_key), set()).add(node_id)
             if table_name in emptied:
                 # What is staged is what arrived since: the applied rows that are not
                 # staged stand, and the table is them and the rows that are new.
                 tables[table_name]["row_count"] = (
-                    await state.applied_count(table_name) + len(found) - len(replaced)
+                    await state.applied_count(table_name) + len(found) - len(applied)
                 )
             else:
                 changes.removed.extend(await state.removed_rows(table_name, keys[table_name]))
-
-        async def linked(table_name: str, other_table: str, pairs, other_keys: list[str]):
-            """The unchanged rows of ``table_name`` that share the paired values with the
-            rows of ``other_table`` keyed ``other_keys``."""
-            found: dict[str, DltRowData] = {}
-            sql = state.linked_rows_sql(
-                table_name,
-                staged.schema[table_name],
-                keys[table_name],
-                other_table,
-                keys[other_table],
-                pairs,
-            )
-            for batch in id_batches(other_keys):
-                for row in await read(table_name, sql, keys=batch):
-                    if row.row_key not in changed[table_name]:
-                        found[row.row_key] = row
-            return found
-
-        # Unchanged rows with a foreign key to a changed row: the edge goes with the node
-        # the row had, so it is written again to the node the row gets.
-        referencing: dict[str, dict[str, DltRowData]] = {name: {} for name in staged.schema}
-        for table_name, meta in tables.items():
-            for ref_table, pairs, _ in _fk_keys(meta["foreign_keys"], keys):
-                if changed.get(ref_table):
-                    referencing[table_name].update(
-                        await linked(table_name, ref_table, pairs, list(changed[ref_table]))
+        if carries_waiting:
+            for waiting in await state.waiting_nodes():
+                if waiting.row_key in changed.get(waiting.table_name, {}):
+                    changes.replaces.setdefault((waiting.table_name, waiting.row_key), set()).add(
+                        waiting.node_id
                     )
-        # The unchanged rows that the changed rows, and those, point at.
-        targets: dict[str, dict[str, DltRowData]] = {name: {} for name in staged.schema}
-        for table_name, meta in tables.items():
-            pointing = list(changed[table_name]) + list(referencing[table_name])
-            for ref_table, pairs, _ in _fk_keys(meta["foreign_keys"], keys):
-                if pointing and ref_table in staged.schema:
+                else:
+                    changes.dropped_node_ids.add(waiting.node_id)
+
+        # The unchanged rows the changed ones point at. One a foreign key finds by its
+        # table's key is found among the applied rows, by that key. One it finds by other
+        # columns is read from its staged table.
+        for table_name, rows_of_table in changed.items():
+            for position, (ref_table, pairs, target_key_columns) in enumerate(
+                fk_groups[table_name]
+            ):
+                if ref_table not in staged.schema or not rows_of_table:
+                    continue
+                if target_key_columns is None:
                     reverse = [(ref_column, column) for column, ref_column in pairs]
-                    targets[ref_table].update(
-                        await linked(ref_table, table_name, reverse, pointing)
+                    sql = state.linked_rows_sql(
+                        ref_table,
+                        staged.schema[ref_table],
+                        keys[ref_table],
+                        table_name,
+                        keys[table_name],
+                        reverse,
                     )
-
-        for table_name in staged.schema:
-            kept = {**targets[table_name], **referencing[table_name]}
-            changes.kept_rows.extend(kept.values())
-            changes.target_only |= {
-                (table_name, row_key)
-                for row_key in targets[table_name]
-                if row_key not in referencing[table_name]
-            }
-            applied = await state.applied(table_name, list(kept))
-            changes.node_ids.update(
-                {(table_name, row_key): node_id for row_key, node_id in applied.items()}
-            )
+                    targets: dict[str, DltRowData] = {}
+                    for batch in id_batches(list(rows_of_table)):
+                        for row in await read(ref_table, sql, keys=batch):
+                            if row.row_key not in changed[ref_table]:
+                                targets[row.row_key] = row
+                    changes.kept_rows.extend(targets.values())
+                    applied = await state.applied(ref_table, list(targets))
+                    changes.node_ids.update(
+                        {(ref_table, row_key): node_id for row_key, node_id in applied.items()}
+                    )
+                    continue
+                pointed_at: dict[str, str] = {}
+                for row in rows_of_table.values():
+                    target_key = (row.fk_target_keys or {}).get(position)
+                    if target_key is not None and target_key not in changed[ref_table]:
+                        pointed_at[target_key] = ":".join(
+                            str(row.row_data.get(column)) for column, _ in pairs
+                        )
+                applied = await state.applied(ref_table, list(pointed_at))
+                changes.target_node_ids.update(
+                    {
+                        (ref_table, pointed_at[target_key]): node_id
+                        for target_key, node_id in applied.items()
+                    }
+                )
 
         emitted = [row for rows_of_table in changed.values() for row in rows_of_table.values()]
         return emitted, changes
