@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import ipaddress
 import os
 import re
@@ -42,10 +43,19 @@ def is_csv_upload(item) -> bool:
 def csv_source_name(filename: str) -> str:
     """Deterministic dlt resource name for a CSV file, derived from its
     basename stem. The manifest identity is seeded from this name, so it must
-    be stable across runs and distinct across files."""
+    be stable across runs and distinct across files.
+
+    When normalization is lossy (punctuation, case, leading/trailing
+    underscores, or non-ASCII characters), a short hash of the original stem
+    is appended so distinct filenames never collide on the same DLT source.
+    """
     stem = os.path.splitext(os.path.basename(filename))[0]
     safe = re.sub(r"[^A-Za-z0-9_]+", "_", stem).strip("_").lower()
-    return safe or "csv_source"
+    if safe and safe == stem:
+        return safe
+    suffix = hashlib.sha256(stem.encode("utf-8")).hexdigest()[:8]
+    base = safe or "csv_source"
+    return f"{base}_{suffix}"
 
 
 def create_dlt_source_from_connection_string(

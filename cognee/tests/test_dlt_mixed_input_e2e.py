@@ -25,6 +25,7 @@ from cognee import SearchType
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.shared.logging_utils import get_logger
+from cognee.tasks.ingestion.create_dlt_source import csv_source_name
 
 logger = get_logger()
 
@@ -48,7 +49,7 @@ UNIQUE_ROW_COUNT = 3
 # must resolve to its own manifest named after the filename stem.
 MACHINES_CSV = b"id,hostname,room\n1,turing-01,lab-a\n2,hopper-02,lab-b\n"
 MACHINES_ROW_COUNT = 2
-MACHINES_SOURCE_NAME = "lab_machines"
+MACHINES_SOURCE_NAME = csv_source_name("Lab Machines.csv")
 
 
 def _system_metadata(row) -> dict:
