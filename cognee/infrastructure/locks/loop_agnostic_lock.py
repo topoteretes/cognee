@@ -136,7 +136,10 @@ class LoopAgnosticLock:
     def try_acquire(self) -> bool:
         """Take the lock if it is free and nobody is queued for it; never waits."""
         with self._mutex:
-            if self._locked or self._waiters:
+            if self._locked:
+                return False
+            self._wake_next_locked()
+            if self._waiters:
                 return False
             self._locked = True
             return True
