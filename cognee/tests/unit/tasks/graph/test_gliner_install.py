@@ -66,9 +66,18 @@ def test_installer_prefers_pip_then_uv_then_raises():
         patch.object(install, "find_uv", return_value=None),
         pytest.raises(
             install.GlinerInstallError, match=r"neither pip nor uv(.|\n)*cognee\[gliner\]"
-        ),
+        ) as raised,
     ):
         install.installer_command()
+    assert "ensurepip" in raised.value.remediation
+    assert "cognee[gliner]" in raised.value.remediation
+
+
+def test_non_installer_failures_keep_generic_extra_hint():
+    error = install.GlinerInstallError("lock unavailable", "lock")
+    assert error.remediation.startswith(
+        'Install cognee with the GLiNER extra: pip install "cognee[gliner]"'
+    )
 
 
 UV_EXECUTABLE = "uv.exe" if sys.platform == "win32" else "uv"
