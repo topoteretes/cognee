@@ -494,11 +494,19 @@ export default function SearchPage() {
           </div>
         )}
 
-        {/* Sidebar toggle when collapsed */}
+        {/* Conversation controls when history is collapsed */}
         {!sidebarOpen && (
-          <div style={{ padding: "10px 12px 0" }}>
+          <div className="flex flex-wrap items-center gap-2 px-3 pt-2.5">
             <button onClick={() => setSidebarOpen(true)} className="cursor-pointer rounded p-1.5" style={{ background: "none", border: "none", color: "rgba(237,236,234,0.5)", display: "flex" }} title="Open history">
               <SidebarIcon />
+            </button>
+            <button
+              type="button"
+              onClick={newConversation}
+              className="flex cursor-pointer items-center gap-1 rounded px-2 py-1.5 text-sm text-[#BC9BFF]"
+            >
+              <PlusIcon />
+              New conversation
             </button>
           </div>
         )}
