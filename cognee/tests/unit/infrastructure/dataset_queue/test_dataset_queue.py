@@ -1036,6 +1036,51 @@ class TestIdleKeepAlive:
         thread_cls.assert_called_once()
         thread.start.assert_called_once()
 
+    def test_reaper_does_not_pause_through_time_sleep(self, monkeypatch):
+        """Tests replace ``time.sleep`` for the whole process to skip their own waits. A
+        reaper that paused through it swept in a busy loop for as long as that lasted,
+        and every pass called the replacement."""
+        import threading
+        import time
+
+        from cognee.infrastructure.databases.dataset_queue.queue import DatasetQueue
+        from cognee.infrastructure.databases.utils import closing_lru_cache
+
+        class Stop(Exception):
+            pass
+
+        class Pause:
+            waits: list[float] = []
+
+            def wait(self, timeout):
+                self.waits.append(timeout)
+                if len(self.waits) == 3:
+                    raise Stop
+                return False
+
+        loop_thread = threading.get_ident()
+        real_sleep = time.sleep
+
+        def sleep(seconds):
+            # The other threads of the test process keep their sleep.
+            if threading.get_ident() == loop_thread:
+                raise AssertionError("the reaper paused through time.sleep")
+            real_sleep(seconds)
+
+        sweeps = []
+        monkeypatch.setattr(time, "sleep", sleep)
+        monkeypatch.setattr(
+            closing_lru_cache, "evict_and_close_idle_all", lambda ttl: sweeps.append(ttl) or 0
+        )
+        queue = DatasetQueue(enabled=True, max_concurrent=5, idle_ttl_seconds=900)
+        queue._reaper_pause = Pause()
+
+        with pytest.raises(Stop):
+            queue._reap_loop()
+
+        assert Pause.waits == [60.0, 60.0, 60.0]
+        assert sweeps == [900.0, 900.0]
+
     def test_settings_read_ttl_from_env(self):
         import os
         from unittest.mock import patch as env_patch
