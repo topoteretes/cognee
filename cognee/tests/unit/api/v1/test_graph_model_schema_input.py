@@ -18,9 +18,11 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
+import cognee
 from cognee.api.v1.cognify.routers.get_cognify_router import get_cognify_router
 from cognee.api.v1.remember.routers.get_remember_router import get_remember_router
 from cognee.exceptions import CogneeApiError, CogneeValidationError
+from cognee.infrastructure.databases.graph.config import get_graph_config
 from cognee.infrastructure.engine import DataPoint, Edge, FromIdentity
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.shared.data_models import KnowledgeGraph
@@ -294,6 +296,31 @@ async def test_cognify_takes_none_as_the_default_model(local_cognify):
 
 
 @pytest.mark.asyncio
+async def test_cognify_defaults_to_the_model_set_in_config(local_cognify):
+    with patch.object(get_graph_config(), "graph_model", KnowledgeGraph):
+        cognee.config.set_graph_model(StaffGraph)
+        await cognify_mod.cognify(extractor="llm")
+
+    assert local_cognify.tasks.await_args.kwargs["graph_model"] is StaffGraph
+
+
+def test_set_graph_model_refuses_none():
+    with patch.object(get_graph_config(), "graph_model", StaffGraph):
+        with pytest.raises(ValueError, match="got None"):
+            cognee.config.set_graph_model(None)
+
+        assert get_graph_config().graph_model is StaffGraph
+
+
+@pytest.mark.asyncio
+async def test_cognify_prefers_the_callers_model_over_config(local_cognify):
+    with patch.object(get_graph_config(), "graph_model", StaffGraph):
+        await cognify_mod.cognify(graph_model=KnowledgeGraph, extractor="llm")
+
+    assert local_cognify.tasks.await_args.kwargs["graph_model"] is KnowledgeGraph
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("run_in_background", [False, True])
 @pytest.mark.parametrize(
     "case, schema, error, text", INVALID_SCHEMAS, ids=[c[0] for c in INVALID_SCHEMAS]
@@ -400,6 +427,19 @@ async def test_remember_refuses_an_invalid_schema_before_storing(
         )
 
     local_remember.setup.assert_not_awaited()
+    local_remember.add.assert_not_awaited()
+    local_remember.cognify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_remember_checks_the_model_set_in_config(local_remember):
+    _, schema, error, text = INVALID_SCHEMAS[0]
+    with (
+        patch.object(get_graph_config(), "graph_model", schema()),
+        pytest.raises(error, match=text),
+    ):
+        await remember_mod.remember("Ada works with Grace.")
+
     local_remember.add.assert_not_awaited()
     local_remember.cognify.assert_not_awaited()
 

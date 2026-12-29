@@ -288,8 +288,14 @@ class config:
         Parameters
         ----------
         graph_model : object
-            The graph extraction model to use.
+            The graph extraction model to use: a model class or its JSON schema dict.
+            ``None`` is refused; pass ``KnowledgeGraph`` to go back to the default.
         """
+        if graph_model is None:
+            raise ValueError(
+                "graph_model must be a model class or a JSON schema dict, got None. "
+                "Pass KnowledgeGraph to use the default model."
+            )
         graph_config = get_graph_config()
         graph_config.graph_model = graph_model
 
