@@ -299,7 +299,9 @@ async def test_a_chunk_re_dated_by_an_edit_keeps_its_chunker_id(
         data_id=row.id, data=DATED_V2, dataset_id=dataset_id, user=default_user
     )
     assert redated["status"] == "incremental", redated
-    assert redated["redated_chunks"] == 1, "the edit did not re-date the later section"
+    # Both later sections see the year change, but only Opening has a date without
+    # a year ("27 April"); the undated Charter section keeps its subgraph.
+    assert redated["redated_chunks"] == 1, "the edit did not re-date the Opening section"
     chunks = await _stored_chunks(dataset_id, default_user)
     assert {chunk["chunker_id"] for chunk in chunks} == {SectionChunker.chunker_id}
 

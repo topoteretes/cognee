@@ -1,0 +1,36 @@
+{
+"wikiwars": [
+  {"document": "01_WW2", "start": 29974, "surface": "April 29", "values": ["1945-04-29"], "reason": "label typo: 1945-04-19"},
+  {"document": "18_SovietsInAfghanistan", "start": 27219, "surface": "November 15", "values": ["1988-11-15"], "reason": "the range 'from November 15 to February 15, 1989' follows a first half that ended in August 1988; the label said 1989"},
+  {"document": "04_AmRevWar", "start": 8491, "surface": "Christmas night", "values": ["1776-12-24", "1776-12-25"], "reason": "either: the night of the 24th into the 25th, or of the 25th"},
+  {"document": "02_WW1", "start": 18709, "surface": "February", "values": ["1917-02", "1917-03"], "reason": "either: 'March 1917 (February in the pre-revolutionary Russian calendar)', the same moment in two calendars"},
+  {"document": "07_IraqWar", "start": 1008, "surface": "9:34 p.m., March 19 EST", "values": ["2003-03-19", "2003-03-20"], "reason": "either: the same moment as March 20 Baghdad time"},
+  {"document": "02_WW1", "start": 23177, "surface": "'99", "values": [], "reason": "name: the '99 Boys"},
+  {"document": "02_WW1", "start": 23199, "surface": "'99", "values": [], "reason": "name: Ragazzi del '99"},
+  {"document": "02_WW1", "start": 18793, "surface": "February", "values": [], "reason": "name: the February Revolution"},
+  {"document": "05_VietnamWar", "start": 44484, "surface": "1812", "values": [], "reason": "name: the War of 1812, used only for its name"},
+  {"document": "08_FrenchRev", "start": 10204, "surface": "August", "values": [], "reason": "name: the August Decrees"},
+  {"document": "08_FrenchRev", "start": 20241, "surface": "'89", "values": [], "reason": "name: the Club of '89"},
+  {"document": "08_FrenchRev", "start": 25840, "surface": "1911", "values": [], "reason": "name: the 1911 Encyclopaedia Britannica"},
+  {"document": "22_SecondItaloAbyssinianWar", "start": 9178, "surface": "Christmas", "values": [], "reason": "name: the Christmas Offensive"},
+  {"document": "06_KoreanWar", "start": 3976, "surface": "1998", "values": [], "reason": "citation: a book's publication year"},
+  {"document": "06_KoreanWar", "start": 18409, "surface": "2003", "values": [], "reason": "citation: a book's publication year"},
+  {"document": "06_KoreanWar", "start": 20829, "surface": "1953", "values": [], "reason": "citation: 3 C.F.R. 99 (1953)"},
+  {"document": "02_WW1", "start": 42342, "surface": "1913", "values": [], "reason": "comparison baseline: 53% of 1913 levels"},
+  {"document": "07_IraqWar", "start": 32375, "surface": "1995", "values": [], "reason": "comparison baseline: the first incursion since 1995"},
+  {"document": "07_IraqWar", "start": 44833, "surface": "2003", "values": [], "reason": "comparison baseline: the lowest level since the 2003 invasion"},
+  {"document": "12_IranIraq", "start": 13133, "surface": "early 1980", "values": [], "reason": "comparison baseline: for the first time since early 1980"},
+  {"document": "20_PolishSoviet", "start": 25928, "surface": "1813", "values": [], "reason": "comparison baseline: the largest cavalry battle since 1813"},
+  {"document": "02_WW1", "start": 49132, "surface": "December", "values": [], "reason": "hypothetical: could only continue the war until December"},
+  {"document": "05_VietnamWar", "start": 17125, "surface": "Christmas 1963", "values": [], "reason": "predicted: victory by Christmas 1963"},
+  {"document": "05_VietnamWar", "start": 56465, "surface": "1 May", "values": [], "reason": "planned: the capture of Saigon before 1 May"},
+  {"document": "07_IraqWar", "start": 20498, "surface": "Christmas 2007", "values": [], "reason": "planned: troops home by Christmas 2007"},
+  {"document": "16_SpanishCivilWar", "start": 5204, "surface": "the new year", "values": [], "reason": "anchor only: 'eight days before the new year'; nothing happened on it"}
+],
+"ancient_time_english": [
+  {"document": "ancient_YearOfTheFourEmperors", "start": 6587, "surface": "July 1", "values": ["0069-07-01"], "reason": "label typo: 0067-07-01; the passage is about AD 69"},
+  {"document": "ancient_YearOfTheFourEmperors", "start": 6878, "surface": "August", "values": ["0069-08"], "reason": "label typo: 0067-08; the passage is about AD 69"},
+  {"document": "ancient_YearOfTheFourEmperors", "start": 6938, "surface": "October", "values": ["0069-10"], "reason": "label typo: 0067-10; the passage is about AD 69"},
+  {"document": "ancient_YearOfTheFourEmperors", "start": 8526, "surface": "June 9", "values": ["0068-06-09"], "add": true, "reason": "unlabelled: 'commits suicide (June 9)', right after the labelled 'June 8'"}
+]
+}

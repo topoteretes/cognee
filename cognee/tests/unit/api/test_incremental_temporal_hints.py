@@ -10,7 +10,7 @@ later chunk, and an edited later chunk must still see the earlier year.
 import hashlib
 import importlib
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
@@ -21,12 +21,19 @@ from cognee.modules.chunking.TextChunker import TextChunker
 from cognee.modules.data.processing.document_types.TextDocument import TextDocument
 
 incremental = importlib.import_module("cognee.api.v1.update.incremental")
+temporal_hints = importlib.import_module("cognee.modules.engine.utils.temporal_hints")
 
 VISIT_1947 = "The visit began on 23 March 1947. "
 VISIT_1948 = "The visit began on 23 March 1948. "
 RETURN = "On 27 April, they returned."
 RETURN_EDITED = "On 27 April, they finally returned."
 UNDATED = "The museum has three floors. "
+# Over 150 characters with no year: the snippet around a year never reaches past it,
+# so an edit beyond it leaves the year context of later chunks unchanged.
+FILLER = (
+    "The guide showed them the halls one by one, the old maps and the long gallery of "
+    "portraits, and then the garden behind the house where the gardeners kept their tools. "
+)
 
 
 def _document():
@@ -63,45 +70,65 @@ def _fresh(document, text: str, index: int) -> DocumentChunk:
     )
 
 
-# --- the pure replan -------------------------------------------------------------
+async def _redate(plan: ChunkPlan, stored: list[dict], timestamps: dict | None = None):
+    """``_plan_redating`` with each chunk's stored Timestamps given, not read from a graph."""
+    timestamps = timestamps or {}
+
+    async def stored_timestamp_years(chunk_ids):
+        return {i: temporal_hints.timestamp_years(timestamps.get(i, [])) for i in chunk_ids}
+
+    with patch.object(incremental, "_stored_timestamp_years", stored_timestamp_years):
+        return await incremental._plan_redating(plan, stored)
 
 
-def test_editing_an_earlier_year_redates_the_later_chunk_that_inferred_from_it():
+# --- the replan -------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_editing_an_earlier_year_redates_the_later_chunk_that_inferred_from_it():
     first, second = _stored(VISIT_1947, 0), _stored(RETURN, 1)
     plan = ChunkPlan(fresh=[_fresh(_document(), VISIT_1948, 0)], deleted_ids=[first["id"]])
 
-    new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
+    new_hints, redated = await _redate(plan, [first, second], {second["id"]: ["1947-04-27"]})
 
     assert redated == [second["id"]]  # unchanged text, changed meaning
-    assert new_hints[0] == []
-    assert len(new_hints[1]) == 1 and "1948-04-27" in new_hints[1][0]
+    assert new_hints[0].year_context == ()
+    assert new_hints[1].year_context[0].startswith("- 1948:")
 
 
-def test_editing_the_later_chunk_keeps_the_earlier_year_in_its_hints():
+@pytest.mark.asyncio
+async def test_editing_the_later_chunk_keeps_the_earlier_year_in_its_hints():
     first, second = _stored(VISIT_1947, 0), _stored(RETURN, 1)
     plan = ChunkPlan(fresh=[_fresh(_document(), RETURN_EDITED, 1)], deleted_ids=[second["id"]])
 
-    new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
+    new_hints, redated = await _redate(plan, [first, second])
 
     assert redated == []  # the kept chunk's hints did not change
-    assert "1947-04-27" in new_hints[1][0]  # the fresh chunk sees the whole document
+    # the fresh chunk sees the whole document
+    assert new_hints[1].year_context[0].startswith("- 1947:")
 
 
-def test_edits_that_do_not_touch_date_context_redate_nothing():
-    first, second, third = _stored(VISIT_1947, 0), _stored(UNDATED, 1), _stored(RETURN, 2)
-    # The undated middle chunk is rewritten; the year upstream of "27 April" is intact.
+@pytest.mark.asyncio
+async def test_edits_that_do_not_touch_date_context_redate_nothing():
+    first = _stored(VISIT_1947 + FILLER, 0)
+    second, third = _stored(UNDATED, 1), _stored(RETURN, 2)
+    # The undated middle chunk is rewritten; the year upstream of "27 April" is intact,
+    # and the edit is beyond the text its snippet carries (an edit inside it would
+    # change the year context, and re-date the chunks that see it).
     plan = ChunkPlan(
         fresh=[_fresh(_document(), "The museum has four floors. ", 1)], deleted_ids=[second["id"]]
     )
 
-    _new_hints, redated = incremental._replan_temporal_hints(plan, [first, second, third])
+    _new_hints, redated = await _redate(plan, [first, second, third])
 
     assert redated == []
 
 
-def test_replan_follows_moved_and_reused_positions():
+@pytest.mark.asyncio
+async def test_replan_follows_moved_and_reused_positions():
     """A chunk that shifts position is compared at its FINAL position in the new text."""
-    first, second = _stored(VISIT_1947, 0), _stored(RETURN, 1)
+    # The filler keeps the inserted paragraph outside the text around the year.
+    first, second = _stored(FILLER + VISIT_1947, 0), _stored(RETURN, 1)
     # An undated paragraph is inserted at the front: both stored chunks move down one.
     plan = ChunkPlan(
         fresh=[_fresh(_document(), UNDATED, 0)],
@@ -109,10 +136,150 @@ def test_replan_follows_moved_and_reused_positions():
         reused={second["id"]: 2},
     )
 
-    new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
+    new_hints, redated = await _redate(plan, [first, second])
 
     assert redated == []
-    assert new_hints[0] == [] and new_hints[1] == [] and "1947-04-27" in new_hints[2][0]
+    assert new_hints[0].year_context == () and new_hints[1].year_context == ()
+    assert new_hints[2].year_context[0].startswith("- 1947:")
+
+
+@pytest.mark.asyncio
+async def test_editing_text_around_a_year_redates_nothing():
+    """The snippet around 1947 changes, the year does not: "27 April" keeps its date."""
+    first, second = _stored(VISIT_1947, 0), _stored(RETURN, 1)
+    edited = "The visit began on 23 March 1947, in the rain. "
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[first["id"]])
+
+    new_hints, redated = await _redate(plan, [first, second], {second["id"]: ["1947-04-27"]})
+
+    assert "in the rain" in new_hints[1].year_context[0]  # the edit is inside the snippet
+    assert redated == []
+
+
+@pytest.mark.asyncio
+async def test_a_chunk_that_states_the_lost_year_is_not_redated():
+    """1947 leaves the later chunk's context, but its 1947 Timestamp came from its own text."""
+    first, second = _stored(VISIT_1947, 0), _stored("They returned on 27 April 1947.", 1)
+    plan = ChunkPlan(fresh=[_fresh(_document(), VISIT_1948, 0)], deleted_ids=[first["id"]])
+
+    new_hints, redated = await _redate(plan, [first, second], {second["id"]: ["1947-04-27"]})
+
+    assert new_hints[1].year_context[0].startswith("- 1948:")  # the context years changed
+    assert redated == []
+
+
+@pytest.mark.asyncio
+async def test_a_chunk_whose_own_hints_change_is_redated(monkeypatch):
+    """The edit changes the document's language: the chunk's own hints differ."""
+    languages = iter(["en", None])  # the old text, then the new one
+    monkeypatch.setattr(temporal_hints, "document_language", lambda text: next(languages))
+    first, second = _stored(VISIT_1947, 0), _stored(RETURN, 1)
+    edited = "The visit began on 23 March 1947, in the rain. "
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[first["id"]])
+
+    new_hints, redated = await _redate(plan, [first, second])
+
+    assert new_hints[1].date_hints == ()  # no usable language, no date hints
+    assert redated == [second["id"]]
+
+
+@pytest.mark.asyncio
+async def test_an_edit_that_keeps_every_year_redates_no_unchanged_chunk():
+    """The reviewer's case on PR #7088: 200 sections, the only year in the first one.
+
+    A word added next to 2021 changes the text of every later chunk's year context,
+    not its years; comparing whole hints re-dated all 199.
+    """
+    stored = _committee_sections()
+    edited = stored[0]["text"].replace("in 2021", "in 2021 officially")
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[stored[0]["id"]])
+
+    _new_hints, redated = await _redate(plan, stored)
+
+    assert redated == []
+
+
+@pytest.mark.asyncio
+async def test_an_added_year_redates_a_chunk_naming_a_month():
+    """2021 becomes 2022 in the reviewer's 200 sections, none dated yet: only those naming a month."""
+    stored = _committee_sections()
+    edited = stored[0]["text"].replace("2021", "2022")
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[stored[0]["id"]])
+
+    _new_hints, redated = await _redate(plan, stored)
+
+    dated = [chunk["id"] for chunk in stored if "27 April" in chunk["text"]]
+    assert len(dated) == 3
+    assert sorted(redated) == sorted(dated)
+
+
+@pytest.mark.asyncio
+async def test_a_chunk_without_a_timestamp_in_the_lost_year_is_not_redated():
+    """1947 is removed upstream; the later chunk's only Timestamp is in another year."""
+    first, second = _stored(VISIT_1947, 0), _stored(RETURN, 1)
+    edited = "The visit began long ago. "
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[first["id"]])
+
+    _new_hints, redated = await _redate(plan, [first, second], {second["id"]: ["1950-04-27"]})
+
+    assert redated == []
+
+
+@pytest.mark.asyncio
+async def test_a_relative_date_after_a_redated_month_is_redated():
+    """1948 reaches "27 April" and the relative date that counts from it."""
+    stored = [_stored(VISIT_1947, 0), _stored(RETURN, 1), _stored("Two days later they left.", 2)]
+    plan = ChunkPlan(fresh=[_fresh(_document(), VISIT_1948, 0)], deleted_ids=[stored[0]["id"]])
+
+    _new_hints, redated = await _redate(plan, stored)
+
+    assert redated == [stored[1]["id"], stored[2]["id"]]
+
+
+@pytest.mark.asyncio
+async def test_an_added_year_redates_nothing_in_undated_text():
+    """A year added to undated text: no month for it to date, so a relative phrase cannot use it."""
+    texts = ["The house was quiet. ", "We sat by the river. ", "Two days later they left."]
+    stored = [_stored(text, i) for i, text in enumerate(texts)]
+    edited = "The house was quiet in 1890. "
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[stored[0]["id"]])
+
+    _new_hints, redated = await _redate(plan, stored)
+
+    assert redated == []
+
+
+@pytest.mark.asyncio
+async def test_the_walk_stops_at_the_first_dated_chunk():
+    """The chunk after a dated one takes its year from there, not from the edited 1948."""
+    stored = [_stored(VISIT_1947, 0), _stored(RETURN, 1), _stored("On 3 May they left.", 2)]
+    plan = ChunkPlan(fresh=[_fresh(_document(), VISIT_1948, 0)], deleted_ids=[stored[0]["id"]])
+
+    _new_hints, redated = await _redate(plan, stored, {stored[1]["id"]: ["1947-04-27"]})
+
+    assert redated == [stored[1]["id"]]
+
+
+@pytest.mark.asyncio
+async def test_a_number_outside_the_year_range_redates_nothing():
+    first, second = _stored("The server listens on port 8080. ", 0), _stored(RETURN, 1)
+    edited = "The server listens on port 8081. "
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[first["id"]])
+
+    _new_hints, redated = await _redate(plan, [first, second])
+
+    assert redated == []
+
+
+def _committee_sections() -> list[dict]:
+    """200 stored sections: the first states the only year, sections 50, 100, 150 a year-less date."""
+    texts = [
+        f"Section {k}. The committee met and discussed item {k} at length. " for k in range(200)
+    ]
+    texts[0] = "The committee was founded in 2021 by three members. " + texts[0]
+    for k in (50, 100, 150):
+        texts[k] += "On 27 April the committee met again. "
+    return [_stored(text, k) for k, text in enumerate(texts)]
 
 
 # --- the writer -------------------------------------------------------------------
@@ -146,6 +313,9 @@ async def test_writer_retires_a_redated_chunk_before_re_extracting_it(monkeypatc
     monkeypatch.setattr(incremental, "add_data_points", AsyncMock())
     monkeypatch.setattr(incremental, "delete_chunks_incremental", delete)
     monkeypatch.setattr(incremental, "publish_updated_data", publish)
+    # "27 April" was dated 1947 from the first chunk; no graph is read.
+    years = {second["id"]: temporal_hints.timestamp_years(["1947-04-27"])}
+    monkeypatch.setattr(incremental, "_stored_timestamp_years", AsyncMock(return_value=years))
 
     result = await incremental._write_and_publish(
         {
@@ -170,8 +340,8 @@ async def test_writer_retires_a_redated_chunk_before_re_extracting_it(monkeypatc
     assert events[0][1] == [second["id"]]
     extracted = events[1][1]
     assert [(text, index) for text, index, _ in extracted] == [(VISIT_1948, 0), (RETURN, 1)]
-    assert extracted[0][2] == []
-    assert "1948-04-27" in extracted[1][2][0]
+    assert extracted[0][2].year_context == ()
+    assert extracted[1][2].year_context[0].startswith("- 1948:")
     assert events[2][1] == [first["id"]]  # the plan's own deletions still run after the write
     assert result["redated_chunks"] == 1
     assert result["added_chunks"] == 2 and result["kept_chunks"] == 0
@@ -190,7 +360,8 @@ async def test_writer_leaves_untouched_dates_alone(monkeypatch):
 
     async def extract(batch, **kwargs):
         assert [c.text for c in batch] == [RETURN_EDITED]
-        assert "1947-04-27" in batch[0]._temporal_hints[0]  # hint from the kept first chunk
+        # year context from the kept first chunk
+        assert batch[0]._temporal_hints.year_context[0].startswith("- 1947:")
         return []
 
     async def delete(chunk_ids, dataset_id, data_id):

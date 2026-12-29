@@ -1,0 +1,7 @@
+{{ text }}{% if date_hints %}
+
+DATE_HINTS (phrases picked from the text above; not part of the text):{% for hint in date_hints %}
+- "{{ hint }}"{% endfor %}{% endif %}{% if year_context %}
+
+POSSIBLE_YEAR_CONTEXT (excerpts from earlier in this document; not part of the text, extract nothing from them):{% for line in year_context %}
+{{ line }}{% endfor %}{% endif %}
