@@ -6,7 +6,7 @@ rows and workers with a different filesystem) are deliberately unverifiable.
 """
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -27,10 +27,17 @@ def _lock_path(token: str) -> Path:
 class RunOwnership:
     token: str | None
     closed: bool = False
+    # The lock a writer holds from ``take_run_ownership`` to ``release_run_ownership``.
+    lock: FileLock | None = field(default=None, repr=False, compare=False)
 
 
-@contextmanager
-def pipeline_run_ownership():
+def take_run_ownership() -> RunOwnership:
+    """Take a new run's ownership and hold it until ``release_run_ownership``.
+
+    The two halves of ``pipeline_run_ownership``, for a run whose record is
+    written before its pipeline starts (``reserve_pipeline_run``): the lock is
+    held across that wait, and the pipeline that continues the run releases it.
+    """
     owner = RunOwnership(str(uuid4()))
     path = _lock_path(owner.token)
     try:
@@ -41,14 +48,30 @@ def pipeline_run_ownership():
         logger.warning(
             "Run ownership unavailable; automatic recovery disabled for this run", exc_info=True
         )
-        yield RunOwnership(None)
-        return
+        return RunOwnership(None)
+    owner.lock = lock
+    return owner
+
+
+def release_run_ownership(owner: RunOwnership) -> None:
+    """Release an ownership ``take_run_ownership`` took; a closed run's marker is removed,
+    also when its lock was released before the run was closed."""
+    if owner.lock is not None:
+        owner.lock.release()
+        owner.lock = None
+    if owner.closed and owner.token is not None:
+        _remove_marker(_lock_path(owner.token))
+
+
+@contextmanager
+def pipeline_run_ownership(owner: RunOwnership | None = None):
+    """Hold a run's ownership for the block: a new one, or ``owner``, taken earlier for
+    a reserved run."""
+    owner = owner if owner is not None else take_run_ownership()
     try:
         yield owner
     finally:
-        lock.release()
-        if owner.closed:
-            _remove_marker(path)
+        release_run_ownership(owner)
 
 
 @contextmanager

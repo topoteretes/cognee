@@ -31,9 +31,9 @@ class GeminiTokenizer(TokenizerInterface):
 
         llm_config = get_llm_config()
 
-        from google import genai  # ty:ignore[unresolved-import]
+        import google.genai  # ty:ignore[import-not-found]
 
-        self.client = genai.Client(api_key=llm_config.llm_api_key)
+        self.client = google.genai.Client(api_key=llm_config.llm_api_key)
 
     def extract_tokens(self, text: str) -> list[Any]:
         """

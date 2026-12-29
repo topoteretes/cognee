@@ -26,6 +26,9 @@ from cognee.modules.integrations.registry import supported_integrations, use_int
 from cognee.modules.users.methods import get_authenticated_user
 
 USER_ID = uuid4()
+# The dataset a mocked ``forget`` reports it deleted; the staging copy is keyed by its id.
+DATASET_ID = uuid4()
+FORGOTTEN = {"dataset_id": str(DATASET_ID)}
 
 # The router package's __init__.py does `from .get_integrations_router import
 # get_integrations_router`, which rebinds that name on the package to the
@@ -404,7 +407,7 @@ def test_connection_status_of_an_unknown_named_account_is_still_a_404(client):
 
 def test_disconnect_with_delete_data_forgets_the_providers_dataset(client):
     integration = supported_integrations["fake"]
-    forget = AsyncMock()
+    forget = AsyncMock(return_value=FORGOTTEN)
     related = AsyncMock()
     credential = type("Cred", (), {"provider_account_id": "ACC1"})()
     with (
@@ -1096,22 +1099,12 @@ def no_pause(monkeypatch):
     )
 
 
-@pytest.fixture(autouse=True)
-def no_staging_drop(monkeypatch):
-    """A real drop takes its dataset's staging lock and the shared pipeline's, and deletes
-    files under dlt's pipelines directory; a drop that outlives the test client's loop would
-    keep those locks for every later dlt test. Tests that are about the drop pass their own."""
-    monkeypatch.setattr(_ingest_dlt_module, "drop_dlt_dataset", AsyncMock())
-
-
-def test_disconnect_with_delete_data_drops_the_staging_copy_too(client):
-    """``forget`` leaves dlt's staging database, state and load packages, which hold the
-    text of every synced row, so the same owner's next connect and sync built every
-    document again (measured on Slack, 2026-11-10). They are deleted after the dataset."""
+def test_disconnect_with_delete_data_leaves_the_staging_copy_to_forget(client):
+    """``forget`` deletes dlt's staging database, state and load packages with the dataset
+    (``delete_dataset``): the route drops nothing itself, so one place owns the deletion."""
     integration = supported_integrations["fake"]
-    calls = []
-    forget = AsyncMock(side_effect=lambda **_: calls.append("forget"))
-    drop = AsyncMock(side_effect=lambda name: calls.append(("drop", name)))
+    forget = AsyncMock(return_value=FORGOTTEN)
+    drop = AsyncMock()
     with (
         patch.object(
             _router_module,
@@ -1130,30 +1123,8 @@ def test_disconnect_with_delete_data_drops_the_staging_copy_too(client):
         response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
 
     assert response.status_code == 200, response.text
-    assert calls == ["forget", ("drop", "fake_acme")]
-
-
-def test_a_dataset_that_could_not_be_deleted_keeps_its_staging_copy(client):
-    integration = supported_integrations["fake"]
-    drop = AsyncMock()
-    with (
-        patch.object(
-            _router_module,
-            "get_active_credential_for_user",
-            new=AsyncMock(return_value=type("Cred", (), {"provider_account_id": "ACC1"})()),
-        ),
-        patch.object(integration, "dataset_name", return_value="fake_acme"),
-        patch.object(integration, "revoke_remote", new=AsyncMock()),
-        patch.object(integration, "forget_related_data", new=AsyncMock()),
-        patch.object(
-            _router_module, "revoke_credential_by_account", new=AsyncMock(return_value=True)
-        ),
-        patch.object(_forget_module, "forget", AsyncMock(side_effect=RuntimeError("store down"))),
-        patch.object(_ingest_dlt_module, "drop_dlt_dataset", drop),
-    ):
-        response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
-
-    assert response.status_code == 502
+    forget.assert_awaited_once()
+    assert forget.await_args.kwargs["dataset"] == "fake_acme"
     drop.assert_not_awaited()
 
 
@@ -1276,7 +1247,7 @@ def test_disconnect_reports_related_data_that_could_not_be_deleted(client):
         patch.object(
             _router_module, "revoke_credential_by_account", new=AsyncMock(return_value=True)
         ),
-        patch.object(_forget_module, "forget", AsyncMock()),
+        patch.object(_forget_module, "forget", AsyncMock(return_value=FORGOTTEN)),
     ):
         response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
 
@@ -1520,99 +1491,6 @@ def test_deleting_the_data_waits_for_no_running_sync(client):
     assert response.status_code == 409, response.text
     revoke.assert_not_awaited()
     forget.assert_not_awaited()
-
-
-def _disconnect_deleting_data(client, monkeypatch, drop):
-    """DELETE the connection with ``delete_data``; the calls the deletion made, in order."""
-    integration = supported_integrations["fake"]
-    calls = []
-    monkeypatch.setattr(_ingest_dlt_module, "drop_dlt_dataset", drop)
-    with (
-        patch.object(
-            _router_module,
-            "get_active_credential_for_user",
-            new=AsyncMock(return_value=type("Cred", (), {"provider_account_id": "ACC1"})()),
-        ),
-        patch.object(integration, "dataset_name", return_value="fake_acme"),
-        patch.object(integration, "revoke_remote", new=AsyncMock()),
-        patch.object(
-            integration,
-            "forget_related_data",
-            new=AsyncMock(side_effect=lambda *_: calls.append("related")),
-        ),
-        patch.object(
-            _router_module, "revoke_credential_by_account", new=AsyncMock(return_value=True)
-        ),
-        patch.object(
-            _forget_module, "forget", AsyncMock(side_effect=lambda **_: calls.append("forget"))
-        ),
-    ):
-        response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
-    return response, calls
-
-
-def test_a_staging_copy_that_cannot_be_dropped_is_reported(client, monkeypatch):
-    """The staging copy holds every synced row's text and would bring the documents back on
-    the next connect, so the owner is told when it was not deleted."""
-
-    async def drop(name):
-        raise OSError("disk full")
-
-    response, calls = _disconnect_deleting_data(client, monkeypatch, drop)
-
-    assert response.status_code == 502, response.text
-    assert calls == ["forget", "related"]
-
-
-def test_a_staging_drop_still_waiting_does_not_hold_the_disconnect(client, monkeypatch):
-    """The drop waits for the lock every dlt run in the process holds, which another
-    connection's backfill can keep for minutes; past a short wait it finishes in the
-    background and the disconnect answers."""
-    import asyncio
-    import time
-
-    monkeypatch.setattr(_router_module, "STAGING_DROP_WAIT_SECONDS", 0.05)
-
-    async def drop(name):
-        await asyncio.sleep(5)
-
-    started = time.monotonic()
-    response, calls = _disconnect_deleting_data(client, monkeypatch, drop)
-
-    assert response.status_code == 200, response.text
-    assert time.monotonic() - started < 4
-    assert calls == ["forget", "related"]
-
-
-@pytest.mark.asyncio
-async def test_a_disconnect_cancelled_while_its_drop_waits_still_finishes_the_drop(monkeypatch):
-    """A request cancelled during the wait (a shutdown past its grace period) leaves the drop
-    to the background work the shutdown drains, where a failure is logged."""
-    import asyncio
-
-    spawned = []
-    monkeypatch.setattr(
-        _router_module,
-        "spawn_background",
-        lambda coroutine, *, description: spawned.append(asyncio.ensure_future(coroutine)),
-    )
-    released = asyncio.Event()
-    dropped = []
-
-    async def drop(name):
-        await released.wait()
-        dropped.append(name)
-
-    waiting = asyncio.ensure_future(_router_module._drop_staging_copy("fake", "fake_acme", drop))
-    await asyncio.sleep(0)
-    waiting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiting
-
-    released.set()
-    await asyncio.gather(*spawned)
-    assert dropped == ["fake_acme"]
-    assert len(spawned) == 1
 
 
 def test_the_resource_picker_passes_the_parent_through_one_call_path(client, monkeypatch):

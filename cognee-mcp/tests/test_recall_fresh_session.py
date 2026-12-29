@@ -45,7 +45,7 @@ async def _api_payloads(calls: list[dict], datasets_listed: list[dict] | None = 
 
 @pytest.mark.asyncio
 async def test_off_by_default_no_session_is_sent():
-    sent = await _api_payloads([{"datasets": ["d"]}])
+    sent = await _api_payloads([{}])
     assert "session_id" not in sent[0]
 
 
@@ -53,7 +53,7 @@ async def test_off_by_default_no_session_is_sent():
 @pytest.mark.parametrize("value", ["true", "1", "yes", "on", "TRUE"])
 async def test_each_call_gets_its_own_session(monkeypatch, value):
     monkeypatch.setenv("COGNEE_MCP_RECALL_FRESH_SESSION", value)
-    sent = await _api_payloads([{"datasets": ["d"]}, {"datasets": ["d"]}])
+    sent = await _api_payloads([{}, {}])
     first, second = sent[0]["session_id"], sent[1]["session_id"]
     assert first.startswith("mcp-recall-") and second.startswith("mcp-recall-")
     assert first != second
@@ -63,24 +63,22 @@ async def test_each_call_gets_its_own_session(monkeypatch, value):
 @pytest.mark.parametrize("value", ["", "false", "0", "no"])
 async def test_falsy_values_leave_requests_unchanged(monkeypatch, value):
     monkeypatch.setenv("COGNEE_MCP_RECALL_FRESH_SESSION", value)
-    sent = await _api_payloads([{"datasets": ["d"]}])
+    sent = await _api_payloads([{}])
     assert "session_id" not in sent[0]
 
 
 @pytest.mark.asyncio
 async def test_a_session_the_caller_sends_is_kept(monkeypatch):
     monkeypatch.setenv("COGNEE_MCP_RECALL_FRESH_SESSION", "true")
-    sent = await _api_payloads([{"datasets": ["d"], "session_id": "chat-42"}])
+    sent = await _api_payloads([{"session_id": "chat-42"}])
     assert sent[0]["session_id"] == "chat-42"
 
 
 @pytest.mark.asyncio
-async def test_unscoped_call_still_falls_back_to_all_datasets(monkeypatch):
-    # No dataset and no session from the caller: the existing fallback to every dataset
-    # still applies, and the fresh session is added on top.
+async def test_unscoped_fresh_session_leaves_dataset_routing_to_server(monkeypatch):
     monkeypatch.setenv("COGNEE_MCP_RECALL_FRESH_SESSION", "true")
     sent = await _api_payloads([{}], datasets_listed=[{"name": "a"}, {"name": "b"}])
-    assert sent[0]["datasets"] == ["a", "b"]
+    assert "datasets" not in sent[0]
     assert sent[0]["session_id"].startswith("mcp-recall-")
 
 
@@ -89,12 +87,12 @@ async def test_direct_client_uses_a_fresh_session_only_when_set(monkeypatch):
     client = CogneeClient()
     client.cognee = SimpleNamespace(recall=AsyncMock(return_value=[]))
 
-    await client.recall("q", datasets=["d"])
+    await client.recall("q")
     assert "session_id" not in client.cognee.recall.call_args.kwargs
 
     monkeypatch.setenv("COGNEE_MCP_RECALL_FRESH_SESSION", "true")
-    await client.recall("q", datasets=["d"])
+    await client.recall("q")
     assert client.cognee.recall.call_args.kwargs["session_id"].startswith("mcp-recall-")
 
-    await client.recall("q", datasets=["d"], session_id="chat-42")
+    await client.recall("q", session_id="chat-42")
     assert client.cognee.recall.call_args.kwargs["session_id"] == "chat-42"

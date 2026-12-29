@@ -13,7 +13,10 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
-from cognee.infrastructure.databases.exceptions import EmbeddingException
+from cognee.infrastructure.databases.exceptions import (
+    EmbeddingException,
+    EmbeddingTimeoutError,
+)
 from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import (
     EmbeddingEngine,
     EmbeddingResult,
@@ -26,6 +29,7 @@ from cognee.infrastructure.databases.vector.embeddings.retry_config import (
     embedding_retry_condition,
     embedding_retry_stop_condition,
 )
+from cognee.infrastructure.databases.vector.embeddings.token_windows import embed_in_windows
 from cognee.infrastructure.databases.vector.embeddings.utils import (
     count_input_tokens,
     handle_embedding_response,
@@ -117,6 +121,20 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
         """
         Embed a list of text prompts; returns their vectors and the input-token count.
 
+        A text longer than the model's input limit is embedded as consecutive token
+        windows, and its vector is their token-weighted mean
+        (embeddings/token_windows.py). A window Ollama still rejects, when the
+        tokenizer counts fewer tokens than the model does, is recovered by
+        :meth:`_embed_request`.
+        """
+        return await embed_in_windows(self, text, self._embed_request)
+
+    async def _embed_request(self, text: list[str]) -> EmbeddingResult:
+        """
+        Embed ``text`` (already cut into windows by :meth:`embed_text`) in requests of at
+        most ``batch_size`` prompts; a prompt Ollama still rejects as too long is split
+        further.
+
         If mocking is enabled, returns a list of zero vectors instead of actual embeddings.
 
         Parameters:
@@ -149,6 +167,14 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
                 vectors=handle_embedding_response(original_texts, embeddings, self.dimensions),
                 tokens=sum(result.tokens for result in results),
             )
+        except asyncio.TimeoutError as error:
+            logger.error(
+                "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'.",
+                self.endpoint,
+            )
+            raise EmbeddingTimeoutError(
+                "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
+            ) from error
         except Exception as error:
             # A spend cap is terminal and is neither a context-window nor a
             # connectivity problem, so it must not fall through to the branches
@@ -386,7 +412,11 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
             return None
         for key, value in model_info.items():
             if key.endswith(".context_length"):
-                return sane_limit(value)
+                # The context length includes the special tokens the model adds
+                # (nomic-embed-text: 2048, of which 2 are [CLS] and [SEP]); text is
+                # counted without them, so a text of 2048 tokens is rejected.
+                limit = sane_limit(value)
+                return None if limit is None else sane_limit(limit - self.tokenizer.special_tokens)
         return None
 
     def get_tokenizer(self):

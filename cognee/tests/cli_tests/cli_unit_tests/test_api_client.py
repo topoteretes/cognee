@@ -241,6 +241,7 @@ class TestImproveEndpoint:
             build_truth_subspace=True,
             review_conflicts=True,
             feedback_alpha=0.2,
+            distillation_mode="coding",
         )
 
         assert result == {"status": "completed", "stages": []}
@@ -254,6 +255,7 @@ class TestImproveEndpoint:
             "build_truth_subspace": True,
             "review_conflicts": True,
             "feedback_alpha": 0.2,
+            "distillation_mode": "coding",
         }
 
     def test_defaults_stay_off_the_wire(self):

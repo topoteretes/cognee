@@ -220,7 +220,7 @@ async def test_recall_tool_forwards_flag_and_renders_refs(monkeypatch):
 async def test_recall_tool_schema_exposes_include_references():
     async with Client(server.mcp) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
-    props = tools["recall"].inputSchema.get("properties", {})
+    props = tools["recall"].input_schema.get("properties", {})
     assert props["include_references"]["default"] is False
 
 
@@ -229,10 +229,10 @@ async def test_direct_client_passes_include_references_only_when_set():
     client = CogneeClient()
     client.cognee = SimpleNamespace(recall=AsyncMock(return_value=[]))
 
-    await client.recall("q", datasets=["d"], system_prompt="s", include_references=True)
+    await client.recall("q", system_prompt="s", include_references=True)
     assert client.cognee.recall.call_args.kwargs["include_references"] is True
 
-    await client.recall("q", datasets=["d"], system_prompt="s")
+    await client.recall("q", system_prompt="s")
     assert "include_references" not in client.cognee.recall.call_args.kwargs
 
 
@@ -248,8 +248,8 @@ async def test_api_client_sends_include_references_only_when_set():
     await client.client.aclose()
     client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
-        await client.recall("q", datasets=["d"], system_prompt="s", include_references=True)
-        await client.recall("q", datasets=["d"], system_prompt="s")
+        await client.recall("q", system_prompt="s", include_references=True)
+        await client.recall("q", system_prompt="s")
     finally:
         await client.close()
 

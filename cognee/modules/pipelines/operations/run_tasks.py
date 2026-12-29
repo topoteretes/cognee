@@ -36,6 +36,7 @@ from cognee.modules.pipelines.operations import (
     log_pipeline_run_progress,
     log_pipeline_run_start,
 )
+from cognee.modules.pipelines.operations.reserve_pipeline_run import ReservedPipelineRun
 from cognee.modules.pipelines.run_ownership import pipeline_run_ownership
 from cognee.modules.pipelines.utils import generate_pipeline_id
 from cognee.modules.users.methods import get_default_user
@@ -178,6 +179,7 @@ async def run_tasks(
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
+    reserved_run: ReservedPipelineRun | None = None,
 ):
     """Run a pipeline over a dataset as ONE logical run.
 
@@ -245,6 +247,11 @@ async def run_tasks(
     run can leave this one (``execution.portable_spec`` says when); it comes before
     an executor registered for the process. The run stays this function's: its
     record, its database context, its rollback and its terminal status.
+
+    ``reserved_run`` is a run of this pipeline on this dataset that was recorded as
+    started before this call (``reserve_pipeline_run``). This call continues it, under
+    its id and its ownership lock, instead of starting a run of its own; one reserved
+    for another pipeline, dataset or user raises ``ValueError``.
     """
     task_resolver = tasks if callable(tasks) else None
     if not user:
@@ -255,11 +262,25 @@ async def run_tasks(
 
         dataset = await session.get(Dataset, dataset_id)
 
-    with pipeline_run_ownership() as ownership:
-        pipeline_id = generate_pipeline_id(user.id, dataset.id, pipeline_name)
+    pipeline_id = generate_pipeline_id(user.id, dataset.id, pipeline_name)
+    if reserved_run is not None:
+        # Before its lock is entered below: a refused run stays its reserver's to close.
+        reserved_run.require_pipeline(pipeline_id)
+
+    with pipeline_run_ownership(reserved_run.ownership if reserved_run else None) as ownership:
+        # A continued run records this start under its reserved id: other runs may have
+        # written rows for the dataset since it was reserved, and a dataset's status is
+        # its newest row.
         pipeline_run = await log_pipeline_run_start(
-            pipeline_id, pipeline_name, dataset.id, user=user, recovery_token=ownership.token
+            pipeline_id,
+            pipeline_name,
+            dataset.id,
+            user=user,
+            recovery_token=ownership.token,
+            pipeline_run_id=reserved_run.pipeline_run_id if reserved_run else None,
         )
+        if reserved_run is not None:
+            reserved_run.continued = True
         pipeline_run_id = pipeline_run.pipeline_run_id
         # getattr (not attribute access) because unit tests stub
         # log_pipeline_run_start with plain namespaces lacking the field.

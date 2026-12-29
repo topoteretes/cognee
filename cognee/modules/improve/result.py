@@ -38,9 +38,17 @@ REASON_NO_SESSION_IDS = "no_session_ids"
 REASON_DISABLED_BY_CONFIG = "disabled_by_config"
 REASON_ABORTED_BY_FATAL_STAGE = "aborted_by_fatal_stage"
 REASON_BACKEND_UNSUPPORTED = "backend_unsupported"
+# ``judge_stored_lessons`` judges coding lessons, against the run's checkout.
+REASON_NOT_CODING_DISTILLATION = "not_coding_distillation"
+REASON_NO_CHECKOUT = "no_checkout"
 # An earlier stage failed because the LLM budget is exhausted; every stage
 # after it is skipped, since it would fail the same way.
 REASON_BUDGET_EXHAUSTED = "budget_exhausted"
+
+
+# Key of the improve operation row's ``run_info`` holding the lessons the
+# ``distill_sessions`` stage stored and rejected (``StageResult.lessons``).
+LESSONS_RUN_INFO_KEY = "distill_sessions_lessons"
 
 
 class StageResult(BaseModel):
@@ -55,6 +63,11 @@ class StageResult(BaseModel):
     counts: dict[str, int] = Field(default_factory=dict)
     duration_ms: int = 0
     run: PipelineRunInfo | None = None  # set when the stage is a pipeline
+    # ``distill_sessions`` in coding mode: the lessons the run stored
+    # (``{"session_id", "data_id", "statement", "lesson_type"}``) and the ones it
+    # rejected (``{"session_id", "statement", "reason"}``), under ``"stored"`` and
+    # ``"rejected"``. None for every other stage.
+    lessons: dict[str, list[dict]] | None = None
 
     # The untouched return of the wrapped pipeline call (``{dataset_id:
     # PipelineRunInfo}`` in blocking mode). Kept off the schema.

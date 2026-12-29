@@ -1,21 +1,12 @@
 name: Latest Libraries
 
-# uv.lock is the only set of dependency versions CI ever tests: every job runs
-# `uv sync` against it, and it is rebuilt only when someone edits pyproject.
-# On top of that, `exclude-newer = "2 days"` hides any release younger than two
-# days from a rebuild. So a release that breaks cognee stays invisible until a
-# rebuild happens to pick it up, and then every suite fails at once. This job
-# meets it first: it installs cognee the way a PyPI user does, from `[project]`
-# metadata alone, so every dependency resolves to its newest release with
-# neither uv.lock nor any `[tool.uv]` setting in the way, and runs the keyless
-# core flow (add -> cognify with GLiNER -> CHUNKS search -> remember/recall).
+# Resolve from package metadata on every PR. The lockfile and the two-day
+# cutoff in [tool.uv] can hide new releases that already reach PyPI users.
+# Keep the keyless core flow separate from the all-extras pytest check so
+# optional dependencies cannot change the default installation under test.
 #
-# No secrets, by design. The libraries are whatever PyPI serves today, so this
-# is the one job that must never hold a credential a compromised release could
-# read: nothing is passed from `secrets`, GITHUB_TOKEN is read-only and not
-# persisted into the checkout, and the flow under test needs no provider key
-# (GLiNER + fastembed). It runs on a bare runner, not the ci-image, which
-# carries pre-installed extras and configured settings.
+# Both jobs install fresh packages on bare runners. Keep secrets out of the
+# environment and disable checkout credential persistence in both jobs.
 #
 # Informational, not a required check: a red run here means a new release broke
 # cognee (or exposed a latent bug), which is a dependency ticket, not a reason
@@ -25,9 +16,7 @@ permissions:
   contents: read
 
 on:
-  # Every PR, not only those touching pyproject: the releases that break
-  # cognee arrive on PyPI's schedule, not ours, and this is the only job that
-  # sees them.
+  # Run on every PR because PyPI dependencies can change independently of Cognee.
   pull_request:
     branches: [dev, main]
   workflow_dispatch:
@@ -41,6 +30,30 @@ defaults:
     shell: bash
 
 jobs:
+  deepeval-consumer:
+    name: Downstream pytest with all extras and the DeepEval plugin
+    runs-on: ubuntu-22.04
+    env:
+      UV_NO_CONFIG: '1'
+      COGNEE_SKIP_CONNECTION_TEST: 'true'
+      TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10.2.0
+        with:
+          enable-cache: false
+
+      - name: Install the Cognee wheel and all extras without uv.lock
+        # -r selects every declared extra. The final dot installs Cognee itself.
+        run: |
+          uv venv .venv --python 3.13
+          uv pip install --python .venv/bin/python --all-extras -r pyproject.toml .
+
+      - name: Check plugin auto-loading outside the checkout
+        run: .venv/bin/python cognee/tests/e2e/deepeval/pytest_consumer_check.py
+
   keyless-on-latest:
     name: Keyless e2e on the newest release of every dependency
     runs-on: ubuntu-22.04
@@ -107,6 +120,9 @@ jobs:
                   rows += 1
           print(f"\n{rows} of {len(installed) - 1} installed packages differ from uv.lock.")
           EOF
+
+      - name: Check OpenAI-compatible embeddings against a local server
+        run: .venv/bin/python ./cognee/tests/e2e/keyless/test_openai_compatible_embeddings.py
 
       - name: Restore the local models
         # GLiNER (~750 MB) and pplx-embed (~710 MB); the key names the models the

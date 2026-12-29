@@ -30,12 +30,49 @@ in ``EmbeddingException``. ``is_missing_package_error`` walks ``__cause__`` and
 looks one ``__context__`` step down at each link, which covers exactly that shape.
 """
 
+import math
+import os
+
+import httpx
 from tenacity import retry_if_exception, stop_after_attempt, stop_after_delay
 
 from cognee.infrastructure.llm.exceptions import (
     LLMPaymentRequiredError,
     is_budget_exhausted_error,
 )
+
+# LiteLLM can queue requests behind 500 connections per host. The wait for a
+# connection has its own timeout, so a request that waited long is still sent
+# with its full read timeout. Three silent reads plus backoff take about 187 s
+# when there is no queue and the connections open promptly.
+EMBEDDING_POOL_TIMEOUT_SECONDS = 600.0
+
+
+def get_embedding_http_timeout() -> httpx.Timeout:
+    """Time out the wait for a connection and stalled I/O separately."""
+    try:
+        timeout = float(os.getenv("EMBEDDING_ATTEMPT_TIMEOUT", "60"))
+    except ValueError as error:
+        raise ValueError(
+            "EMBEDDING_ATTEMPT_TIMEOUT must be a finite positive number of seconds"
+        ) from error
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("EMBEDDING_ATTEMPT_TIMEOUT must be a finite positive number of seconds")
+    return httpx.Timeout(timeout, pool=EMBEDDING_POOL_TIMEOUT_SECONDS)
+
+
+def embedding_attempt_deadline(timeout: httpx.Timeout) -> float:
+    """Total backstop per attempt: the pool wait plus connect, write and read at their limits."""
+    return timeout.pool + timeout.connect + timeout.write + timeout.read
+
+
+def embedding_timeout_message(timeout: httpx.Timeout) -> str:
+    """Name the setting a slow endpoint needs, next to the connectivity check."""
+    return (
+        f"Embedding request timed out (no response within EMBEDDING_ATTEMPT_TIMEOUT="
+        f"{timeout.read:g}s, or no free connection within {timeout.pool:g}s). Check "
+        "EMBEDDING_ENDPOINT connectivity, or raise EMBEDDING_ATTEMPT_TIMEOUT for a slow endpoint."
+    )
 
 
 def is_missing_package_error(error: BaseException) -> bool:

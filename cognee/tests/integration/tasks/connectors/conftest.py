@@ -11,6 +11,23 @@ from cognee.tasks.ingestion.connectors import linear as linear_module
 
 
 @pytest.fixture(autouse=True)
+def forget_cached_ai_settings():
+    """Drop the LLM and embedding settings the connector tests cache with "mock-key".
+
+    Defined first and requesting nothing, so it is set up before ``monkeypatch`` and
+    torn down after it has restored the environment: a clear made any earlier is
+    undone by the next teardown step that reads the settings while "mock-key" is
+    still set, and the next module would then call a real provider with it.
+    """
+    from cognee.infrastructure.databases.vector.embeddings.config import get_embedding_config
+    from cognee.infrastructure.llm.config import get_llm_config
+
+    yield
+    get_embedding_config.cache_clear()
+    get_llm_config.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def isolated_connector_state(tmp_path, monkeypatch):
     pytest.importorskip("dlt")
     from dlt.common.configuration.container import Container

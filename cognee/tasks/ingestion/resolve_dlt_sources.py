@@ -259,6 +259,7 @@ async def resolve_dlt_sources(
         rows = await ingest_dlt_source(
             dlt_item,
             dataset_name,
+            dataset_id,
             primary_key=primary_key,
             write_disposition=write_disposition,
             max_rows_per_table=max_rows_per_table,
@@ -673,7 +674,9 @@ async def _sync_document_source(
     was read again. A table holding a document with no external id is compared whole.
     """
     source_tag = document_source_tag(dlt_item)
-    staged = await stage_dlt_source(dlt_item, dataset_name, primary_key, write_disposition)
+    staged = await stage_dlt_source(
+        dlt_item, dataset_name, dataset_id, primary_key, write_disposition
+    )
     if not staged.schema:
         return _DocumentSync([], set(), set(), set(), staged, loads=None)
     committed = await committed_document_loads(staged, dataset_id)
@@ -1360,6 +1363,7 @@ async def _delete_dlt_orphans(
     from cognee.modules.graph.methods.delete_data_nodes_and_edges import (
         delete_data_nodes_and_edges,
     )
+    from cognee.modules.provenance.edge_evidence import delete_documents_evidence
     from cognee.modules.provenance.tombstones import tombstone_data_items
     from cognee.modules.users.exceptions import PermissionDeniedError
 
@@ -1431,6 +1435,15 @@ async def _delete_dlt_orphans(
         dataset_lock(dataset.id),
         set_database_global_context_variables(dataset.id, dataset.owner_id),
     ):
+        # The orphans' evidence goes first, in one commit (per row, thousands of commits
+        # under the dataset lock). Decisions are re-read below while the Data rows still
+        # make it readable, and conflict review refuses evidence citing a chunk the graph
+        # delete removed. Before the graph, so a failure leaves every graph for the next
+        # ingest's retry, which gets the deleted elements its session invalidation
+        # needs. The delete permission was checked when the dataset was read. An orphan
+        # whose graph delete then fails keeps its Data row and graph without evidence, so
+        # conflict review skips its facts until the next ingest deletes it.
+        await delete_documents_evidence(dataset.id, [orphan.id for orphan in orphans])
         purged: list = []  # (orphan, its deleted graph elements)
         for orphan in orphans:
             try:

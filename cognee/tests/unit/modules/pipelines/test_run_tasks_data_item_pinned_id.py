@@ -146,6 +146,49 @@ async def test_an_id_unknown_in_the_dataset_is_looked_up_alone(relational):
 
 
 @pytest.mark.asyncio
+async def test_failed_item_is_retried_until_it_completes(relational, monkeypatch):
+    """A failed embedding leaves the item eligible on the next dataset run."""
+    pin = uuid4()
+    await _store(relational.engine, {"id": pin, "dataset_id": DATASET})
+    [item] = _pinned(pin)
+    dataset = SimpleNamespace(id=DATASET, name="ds")
+    attempts = 0
+
+    async def run(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError()
+        yield "processed"
+
+    monkeypatch.setattr(item_module, "run_tasks_with_telemetry", run)
+    monkeypatch.setenv("RAISE_INCREMENTAL_LOADING_ERRORS", "false")
+
+    async def invoke():
+        pinned_data = await item_module.find_pinned_data([item], DATASET)
+        outputs = [
+            out
+            async for out in item_module.run_tasks_data_item_incremental(
+                data_item=item,
+                dataset=dataset,
+                tasks=[],
+                pipeline_name="p",
+                pipeline_id="p",
+                pipeline_run_id=uuid4(),
+                ctx=SimpleNamespace(extras={}),
+                user=SimpleNamespace(id=uuid4()),
+                pinned_data=pinned_data,
+            )
+        ]
+        return outputs[-1]
+
+    assert isinstance((await invoke())["error"], TimeoutError)
+    assert isinstance((await invoke())["run_info"], item_module.PipelineRunCompleted)
+    assert isinstance((await invoke())["run_info"], item_module.PipelineRunAlreadyCompleted)
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
 async def test_pins_with_no_row_of_their_own_take_two_queries_per_batch(relational):
     count = DATA_ID_BATCH_SIZE + 1
     # Forks in the dataset and rows of another one: no pin has a row of its own in the

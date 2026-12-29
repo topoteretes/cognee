@@ -93,7 +93,7 @@ Unified interface for multiple LLM providers: OpenAI, Anthropic, Gemini, Ollama,
 Factory pattern for embeddings: `cognee/infrastructure/databases/vector/embeddings/get_embedding_engine.py`
 
 #### Document Loaders
-Support for PDF, CSV, images, audio, video, code files (DOCX/PPTX and other office formats through the `docs`/`docling` extras) in `cognee/infrastructure/loaders/` — core loaders in `core/`; loaders backed by third-party libraries in `external/` (pypdf and dlt are core deps; unstructured and beautiful_soup register only with their extras, `docs` / `scraping`; docling registers without its extra but raises on first use; advanced_pdf falls back to pypdf without `docs`); registry in `supported_loaders.py`
+Support for PDF, CSV, images, audio, video, code files (DOCX/PPTX and other office formats through the `docs`/`docling` extras) in `cognee/infrastructure/loaders/` — core loaders in `core/`; loaders backed by third-party libraries in `external/` (pypdf and dlt are core deps; beautiful_soup registers only with its extra, `scraping`; docling registers without its extra but raises on first use; advanced_pdf needs `docling-full` and raises without it); registry in `supported_loaders.py`
 
 ## Extension Points
 

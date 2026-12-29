@@ -21,7 +21,7 @@ not covered.
 
 import threading
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
@@ -39,8 +39,18 @@ _removals = 0
 _scope: ContextVar[Counter[str] | None] = ContextVar("stored_file_claims", default=None)
 
 
+def leave_claim_scope() -> None:
+    """Leave the claim scope the current context inherited.
+
+    For a background task that outlives the block it was started in
+    (``background_tasks.start_detached_background_task``): a claim made in the
+    inherited scope after that block ended would never be released.
+    """
+    _scope.set(None)
+
+
 @asynccontextmanager
-async def holding_stored_files() -> AsyncIterator[None]:
+async def holding_stored_files() -> AsyncGenerator[None]:
     """Claim the files stored inside this block until it ends.
 
     Opened around the work that stores files and commits the rows that point at
@@ -89,7 +99,7 @@ async def claim_stored_file(
 
 
 @asynccontextmanager
-async def removing_stored_files() -> AsyncIterator[Callable[[str], bool]]:
+async def removing_stored_files() -> AsyncGenerator[Callable[[str], bool]]:
     """Hold off claims while removing; yields whether a location is claimed elsewhere.
 
     Run the reference check and the deletes inside the block, and skip every

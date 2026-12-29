@@ -2,6 +2,7 @@ import os
 import sys
 import types
 from functools import lru_cache
+from io import BytesIO
 from threading import Lock
 from typing import Any
 
@@ -58,12 +59,12 @@ def _install_docling_ibm_models_stubs() -> None:
     list_marker_processor = types.ModuleType(
         "docling_ibm_models.list_item_normalizer.list_marker_processor"
     )
-    list_marker_processor.ListItemMarkerProcessor = _unavailable("ListItemMarkerProcessor")  # ty: ignore[unresolved-attribute]
+    list_marker_processor.ListItemMarkerProcessor = _unavailable("ListItemMarkerProcessor")  # ty: ignore[missing-attribute]
     reading_order = types.ModuleType("docling_ibm_models.reading_order")
     reading_order.__path__ = []
     reading_order_rb = types.ModuleType("docling_ibm_models.reading_order.reading_order_rb")
-    reading_order_rb.PageElement = _unavailable("PageElement")  # ty: ignore[unresolved-attribute]
-    reading_order_rb.ReadingOrderPredictor = _unavailable("ReadingOrderPredictor")  # ty: ignore[unresolved-attribute]
+    reading_order_rb.PageElement = _unavailable("PageElement")  # ty: ignore[missing-attribute]
+    reading_order_rb.ReadingOrderPredictor = _unavailable("ReadingOrderPredictor")  # ty: ignore[missing-attribute]
 
     for module in (
         pkg,
@@ -77,12 +78,12 @@ def _install_docling_ibm_models_stubs() -> None:
 
 def _import_document_converter():
     try:
-        from docling.document_converter import DocumentConverter  # ty:ignore[unresolved-import]
+        from docling.document_converter import DocumentConverter  # ty:ignore[import-not-found]
     except ModuleNotFoundError as e:
         if not (e.name or "").startswith("docling_ibm_models"):
             raise
         _install_docling_ibm_models_stubs()
-        from docling.document_converter import DocumentConverter  # ty:ignore[unresolved-import]
+        from docling.document_converter import DocumentConverter  # ty:ignore[import-not-found]
 
     return DocumentConverter
 
@@ -105,7 +106,7 @@ def _get_docling_supported_extensions() -> set[str]:
     Returns extensions without leading dots (e.g. 'pdf', 'docx').
     """
     try:
-        from docling.datamodel.base_models import FormatToExtensions  # ty:ignore[unresolved-import]
+        from docling.datamodel.base_models import FormatToExtensions  # ty:ignore[import-not-found]
     except ImportError:
         return set()
 
@@ -115,6 +116,57 @@ def _get_docling_supported_extensions() -> set[str]:
             ext_set.add(ext.lower().lstrip("."))
 
     return ext_set
+
+
+def docling_text(file_path: str, content: bytes | None = None) -> str:
+    """Return the text of one document, converted with docling.
+
+    With ``content``, the document is read from those bytes and ``file_path`` only
+    names it: docling picks the format from the extension.
+
+    Raises ImportError when docling is not installed, and when the conversion needs
+    the torch-based models the slim profile leaves out (PDFs and images). Raises
+    RuntimeError when docling cannot convert the document, or converts only part of it.
+    """
+    with _DOCLING_CONVERTER_LOCK:
+        converter = _get_docling_converter()
+
+    source: Any = file_path
+    if content is not None:
+        from docling.datamodel.base_models import DocumentStream  # ty:ignore[import-not-found]
+
+        source = DocumentStream(name=os.path.basename(file_path), stream=BytesIO(content))
+
+    try:
+        conv_result = converter.convert(source)
+    except ModuleNotFoundError as e:
+        if not _is_slim_omitted_module(e):
+            raise
+        raise ImportError(
+            f"Converting '{file_path}' with docling requires its torch-based models, "
+            "which are not part of the slim docling install. "
+            "Install with: pip install 'cognee[docling-full]'"
+        ) from e
+    except RuntimeError as e:
+        # docling reports a failed conversion as "An unexpected error occurred while opening
+        # the document". The reason is the error it was raised from, for example that a
+        # legacy Office file (.doc, .xls, .ppt, .rtf) needs LibreOffice.
+        if e.__cause__ is None:
+            raise
+        raise RuntimeError(f"{e} Reason: {e.__cause__}") from e
+
+    from docling.datamodel.base_models import ConversionStatus  # ty:ignore[import-not-found]
+
+    if conv_result.status != ConversionStatus.SUCCESS:
+        # convert() raises on a failed conversion but returns a partial one, in which the
+        # pages docling could not read are missing from the document.
+        reasons = "; ".join(error.error_message for error in conv_result.errors)
+        raise RuntimeError(
+            f"docling converted only part of '{file_path}' ({conv_result.status.value}). {reasons}"
+        )
+    # docling files the text it finds inside a picture under that picture, and leaves it out
+    # of the export unless asked.
+    return conv_result.document.export_to_text(traverse_pictures=True)
 
 
 class DoclingLoader(LoaderInterface):
@@ -142,19 +194,7 @@ class DoclingLoader(LoaderInterface):
 
             storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
 
-            with _DOCLING_CONVERTER_LOCK:
-                converter = _get_docling_converter()
-            try:
-                conv_result = converter.convert(file_path)
-            except ModuleNotFoundError as e:
-                if not _is_slim_omitted_module(e):
-                    raise
-                raise ImportError(
-                    f"Converting '{file_path}' with docling requires its torch-based models, "
-                    "which are not part of the slim docling install. "
-                    "Install with: pip install 'cognee[docling-full]'"
-                ) from e
-            text = conv_result.document.export_to_text()
+            text = docling_text(file_path)
 
             if not kwargs.get("persist", True):
                 return text

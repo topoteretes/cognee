@@ -8,6 +8,7 @@ run the real pipeline on SQLite, which stores NUL: what they check is the staged
 """
 
 import importlib
+from uuid import uuid4
 
 import pytest
 
@@ -15,6 +16,8 @@ from cognee.modules.graph.methods.sanitize_relational_payload import sanitize_re
 from cognee.tasks.ingestion.connectors import obsidian_source
 
 ingest = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
+
+DATASET_ID = uuid4()
 
 # Every connector under cognee/tasks/ingestion/connectors/ tags its resource with one of these.
 DOCUMENT_SOURCES = [
@@ -70,6 +73,7 @@ async def test_obsidian_note_with_nul_is_staged_without_it(staging, tmp_path):
     rows = await ingest.ingest_dlt_source(
         obsidian_source(vault_path=vault),
         "brain",
+        DATASET_ID,
         primary_key="id",
         write_disposition="merge",
         max_rows_per_table=0,

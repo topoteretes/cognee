@@ -60,7 +60,7 @@ def test_memory_semconv_constants_exported():
 
 def test_enable_tracing_sets_up_all_signals():
     """enable_tracing() initialises tracing, metrics, and log bridge without error."""
-    pytest.importorskip("opentelemetry")
+    pytest.importorskip("opentelemetry.sdk.trace")
 
     from cognee.modules.observability.trace_context import (
         disable_tracing,
@@ -80,7 +80,7 @@ def test_enable_tracing_sets_up_all_signals():
 
 def test_new_span_emits_memory_operation_retrieve():
     """A search-style span tagged with memory.operation=retrieve is collected."""
-    pytest.importorskip("opentelemetry")
+    pytest.importorskip("opentelemetry.sdk.trace")
 
     from cognee.modules.observability import (
         MEMORY_OPERATION,
@@ -114,7 +114,7 @@ def test_new_span_emits_memory_operation_retrieve():
 
 def test_new_span_emits_memory_operation_store():
     """A store span tagged with memory.operation=store is collected."""
-    pytest.importorskip("opentelemetry")
+    pytest.importorskip("opentelemetry.sdk.trace")
 
     from cognee.modules.observability import (
         MEMORY_COLLECTION,
@@ -139,7 +139,7 @@ def test_new_span_emits_memory_operation_store():
 
 def test_new_span_emits_memory_operation_delete():
     """A delete span tagged with memory.operation=delete is collected."""
-    pytest.importorskip("opentelemetry")
+    pytest.importorskip("opentelemetry.sdk.trace")
 
     from cognee.modules.observability import MEMORY_OPERATION, MEMORY_SYSTEM, new_span
     from cognee.modules.observability.trace_context import enable_tracing, get_last_trace
@@ -159,7 +159,7 @@ def test_new_span_emits_memory_operation_delete():
 
 def test_new_span_emits_memory_operation_process():
     """A process span tagged with memory.operation=process is collected."""
-    pytest.importorskip("opentelemetry")
+    pytest.importorskip("opentelemetry.sdk.trace")
 
     from cognee.modules.observability import MEMORY_OPERATION, MEMORY_SYSTEM, new_span
     from cognee.modules.observability.trace_context import enable_tracing, get_last_trace
@@ -238,7 +238,7 @@ def test_metric_names_follow_semconv():
 
 def test_setup_metrics_returns_meter():
     """setup_metrics() returns a meter when the OTel SDK is available."""
-    pytest.importorskip("opentelemetry")
+    pytest.importorskip("opentelemetry.sdk.metrics")
 
     from cognee.modules.observability.metrics import get_meter, setup_metrics, shutdown_metrics
 
@@ -252,7 +252,7 @@ def test_setup_metrics_returns_meter():
 
 def test_metric_helpers_accept_calls_after_setup():
     """Metric helpers do not raise after metrics are configured."""
-    pytest.importorskip("opentelemetry")
+    pytest.importorskip("opentelemetry.sdk.metrics")
 
     from cognee.modules.observability import (
         increment_items_retrieved,
@@ -276,9 +276,14 @@ def test_metric_helpers_accept_calls_after_setup():
 # ---------------------------------------------------------------------------
 
 
+def _require_otel_logs():
+    pytest.importorskip("opentelemetry.sdk.logs")
+    pytest.importorskip("opentelemetry.instrumentation.logging.handler")
+
+
 def test_log_bridge_attaches_without_error():
     """setup_log_bridge() attaches an OTel handler to cognee loggers."""
-    pytest.importorskip("opentelemetry")
+    _require_otel_logs()
 
     import logging
 
@@ -303,7 +308,7 @@ def test_log_bridge_attaches_without_error():
 
 def test_enable_tracing_wires_log_bridge():
     """enable_tracing() causes cognee logger to gain an OTel handler."""
-    pytest.importorskip("opentelemetry")
+    _require_otel_logs()
 
     import logging
 
@@ -315,6 +320,64 @@ def test_enable_tracing_wires_log_bridge():
     assert has_otel
 
     disable_tracing()
+
+
+def test_log_bridge_exports_records_with_trace_context():
+    """Preserve both stdlib messages and structured Cognee events in the current span."""
+    _require_otel_logs()
+    from opentelemetry import trace
+    from opentelemetry.sdk.logs.export import (
+        InMemoryLogRecordExporter,
+        SimpleLogRecordProcessor,
+    )
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from cognee.modules.observability.logs import setup_log_bridge, shutdown_log_bridge
+    from cognee.shared.logging_utils import get_logger
+
+    provider = setup_log_bridge()
+    assert provider is not None
+    exporter = InMemoryLogRecordExporter()
+    provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+    tracer_provider = TracerProvider()
+    try:
+        with tracer_provider.get_tracer(__name__).start_as_current_span("log-test") as span:
+            logging.getLogger("cognee").warning(
+                "bridge %s test", "delivery", extra={"memory.test": True}
+            )
+            get_logger("cognee").warning("document ingested", dataset="test", documents=3)
+            span_context = trace.get_current_span().get_span_context()
+
+        record, structured = (entry.log_record for entry in exporter.get_finished_logs())
+        assert record.body == "bridge delivery test"
+        assert record.attributes["memory.test"] is True
+        assert record.attributes["code.function.name"] == (
+            "test_log_bridge_exports_records_with_trace_context"
+        )
+        assert record.trace_id == span_context.trace_id == span.get_span_context().trace_id
+        assert record.span_id == span_context.span_id
+        assert isinstance(structured.body, dict)
+        assert structured.body["event"] == "document ingested"
+        assert structured.body["dataset"] == "test"
+        assert structured.body["documents"] == 3
+        assert structured.trace_id == span_context.trace_id
+        assert structured.span_id == span_context.span_id
+    finally:
+        shutdown_log_bridge()
+        tracer_provider.shutdown()
+
+
+def test_log_bridge_console_output(capsys):
+    _require_otel_logs()
+    from cognee.modules.observability.logs import setup_log_bridge, shutdown_log_bridge
+
+    try:
+        provider = setup_log_bridge(console_output=True)
+        assert provider is not None
+        logging.getLogger("cognee").warning("console bridge delivery test")
+        assert "console bridge delivery test" in capsys.readouterr().out
+    finally:
+        shutdown_log_bridge()
 
 
 # ---------------------------------------------------------------------------

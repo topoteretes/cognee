@@ -385,7 +385,9 @@ async def test_blank_timeout_names_originating_task_without_replaying_it(
     assert raised.value is error
     assert isinstance(error.__cause__, ConnectionResetError)
     assert str(error) == "Pipeline task 'embed_document' timed out"
-    assert scrub_error_message(error) == str(error)
+    assert scrub_error_message(error) == (
+        "Pipeline task 'embed_document' timed out; caused by ConnectionResetError"
+    )
     assert attempts == [True]  # arbitrary task writes are not replay-safe
     assert [p["task_name"] for _, p in _task_events(events, "Errored")] == ["embed_document"]
 

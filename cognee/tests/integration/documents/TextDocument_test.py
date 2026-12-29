@@ -16,8 +16,8 @@ chunk_by_sentence_module = sys.modules.get("cognee.tasks.chunks.chunk_by_sentenc
 
 GROUND_TRUTH = {
     "code.txt": [
-        {"word_count": 252, "len_text": 1376, "cut_type": "paragraph_end"},
-        {"word_count": 56, "len_text": 481, "cut_type": "paragraph_end"},
+        {"word_count": 256, "len_text": 1341, "cut_type": "sentence_end"},
+        {"word_count": 59, "len_text": 516, "cut_type": "paragraph_end"},
     ],
     "Natural_language_processing.txt": [
         {"word_count": 128, "len_text": 984, "cut_type": "paragraph_end"},

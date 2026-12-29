@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -103,21 +104,27 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
     async def on_after_forgot_password(
         self, user: User, token: str, request: Request | None = None
     ):
-        logger.info("User %s has forgot their password. Reset token: %s", user.id, token)
+        # Cognee does not deliver the token. To support password resets, send it
+        # to the user here, for example by email. Never log it: whoever reads it
+        # can take over the account.
+        logger.info("Password reset requested for user %s.", user.id)
 
     async def on_after_request_verify(self, user: User, token: str, request: Request | None = None):
-        logger.info("Verification requested for user %s. Verification token: %s", user.id, token)
+        # Cognee does not deliver the token. To support email verification, send
+        # it to the user here. Never log it: whoever reads it can verify an
+        # address they do not own.
+        logger.info("Verification requested for user %s.", user.id)
 
     async def authenticate(self, credentials: OAuth2PasswordRequestForm) -> User | None:
         try:
             user = await self.get_by_email(credentials.username)
         except exceptions.UserNotExists:
-            self.password_helper.hash(credentials.password)
+            await asyncio.to_thread(self.password_helper.hash, credentials.password)
             return None
 
         try:
-            verified, updated_password_hash = self.password_helper.verify_and_update(
-                credentials.password, user.hashed_password
+            verified, updated_password_hash = await asyncio.to_thread(
+                self.password_helper.verify_and_update, credentials.password, user.hashed_password
             )
         except UnknownHashError:
             raise HTTPException(

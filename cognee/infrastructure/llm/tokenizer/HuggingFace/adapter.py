@@ -33,7 +33,7 @@ def _load(model: str) -> tuple[Callable[[str], list[str]], int]:
                 "which can build the tokenizer from the repo's other files, is not installed",
                 name="transformers",
             ) from error
-        from transformers import AutoTokenizer  # ty: ignore[unresolved-import]
+        from transformers import AutoTokenizer  # ty: ignore[import-not-found]
 
         auto = AutoTokenizer.from_pretrained(model)
         return auto.tokenize, auto.num_special_tokens_to_add(pair=False)
@@ -142,6 +142,11 @@ class HuggingFaceTokenizer(TokenizerInterface):
         if self._declared_limit is None:
             return None
         return self._declared_limit - self._special_tokens
+
+    @property
+    def special_tokens(self) -> int:
+        """How many special tokens the model adds around one text."""
+        return self._special_tokens
 
     def decode_single_token(self, token: int) -> str:
         """

@@ -36,7 +36,7 @@ Subcommands:
             "--datasets",
             nargs="*",
             default=None,
-            help="Dataset names or UUIDs to grant the agent read/write access to",
+            help="Dataset names or UUIDs to give the agent your access to (read, and write where you can write)",
         )
 
         # list

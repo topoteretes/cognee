@@ -412,7 +412,7 @@ class HybridRetriever(BaseRetriever):
         so a caller acting on a reference (e.g. forgetting its data_id) acts on
         the source of the answer. Reads the chunks append_references stored for
         the answer just generated, so it must run after that answer; with no
-        answer (only_context, an empty context, an acknowledged turn) it is [].
+        answer (only_context, an empty context) it is [].
         """
         return chunk_context_evidence(
             self._cited_chunks, dataset_id=dataset_id, role="supports_assertion"

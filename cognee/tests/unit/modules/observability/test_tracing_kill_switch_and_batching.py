@@ -76,13 +76,13 @@ def test_otlp_log_exporters_use_batch_processor():
             added.append(processor)
 
     try:
-        importlib.import_module("opentelemetry.exporter.otlp.proto.http._log_exporter")
+        importlib.import_module("opentelemetry.exporter.otlp.proto.http.log_exporter")
     except ImportError:
         pytest.skip("OTLP exporter not installed")
 
     logs._add_http_log_exporter(FakeProvider(), "http://localhost:4318/v1/logs", {})
 
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 
     assert len(added) == 1
     assert isinstance(added[0], BatchLogRecordProcessor)
@@ -95,7 +95,7 @@ def test_grpc_log_exporter_path_uses_batch_processor():
     if not logs._OTEL_LOGS_AVAILABLE:
         pytest.skip("OTel logs SDK not installed")
     try:
-        importlib.import_module("opentelemetry.exporter.otlp.proto.grpc._log_exporter")
+        importlib.import_module("opentelemetry.exporter.otlp.proto.grpc.log_exporter")
     except ImportError:
         pytest.skip("OTLP gRPC exporter not installed")
 
@@ -108,7 +108,7 @@ def test_grpc_log_exporter_path_uses_batch_processor():
     with patch.dict("os.environ", {}, clear=False):
         logs._try_add_otlp_log_exporter(FakeProvider(), "http://localhost:4317", {})
 
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 
     assert added and all(isinstance(p, BatchLogRecordProcessor) for p in added)
     for processor in added:

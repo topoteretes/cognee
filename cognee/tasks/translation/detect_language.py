@@ -124,14 +124,11 @@ def detect_language(
             )
 
     try:
-        from langdetect import DetectorFactory, LangDetectException, detect_langs
+        from langdetect import LangDetectException, detect_langs
     except ImportError:
         raise LanguageDetectionError(
             "langdetect is required for language detection. Install it with: pip install langdetect"
         )
-    # langdetect samples the text at random; a fixed seed gives the same text the same
-    # language on every call (date hints compare across runs to decide what to re-extract).
-    DetectorFactory.seed = 0
 
     try:
         # Get detection results with probabilities

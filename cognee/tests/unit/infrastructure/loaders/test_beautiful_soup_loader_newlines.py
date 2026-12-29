@@ -93,3 +93,23 @@ async def test_lf_text_is_stored_under_the_original_content_hash(tmp_path, monke
     assert stored.read_bytes() == b"one\ntwo"
     # Ingestion saves this as the row's raw_content_hash.
     assert result.file_metadata["content_hash"] == hashlib.md5(b"one\ntwo").hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_matches", [False, True])
+@pytest.mark.parametrize(
+    ("attr", "expected"),
+    [("class", "first second"), ("data-label", "plain text"), ("missing", "")],
+)
+async def test_css_attribute_rules_accept_scalar_and_list_values(
+    tmp_path, all_matches, attr, expected
+):
+    raw = b'<html><body><p class="first second" data-label=" plain text ">body</p></body></html>'
+
+    text = await _extract(
+        tmp_path,
+        raw,
+        extraction_rules={"attribute": {"selector": "p", "attr": attr, "all": all_matches}},
+    )
+
+    assert text == expected

@@ -2,6 +2,8 @@ import asyncio
 import logging
 import time
 
+import pytest
+
 from cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.rate_limiter import (
     is_rate_limit_error,
     sleep_and_retry_async,
@@ -31,6 +33,7 @@ def test_function_sync():
 
 # Test async function to be decorated
 @sleep_and_retry_async(max_retries=3, initial_backoff=0.1, backoff_factor=2.0)
+@pytest.mark.asyncio
 async def test_function_async():
     """An async test function that raises rate limit errors a few times, then succeeds."""
     if hasattr(test_function_async, "counter"):
@@ -122,6 +125,7 @@ def test_sync_retry():
         raise
 
 
+@pytest.mark.asyncio
 async def test_async_retry():
     """Test the asynchronous retry decorator."""
     print("\n=== Testing Asynchronous Sleep and Retry ===")
@@ -155,6 +159,7 @@ async def test_async_retry():
         raise
 
 
+@pytest.mark.asyncio
 async def test_retry_max_exceeded():
     """Test what happens when max retries is exceeded."""
     print("\n=== Testing Max Retries Exceeded ===")

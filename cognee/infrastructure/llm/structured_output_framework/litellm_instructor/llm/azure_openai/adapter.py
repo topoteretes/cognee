@@ -238,7 +238,7 @@ class AzureOpenAIAdapter(OpenAIAdapter):
                 raise
             # Fall back to litellm for fallback model
             try:
-                fallback_aclient = instructor.from_litellm(litellm.acompletion)
+                fallback_aclient = instructor.from_litellm(litellm.acompletion, async_client=True)
                 async with llm_rate_limiter_context_manager():
                     return await fallback_aclient.chat.completions.create(
                         model=self.fallback_model,

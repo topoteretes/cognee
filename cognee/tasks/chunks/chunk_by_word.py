@@ -3,6 +3,7 @@ from collections.abc import Iterator
 
 SENTENCE_ENDINGS = r"[.;!?…。！？]"
 PARAGRAPH_ENDINGS = r"[\n\r]"
+BLANK_LINE_RE = re.compile(r"(?:\r\n|\r(?!\n)|\n)(?:[ \t]*(?:\r\n|\r(?!\n)|\n))+")
 
 
 def is_real_paragraph_end(last_char: str, current_pos: int, text: str) -> bool:
@@ -45,8 +46,9 @@ def chunk_by_word(data: str) -> Iterator[tuple[str, str]]:
     """
     Chunk text into words and sentence endings, preserving whitespace.
 
-    Whitespace is included with the preceding word. Outputs can be joined with "" to
-    recreate the original input.
+    Whitespace is included with the preceding word. Blank lines (two or more line
+    breaks) end the current paragraph. Outputs can be joined with "" to recreate the
+    original input.
 
     Parameters:
     -----------
@@ -55,12 +57,26 @@ def chunk_by_word(data: str) -> Iterator[tuple[str, str]]:
           endings.
     """
     current_chunk = ""
+    has_paragraph_content = False
     i = 0
 
     while i < len(data):
         character = data[i]
 
+        if character in ("\n", "\r"):
+            blank_line_match = BLANK_LINE_RE.match(data, i)
+            if blank_line_match:
+                current_chunk += blank_line_match.group(0)
+                i = blank_line_match.end()
+                if has_paragraph_content:
+                    yield (current_chunk, "paragraph_end")
+                    current_chunk = ""
+                    has_paragraph_content = False
+                continue
+
         current_chunk += character
+        if not character.isspace():
+            has_paragraph_content = True
 
         if character == " ":
             yield (current_chunk, "word")
@@ -78,6 +94,8 @@ def chunk_by_word(data: str) -> Iterator[tuple[str, str]]:
             is_paragraph_end = next_i < len(data) and re.match(PARAGRAPH_ENDINGS, data[next_i])
             yield (current_chunk, "paragraph_end" if is_paragraph_end else "sentence_end")
             current_chunk = ""
+            if is_paragraph_end:
+                has_paragraph_content = False
             i = next_i
             continue
 

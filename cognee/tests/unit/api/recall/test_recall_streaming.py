@@ -30,6 +30,7 @@ from cognee.infrastructure.llm.streaming.token_sink import (
     answer_scope,
     get_active_token_sink,
 )
+from cognee.memory.entries import UnknownRecallScopeError
 from cognee.modules.recall.types.RecallResponse import ResponseGraphEntry
 from cognee.modules.recall.types.SearchResultItem import SearchResultKind
 from cognee.modules.search.types import SearchType
@@ -287,28 +288,27 @@ def test_keepalives_cover_the_silent_persistence_phase(client, monkeypatch):
 # --------------------------- failure ---------------------------
 
 
-def test_a_failure_before_any_output_keeps_its_status_code(client, monkeypatch):
+def test_a_failure_before_any_output_keeps_its_status_code(monkeypatch):
     """Once a byte is sent the status is fixed at 200, so the decision is made
-    first. A 422 must not become a 200 carrying an opaque error."""
+    first. A 422 must not become a 200 carrying an error frame."""
+    from cognee.api.client import exception_handler
 
     async def _bad_scope(**_kwargs):
-        raise ValueError("scope must be one of: graph, session, trace")
+        raise UnknownRecallScopeError(["bogus"])
 
     monkeypatch.setattr(recall_pkg, "recall", _bad_scope)
-    with _flag():
-        response = client.post(
+    app = FastAPI()
+    app.include_router(get_recall_router(), prefix="/recall")
+    app.add_exception_handler(CogneeApiError, exception_handler)
+    app.dependency_overrides[get_authenticated_user] = lambda: SimpleNamespace(id=uuid4())
+    with _flag(), TestClient(app) as test_client:
+        response = test_client.post(
             "/recall", json={"query": "q"}, headers={"Accept": "text/event-stream"}
         )
 
-    assert response.status_code == 422
-    # Deliberately does NOT assert the message text. The router rebuilds it
-    # rather than echoing the exception, so a ValueError raised deeper in the
-    # recall path cannot leak its text to the client (SDK-463). What this test
-    # owns is the status code and the transport: a failure decided before the
-    # first byte stays JSON and keeps its real status, instead of becoming a
-    # 200 carrying an error frame.
+    assert response.status_code == 422, response.text
     assert "text/event-stream" not in response.headers.get("content-type", "")
-    assert response.json()["error"]
+    assert "Unknown recall scope(s): ['bogus']" in response.json()["detail"]
 
 
 def test_a_cognee_error_before_output_is_left_to_the_global_handler(client, monkeypatch):
@@ -348,6 +348,30 @@ def test_a_failure_after_output_arrives_as_a_single_error_event(client, monkeypa
     assert kinds.count("error") == 1, kinds
     assert "final" not in kinds
     assert kinds[-1] == "error"
+
+
+def test_a_value_error_after_output_gets_the_generic_answer(client, monkeypatch):
+    """A plain ValueError after the first frame gets the same generic 409 the
+    JSON transport returns, and its text stays out of the stream (SDK-463)."""
+    secret = "vector column has 1536 dimensions, query has 1024"
+
+    async def _fails_after_the_answer(**_kwargs):
+        # The answer streams to the end; a later stage of the recall then fails,
+        # so the error reaches the client through the final-result path.
+        async with answer_scope(stage="generating"):
+            get_active_token_sink().put_delta("an answer")
+        raise ValueError(secret)
+
+    monkeypatch.setattr(recall_pkg, "recall", _fails_after_the_answer)
+    with _flag():
+        response = client.post(
+            "/recall", json={"query": "q"}, headers={"Accept": "text/event-stream"}
+        )
+
+    assert response.status_code == 200
+    errors = [json.loads(data) for event, data in _frames(response.text) if event == "error"]
+    assert errors == [{"message": "An error occurred during recall.", "status": 409}]
+    assert secret not in response.text
 
 
 def test_a_failure_after_output_still_reports_the_status_it_would_have_had(client, monkeypatch):

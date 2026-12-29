@@ -5,6 +5,7 @@ from sqlalchemy import DateTime, ForeignKey, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from cognee.infrastructure.databases.relational.ModelBase import Base
+from cognee.infrastructure.databases.relational.secret_string import SecretString
 
 
 class UserApiKey(Base):
@@ -14,7 +15,7 @@ class UserApiKey(Base):
     user_id: Mapped[UUID] = mapped_column(
         Uuid, ForeignKey("principals.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    api_key: Mapped[str] = mapped_column(nullable=False)
+    api_key: Mapped[str] = mapped_column(SecretString, nullable=False)
     label: Mapped[str | None] = mapped_column(nullable=True)
     name: Mapped[str | None] = mapped_column(nullable=True)
     created_at: Mapped[datetime | None] = mapped_column(

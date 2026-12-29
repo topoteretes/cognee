@@ -338,6 +338,7 @@ def _dispatch_improve(client: CogneeApiClient, args: argparse.Namespace) -> None
         build_truth_subspace=getattr(args, "build_truth_subspace", False),
         review_conflicts=getattr(args, "review_conflicts", None),
         feedback_alpha=getattr(args, "feedback_alpha", None),
+        distillation_mode=getattr(args, "distillation_mode", None),
     )
     if isinstance(result, dict) and "stages" in result:
         # The server returned an ImproveResult: same per-stage lines as

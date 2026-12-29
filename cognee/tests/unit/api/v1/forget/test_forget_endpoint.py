@@ -136,3 +136,14 @@ def test_forget_endpoint_memory_only_with_data_id(client):
         assert call_kwargs["memory_only"] is True
         assert call_kwargs["data_id"] == uuid.UUID(data_id)
         assert call_kwargs["dataset_id"] == uuid.UUID(dataset_id)
+
+
+def test_forget_endpoint_names_an_invalid_reason(client):
+    """An unknown reason is a 422 that names the reason, not the dataset arguments."""
+    response = client.post(
+        "/api/v1/forget",
+        json={"datasetId": str(uuid.uuid4()), "dataId": str(uuid.uuid4()), "reason": "tidying"},
+    )
+
+    assert response.status_code == 422
+    assert "reason" in response.json()["error"]

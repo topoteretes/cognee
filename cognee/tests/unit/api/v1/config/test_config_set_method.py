@@ -68,9 +68,13 @@ class TestConfigSetMethod:
         finally:
             get_vectordb_config().vector_db_subprocess_enabled = original
 
-    def test_set_chunk_size(self):
-        """Test setting chunk size through generic set method."""
-        config.set("chunk_size", 2048)
+    @pytest.mark.parametrize(
+        "key", ["chunk_size", "chunk_overlap", "chunk_strategy", "chunk_engine"]
+    )
+    def test_a_removed_chunk_key_is_refused(self, key):
+        """The chunk keys never sized cognify's chunks; DEFAULT_CHUNK_SIZE does."""
+        with pytest.raises(InvalidConfigAttributeError):
+            config.set(key, 2048)
 
     def test_set_invalid_key_raises_error(self):
         """Test that setting an invalid key raises InvalidConfigAttributeError."""
@@ -101,8 +105,8 @@ class TestConfigSetMethod:
             ("llm_provider", "openai"),
             ("llm_model", "gpt-5-mini"),
             ("vector_db_provider", "lancedb"),
-            ("chunk_size", 1500),
-            ("chunk_overlap", 100),
+            ("kuzu_num_threads", 4),
+            ("kuzu_buffer_pool_size", 256),
         ]
 
         for key, value in test_cases:

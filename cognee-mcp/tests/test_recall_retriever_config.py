@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -39,7 +40,7 @@ async def _api_payloads(calls: list[dict]) -> list[dict]:
     client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
         for kwargs in calls:
-            await client.recall("q", datasets=["d"], **kwargs)
+            await client.recall("q", **kwargs)
     finally:
         await client.close()
     return [json.loads(r.content.decode()) for r in requests]
@@ -56,13 +57,13 @@ async def test_recall_tool_forwards_retriever_specific_config(monkeypatch):
 
     await server.recall(
         "q",
-        datasets="d",
+        dataset_ids=str(uuid4()),
         search_type="HYBRID_COMPLETION_DECOMPOSITION",
         retriever_specific_config=config,
     )
     assert fake.recall.call_args.kwargs["retriever_specific_config"] == config
 
-    await server.recall("q", datasets="d")
+    await server.recall("q", dataset_ids=str(uuid4()))
     assert fake.recall.call_args.kwargs["retriever_specific_config"] is None
     # top_k is left to the client's default when the caller sends none
     assert fake.recall.call_args.kwargs["top_k"] is None
@@ -86,7 +87,7 @@ async def test_recall_tool_still_validates_an_explicit_top_k():
 async def test_recall_tool_schema_exposes_retriever_specific_config():
     async with Client(server.mcp) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
-    props = tools["recall"].inputSchema.get("properties", {})
+    props = tools["recall"].input_schema.get("properties", {})
     assert "retriever_specific_config" in props
     assert "max_subqueries" in props["retriever_specific_config"].get("description", "")
     # the model picks search types from this description, so the decomposition type must be listed
@@ -110,10 +111,10 @@ async def test_direct_client_passes_retriever_specific_config_only_when_set():
     client = CogneeClient()
     client.cognee = SimpleNamespace(recall=AsyncMock(return_value=[]))
 
-    await client.recall("q", datasets=["d"], retriever_specific_config={"facts_top_k": 20})
+    await client.recall("q", retriever_specific_config={"facts_top_k": 20})
     assert client.cognee.recall.call_args.kwargs["retriever_specific_config"] == {"facts_top_k": 20}
 
-    await client.recall("q", datasets=["d"])
+    await client.recall("q")
     assert "retriever_specific_config" not in client.cognee.recall.call_args.kwargs
     assert client.cognee.recall.call_args.kwargs["top_k"] == 15
 
@@ -203,7 +204,7 @@ async def test_recall_tool_checks_the_caller_config_like_the_api(monkeypatch, co
     # Direct mode calls cognee.recall() without the REST checks; the tool applies them itself.
     fake = SimpleNamespace(recall=AsyncMock(return_value=[]), get_recall_state=AsyncMock())
     monkeypatch.setattr(server, "cognee_client", fake)
-    result = await server.recall("q", datasets="d", retriever_specific_config=config)
+    result = await server.recall("q", dataset_ids=str(uuid4()), retriever_specific_config=config)
     assert result[0].text.startswith("Error:")
     assert message in result[0].text
     fake.recall.assert_not_called()
@@ -215,7 +216,7 @@ async def test_recall_tool_puts_no_upper_bound_on_a_result_size(monkeypatch):
     fake = SimpleNamespace(recall=AsyncMock(return_value=[]), get_recall_state=AsyncMock())
     monkeypatch.setattr(server, "cognee_client", fake)
     result = await server.recall(
-        "q", datasets="d", retriever_specific_config={"chunks_top_k": 1000000000}
+        "q", dataset_ids=str(uuid4()), retriever_specific_config={"chunks_top_k": 1000000000}
     )
     assert not result[0].text.startswith("Error:")
     assert fake.recall.call_args.kwargs["retriever_specific_config"]["chunks_top_k"] == 1000000000
@@ -226,7 +227,7 @@ async def test_recall_tool_passes_a_valid_config_and_unknown_keys(monkeypatch):
     fake = SimpleNamespace(recall=AsyncMock(return_value=[]), get_recall_state=AsyncMock())
     monkeypatch.setattr(server, "cognee_client", fake)
     config = {"chunks_top_k": 20, "max_subqueries": 4, "some_future_key": True}
-    await server.recall("q", datasets="d", retriever_specific_config=config)
+    await server.recall("q", dataset_ids=str(uuid4()), retriever_specific_config=config)
     assert fake.recall.call_args.kwargs["retriever_specific_config"] == config
 
 
@@ -246,7 +247,7 @@ async def test_direct_client_default_search_type_leaves_session_callers_alone(mo
     monkeypatch.setenv("COGNEE_MCP_RECALL_SEARCH_TYPE", "CHUNKS")
     client = CogneeClient()
     client.cognee = SimpleNamespace(recall=AsyncMock(return_value=[]))
-    await client.recall("q", datasets=["d"], session_id="chat-42")
+    await client.recall("q", session_id="chat-42")
     assert "query_type" not in client.cognee.recall.call_args.kwargs
-    await client.recall("q", datasets=["d"])
+    await client.recall("q")
     assert client.cognee.recall.call_args.kwargs["query_type"].name == "CHUNKS"

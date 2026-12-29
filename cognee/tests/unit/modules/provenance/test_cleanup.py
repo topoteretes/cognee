@@ -54,6 +54,26 @@ async def _count(session_factory, **filters):
 
 
 @pytest.mark.asyncio
+async def test_retiring_chunks_preserves_other_sources_of_the_same_edge(monkeypatch):
+    dataset_id, data_id = uuid4(), uuid4()
+    retired = _row(dataset_id, data_id)
+    kept = _row(dataset_id, data_id)
+    sibling = _row(dataset_id, uuid4())
+    other_dataset = _row(uuid4(), data_id)
+    for row in (kept, sibling, other_dataset):
+        row.edge_id = retired.edge_id
+    sibling.chunk_id = other_dataset.chunk_id = retired.chunk_id
+    engine, sessions = await _seeded_engine(monkeypatch, [retired, kept, sibling, other_dataset])
+
+    await cleanup.delete_chunk_evidence(dataset_id, data_id, [retired.chunk_id])
+
+    async with sessions() as session:
+        remaining = await session.scalars(select(ProvenanceEdgeEvidence.id))
+        assert set(remaining) == {kept.id, sibling.id, other_dataset.id}
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_delete_for_one_document_keeps_its_siblings(monkeypatch):
     dataset_id, other_dataset_id = uuid4(), uuid4()
     doomed, sibling, other = uuid4(), uuid4(), uuid4()
@@ -95,12 +115,13 @@ async def test_delete_for_dataset_sweeps_every_document_in_it_only(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sweep_failures_never_propagate(monkeypatch):
-    """Deletion of a document must not fail because the sidecar is unavailable."""
+async def test_a_failed_evidence_delete_raises(monkeypatch):
+    """A kept Data row keeps its evidence readable, so a missed row would be cited."""
 
     def _broken_engine():
         raise RuntimeError("relational database is down")
 
     monkeypatch.setattr(cleanup, "get_relational_engine", _broken_engine)
 
-    assert await cleanup.delete_edge_evidence(uuid4(), uuid4()) == 0
+    with pytest.raises(RuntimeError):
+        await cleanup.delete_edge_evidence(uuid4(), uuid4())

@@ -6,7 +6,11 @@ where the rows live and ``config.py`` the settings. Runs only with backend
 access control on.
 """
 
-from .config import DatasetRoutingConfig, get_dataset_routing_config
+from .config import (
+    DatasetRoutingConfig,
+    get_dataset_routing_config,
+    validate_max_routed_datasets,
+)
 from .index import (
     copy_dataset_routes,
     dataset_route_ids,
@@ -36,4 +40,5 @@ __all__ = [
     "route_datasets",
     "routing_width_matches",
     "sync_dataset_routes",
+    "validate_max_routed_datasets",
 ]

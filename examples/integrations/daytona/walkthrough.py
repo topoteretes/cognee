@@ -290,7 +290,7 @@ def explain_import(block: Block) -> list[str]:
     out = []
     if counts:
         out.append(
-            f"cognee.remember(COGXArchiveSource) restored '{counts.group(1)}' with "
+            f"cognee.remember(OMPSource) restored '{counts.group(1)}' with "
             f"{counts.group(2)} nodes and {counts.group(3)} edges, no LLM call; the time is "
             "the embeddings being recomputed. The owner and the granted users were recreated "
             "from permissions.json, grants included."

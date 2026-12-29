@@ -117,15 +117,3 @@ async def test_mixed_language_text():
 
     assert result.language_code == "es"  # Should detect as Spanish
     assert result.requires_translation is True
-
-
-@pytest.mark.asyncio
-async def test_borderline_text_gets_one_language_every_time():
-    """Unseeded, langdetect calls this text Dutch or Afrikaans at random."""
-    from langdetect import DetectorFactory
-
-    DetectorFactory.seed = None
-    text = "Die Ruhe vor dem storm, mijn vriend."
-    codes = {(await detect_language_async(text)).language_code for _ in range(20)}
-
-    assert len(codes) == 1

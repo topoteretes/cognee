@@ -145,6 +145,32 @@ def test_waiter_woken_then_orphaned_by_loop_close_does_not_keep_lock():
     del abandoned
 
 
+@pytest.mark.asyncio
+async def test_try_acquire_takes_a_free_lock_and_never_waits_for_a_held_one():
+    lock = LoopAgnosticLock()
+
+    assert lock.try_acquire()
+    assert lock.locked()
+    assert not lock.try_acquire()
+
+    lock.release()
+    assert not lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_try_acquire_does_not_barge_past_a_waiter():
+    lock = LoopAgnosticLock()
+    await lock.acquire()
+    waiter = asyncio.create_task(lock.acquire())
+    await asyncio.sleep(0.01)  # the waiter is queued
+
+    lock.release()
+
+    assert not lock.try_acquire()  # the lock is the waiter's
+    assert await waiter
+    lock.release()
+
+
 def test_release_of_unlocked_lock_raises():
     with pytest.raises(RuntimeError):
         LoopAgnosticLock().release()

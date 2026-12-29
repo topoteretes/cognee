@@ -2,7 +2,8 @@
 the way the SDK's own search()/recall() already accept it. The known keys are checked
 for type and upper bound, and the one key JSON cannot carry (response_model) is rejected.
 A rejected request answers 400: the app maps every request validation error to 400.
-A BROAD limit the dataset exceeds answers 422 with the setting to raise."""
+A BROAD limit the dataset exceeds answers 422 with the setting to raise.
+max_routed_datasets is forwarded the same way and rejected below 1."""
 
 import importlib
 from types import SimpleNamespace
@@ -294,3 +295,47 @@ def test_a_broad_limit_answers_422_with_the_setting_to_raise(
 
     assert response.status_code == 422, response.text
     assert response.json()["detail"] == f"{message} [BroadLimitError]"
+
+
+# max_routed_datasets travels the same two routes, in either casing.
+
+
+@pytest.mark.parametrize("key", ["maxRoutedDatasets", "max_routed_datasets"])
+def test_search_forwards_max_routed_datasets(search_client, key):
+    client, captured, _ = search_client
+
+    response = client.post("/api/v1/search", json={"query": "q", key: 2})
+
+    assert response.status_code == 200, response.text
+    assert captured["max_routed_datasets"] == 2
+
+
+@pytest.mark.parametrize("key", ["maxRoutedDatasets", "max_routed_datasets"])
+def test_recall_forwards_max_routed_datasets(recall_client, key):
+    client, captured = recall_client
+
+    response = client.post("/api/v1/recall", json={"query": "q", key: 2})
+
+    assert response.status_code == 200, response.text
+    assert captured["max_routed_datasets"] == 2
+
+
+def test_max_routed_datasets_defaults_to_none_on_both_routes(search_client, recall_client):
+    search, search_captured, _ = search_client
+    recall, recall_captured = recall_client
+
+    assert search.post("/api/v1/search", json={"query": "q"}).status_code == 200
+    assert recall.post("/api/v1/recall", json={"query": "q"}).status_code == 200
+    assert search_captured["max_routed_datasets"] is None
+    assert recall_captured["max_routed_datasets"] is None
+
+
+@pytest.mark.parametrize("route", ["search", "recall"])
+def test_a_zero_max_routed_datasets_is_rejected(search_client, recall_client, route):
+    client, captured = (search_client[0], search_client[1]) if route == "search" else recall_client
+
+    response = client.post(f"/api/v1/{route}", json={"query": "q", "maxRoutedDatasets": 0})
+
+    assert response.status_code == 400, response.text
+    assert "maxRoutedDatasets" in response.text or "max_routed_datasets" in response.text
+    assert captured == {}

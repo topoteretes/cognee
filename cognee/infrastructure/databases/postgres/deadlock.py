@@ -5,6 +5,15 @@ from sqlalchemy.exc import DBAPIError
 DEADLOCK_SQLSTATE = "40P01"
 
 
+def iter_error_chain(error: BaseException):
+    """Walk SQLAlchemy orig / explicit driver causes, tolerating cycles."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        yield error
+        error = getattr(error, "orig", None) or error.__cause__
+
+
 def is_deadlock(error: BaseException) -> bool:
     """Whether Postgres aborted the statement to break a deadlock.
 
@@ -15,11 +24,7 @@ def is_deadlock(error: BaseException) -> bool:
     """
     if not isinstance(error, DBAPIError):
         return False
-    cause = error.orig
-    seen: set[int] = set()
-    while cause is not None and id(cause) not in seen:
-        seen.add(id(cause))
-        if getattr(cause, "sqlstate", None) == DEADLOCK_SQLSTATE:
-            return True
-        cause = cause.__cause__
-    return False
+    return any(
+        getattr(cause, "sqlstate", None) == DEADLOCK_SQLSTATE
+        for cause in iter_error_chain(error.orig)
+    )

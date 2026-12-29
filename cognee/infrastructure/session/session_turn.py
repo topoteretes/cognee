@@ -37,10 +37,8 @@ logger = get_logger("session_turn")
 
 @dataclass
 class SessionTurnPreparation:
-    """Pre-answer decision and updates for one session turn."""
+    """Pre-answer analysis and updates for one session turn."""
 
-    should_answer: bool = True
-    response_to_user: str | None = None
     effective_query: str = ""
     analysis: SessionTurnAnalysis | None = None
     accepted_context_ids: list[str] = field(default_factory=list)
@@ -61,33 +59,7 @@ async def load_preference_lines_safe() -> list[str]:
 
 
 def _empty_turn_preparation(query: str) -> SessionTurnPreparation:
-    return SessionTurnPreparation(should_answer=True, effective_query=query)
-
-
-DEFAULT_NO_ANSWER_ACK = "Got it."
-
-
-def should_answer_turn(analysis: SessionTurnAnalysis, *, has_previous_qa: bool) -> bool:
-    """Whether sequential and concurrent session paths should generate an answer.
-
-    Answers when the analysis names a query to answer, when the analysis found nothing
-    worth acting on (so there is nothing to acknowledge instead), or when there is no
-    previous QA entry for the message to be feedback about.
-    """
-    query_to_answer = (analysis.query_to_answer or "").strip()
-    response_to_user = (analysis.response_to_user or "").strip()
-    has_analysis_signal = bool(
-        query_to_answer
-        or response_to_user
-        or analysis.candidate_context_updates
-        or analysis.served_context_ratings
-    )
-    return bool(query_to_answer or not has_analysis_signal or not has_previous_qa)
-
-
-def acknowledgement_for_turn(response_to_user: str | None) -> str:
-    """Acknowledgement stored and returned when a turn does not generate an answer."""
-    return (response_to_user or "").strip() or DEFAULT_NO_ANSWER_ACK
+    return SessionTurnPreparation(effective_query=query)
 
 
 def coerce_qa_entry(entry: Any) -> dict:
@@ -361,7 +333,7 @@ async def apply_session_turn_analysis(
     previous_qa_id: str | None,
     served_ids: list[str],
 ) -> list[str]:
-    """Persist turn evidence, apply candidate updates, and bump helpful/harmful counters."""
+    """Persist turn evidence, bump helpful/harmful counters, and apply candidate updates."""
     # A rating is only evidence when there is a previous turn it can refer to.
     # It is persisted whenever the analysis produced one: the row is the
     # signal, and which consumers read it (personalization, feedback weights)
@@ -394,21 +366,22 @@ async def apply_session_turn_analysis(
             session_id=session_id,
         )
 
-        touched_ids = await apply_candidate_updates(
-            session_manager=session_manager,
-            user_id=user_id,
-            session_id=session_id,
-            source_id=feedback_entry.id,
-            candidates=candidates,
-        )
-
+        # Ratings first: they refer to entries served before this turn, and a candidate
+        # the cache does not store raises, which must not take the ratings with it.
         await apply_served_context_ratings(
             session_manager,
             user_id=user_id,
             session_id=session_id,
             ratings=ratings,
         )
-        return touched_ids
+
+        return await apply_candidate_updates(
+            session_manager=session_manager,
+            user_id=user_id,
+            session_id=session_id,
+            source_id=feedback_entry.id,
+            candidates=candidates,
+        )
     except Exception as e:
         logger.warning("Session turn: feedback application failed: %s", e, exc_info=True)
         return []
@@ -489,16 +462,7 @@ async def prepare_session_turn(
         logger.warning("Session turn analysis application failed open: %s", error, exc_info=True)
         accepted_context_ids = []
 
-    should_answer = should_answer_turn(analysis, has_previous_qa=bool(previous_qa_id))
-    response_to_user = (
-        acknowledgement_for_turn(analysis.response_to_user)
-        if not should_answer
-        else ((analysis.response_to_user or "").strip() or None)
-    )
-
     return SessionTurnPreparation(
-        should_answer=should_answer,
-        response_to_user=response_to_user,
         effective_query=(analysis.query_to_answer or "").strip() or query,
         analysis=analysis,
         accepted_context_ids=accepted_context_ids,

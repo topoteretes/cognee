@@ -59,12 +59,9 @@ async def _reset_engines_and_prune() -> None:
     await cognee.prune.prune_system(metadata=True)
 
 
-@pytest.fixture(scope="module")
-def event_loop():
-    """Module-scoped event loop so all tests and the env fixture share one loop."""
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
+# Every test and the env fixture share one module-scoped event loop: the env's
+# engines are created on it and must be used on it.
+LOOP = "module"
 
 
 class _InMemoryRedisList:
@@ -139,8 +136,8 @@ def _document_chunk_texts(nodes) -> list[str]:
     return texts
 
 
-@pytest_asyncio.fixture(scope="module")
-async def session_persistence_env(event_loop):
+@pytest_asyncio.fixture(scope="module", loop_scope=LOOP)
+async def session_persistence_env():
     """Clean cognee env with one dataset (add + cognify); shared by all tests in this module."""
     with (
         patch.dict(
@@ -193,8 +190,8 @@ async def session_persistence_env(event_loop):
             _reset_cache_backend_caches()
 
 
-@pytest.fixture(params=["redis", "sqlite"])
-def session_manager_with_qa(request):
+@pytest_asyncio.fixture(params=["redis", "sqlite"], loop_scope=LOOP)
+async def session_manager_with_qa(request):
     """
     SessionManager backed by in-memory Redis or SQL (aiosqlite).
     Tests run once per backend.
@@ -223,10 +220,10 @@ def session_manager_with_qa(request):
             adapter = SqlCacheAdapter(f"sqlite+aiosqlite:///{tmpdir}/cache.db")
             sm = SessionManager(cache_engine=adapter)
             yield sm, adapter
-            asyncio.run(adapter.close())
+            await adapter.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_sessions_in_knowledge_graph_uses_session_manager(
     session_persistence_env,
     session_manager_with_qa,
@@ -273,7 +270,7 @@ async def test_persist_sessions_in_knowledge_graph_uses_session_manager(
     )
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_sessions_multiple_sessions_via_session_manager(
     session_persistence_env,
     session_manager_with_qa,
@@ -317,7 +314,7 @@ async def test_persist_sessions_multiple_sessions_via_session_manager(
     )
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_agent_trace_feedbacks_in_knowledge_graph_uses_session_manager(
     session_persistence_env,
     session_manager_with_qa,
@@ -366,7 +363,7 @@ async def test_persist_agent_trace_feedbacks_in_knowledge_graph_uses_session_man
     assert nodes or edges
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_agent_trace_return_values_in_knowledge_graph_uses_session_manager(
     session_persistence_env,
     session_manager_with_qa,
@@ -416,7 +413,7 @@ async def test_persist_agent_trace_return_values_in_knowledge_graph_uses_session
     assert nodes or edges
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_agent_trace_return_values_skips_empty_return_values(
     session_persistence_env,
     session_manager_with_qa,
@@ -466,7 +463,7 @@ async def test_persist_agent_trace_return_values_skips_empty_return_values(
     assert edges == []
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_agent_trace_feedbacks_attaches_content_to_requested_node_set(
     session_persistence_env,
     session_manager_with_qa,
@@ -507,7 +504,7 @@ async def test_persist_agent_trace_feedbacks_attaches_content_to_requested_node_
     assert _count_document_chunks(nodes) >= 1
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_agent_trace_feedbacks_skips_empty_feedbacks(
     session_persistence_env,
     session_manager_with_qa,
@@ -558,7 +555,7 @@ async def test_persist_agent_trace_feedbacks_skips_empty_feedbacks(
     assert edges == []
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_sessions_watermark_ingests_everything_exactly_once(
     session_persistence_env,
 ):

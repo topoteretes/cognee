@@ -7,6 +7,7 @@ result and never flips the remember's status to ``errored``.
 
 import importlib
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -21,7 +22,9 @@ from cognee.modules.improve.result import ImproveResult, StageResult
 # Datasets in this module are stand-ins that exist in no database; entering their
 # database context and resolving a session's dataset (which remember's session
 # writes now do) are stubbed.
-pytestmark = pytest.mark.usefixtures("stub_dataset_context", "stub_session_dataset")
+pytestmark = pytest.mark.usefixtures(
+    "stub_dataset_context", "stub_session_dataset", "stub_run_reservation"
+)
 
 remember_module = importlib.import_module("cognee.api.v1.remember.remember")
 debounce_module = importlib.import_module("cognee.api.v1.remember.auto_improve_debounce")
@@ -51,9 +54,11 @@ def permanent_pipeline(monkeypatch):
     calls = {"add": 0, "cognify": 0}
 
     async def fake_add(*args, **kwargs):
+        assert "distillation_mode" not in kwargs
         calls["add"] += 1
 
     async def fake_cognify(*args, **kwargs):
+        assert "distillation_mode" not in kwargs
         calls["cognify"] += 1
         return {}
 
@@ -90,6 +95,41 @@ async def test_permanent_remember_attaches_improve_result(monkeypatch, permanent
     assert result.to_dict()["improve"]["status"] == "completed"
     assert "improve_error" not in result.to_dict()
     assert "session_ids" not in seen
+    assert seen.get("distillation_mode") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["default", "coding"])
+@pytest.mark.parametrize("session_args", [{"session_id": "s"}, {"session_ids": ["s"]}])
+async def test_remember_forwards_mode_to_automatic_improve(
+    monkeypatch, permanent_pipeline, session_args, mode
+):
+    improve = AsyncMock(return_value=_completed_improve())
+    monkeypatch.setattr(improve_pkg, "improve", improve)
+    monkeypatch.setattr(remember_module, "_add_to_session", AsyncMock())
+
+    result = await remember_module.remember(
+        "note",
+        dataset_id=uuid4(),
+        user=SimpleNamespace(id=uuid4()),
+        distillation_mode=mode,
+        **session_args,
+    )
+    await result
+
+    improve.assert_awaited_once()
+    assert improve.await_args.kwargs["session_ids"] == ["s"]
+    assert improve.await_args.kwargs["distillation_mode"] == mode
+
+
+@pytest.mark.asyncio
+async def test_remember_rejects_invalid_mode_before_storage(monkeypatch, permanent_pipeline):
+    store = AsyncMock()
+    monkeypatch.setattr(remember_module, "_add_to_session", store)
+    with pytest.raises(ValueError, match="distillation_mode"):
+        await remember_module.remember("note", session_id="s", distillation_mode="codign")
+    store.assert_not_awaited()
+    assert permanent_pipeline["add"] == 0
 
 
 @pytest.mark.asyncio
@@ -190,6 +230,7 @@ async def test_session_bridge_attaches_improve_result(monkeypatch):
 
     async def fake_improve(**kwargs):
         assert kwargs["session_ids"] == ["s-ok"]
+        assert kwargs.get("distillation_mode") is None
         return improve_result
 
     monkeypatch.setattr(remember_module, "_add_to_session", fake_add_to_session)
@@ -228,7 +269,7 @@ async def test_auto_enabled_false_disables_both_paths(monkeypatch, permanent_pip
     assert permanent.improve_error is None
 
     session = await remember_module.remember(
-        "note", dataset_id=uuid4(), session_id="s-off", user=user
+        "note", dataset_id=uuid4(), session_id="s-off", user=user, distillation_mode="coding"
     )
     assert session.status == "session_stored"
     assert session._task is None

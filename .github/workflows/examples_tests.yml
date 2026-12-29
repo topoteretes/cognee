@@ -317,8 +317,7 @@ jobs:
         uses: ./.github/actions/cognee_setup
         with:
           python-version: '3.11.x'
-          # The default base set pulls torch through docs -> unstructured[pdf],
-          # which would trip this test's no-torch guard. Sync only the slim extra.
+          # Sync only the slim extra, so the no-torch guard checks that extra alone.
           base-extras: ''
           extra-dependencies: 'docling'
 

@@ -194,6 +194,72 @@ def test_operation_row_without_dataset_is_visible_to_its_own_user(monkeypatch):
     }
 
 
+def test_an_improve_row_carries_its_lessons_only_for_a_readable_dataset(monkeypatch):
+    """SDK-2023: the lessons an improve run stored and rejected are the dataset's
+    content, so they follow the dataset's read permission."""
+    user_id, readable, unreadable = uuid4(), uuid4(), uuid4()
+    lessons = {
+        "stored": [
+            {"session_id": "s", "data_id": "d", "statement": "Use `x`.", "lesson_type": "other"}
+        ],
+        "rejected": [{"session_id": "s", "statement": "y", "reason": "names_nothing"}],
+    }
+    run_info = {"distill_sessions_lessons": lessons}
+    shown = _run(user_id=user_id, operation_name="improve", dataset_id=readable, run_info=run_info)
+    hidden = _run(
+        user_id=user_id, operation_name="improve", dataset_id=unreadable, run_info=run_info
+    )
+    plain = _run(user_id=user_id, operation_name="improve", dataset_id=readable, run_info=None)
+    other = _run(user_id=user_id, operation_name="recall", dataset_id=readable, run_info=run_info)
+    _stub_engine(monkeypatch, [_joined(run) for run in (shown, hidden, plain, other)])
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[readable])
+
+    body = _client(user_id).get("/activity/pipeline-runs").json()
+
+    assert body[0]["lessons"] == lessons
+    assert "lessons" not in body[1]
+    assert body[2]["lessons"] is None
+    assert "lessons" not in body[3]
+
+
+def test_a_first_lessons_row_carries_its_lessons_only_for_a_readable_dataset(monkeypatch):
+    """The lessons written after cognify() are listed on their own run, as an improve
+    run's are, so the inspector can show them (cognee-integrations #687)."""
+    user_id, readable, unreadable = uuid4(), uuid4(), uuid4()
+    lessons = {
+        "stored": [
+            {
+                "data_id": "d",
+                "statement": "Run `make lint` before a commit, because CI runs it.",
+                "lesson_type": "convention",
+                "source_file": "CLAUDE.md",
+            }
+        ],
+        "rejected": [{"statement": "The shop sells things.", "reason": "names_nothing"}],
+    }
+    run_info = {"first_lessons": {"repo": "r", "project": [], "lessons": lessons}}
+    shown = _run(
+        user_id=user_id, operation_name="first_lessons", dataset_id=readable, run_info=run_info
+    )
+    hidden = _run(
+        user_id=user_id, operation_name="first_lessons", dataset_id=unreadable, run_info=run_info
+    )
+    skipped = _run(
+        user_id=user_id,
+        operation_name="first_lessons",
+        dataset_id=readable,
+        run_info={"first_lessons": {"repo": "r", "project": [], "skipped": "cloned_from_url"}},
+    )
+    _stub_engine(monkeypatch, [_joined(run) for run in (shown, hidden, skipped)])
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[readable])
+
+    body = _client(user_id).get("/activity/pipeline-runs").json()
+
+    assert body[0]["lessons"] == lessons
+    assert "lessons" not in body[1]
+    assert body[2]["lessons"] is None
+
+
 def test_own_row_on_an_unreadable_dataset_hides_the_dataset_join_fields(monkeypatch):
     """The user_id term can surface a row whose dataset_id the caller cannot
     read (write-only permission, or a since-revoked read grant) — the row

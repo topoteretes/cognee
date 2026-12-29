@@ -10,13 +10,53 @@ import os
 import httpx
 
 from cognee.shared.logging_utils import get_logger
-from cognee.tasks.web_scraper.ssrf_protection import require_http_requests_allowed
+from cognee.tasks.web_scraper.ssrf_protection import (
+    SSRFProtectionError,
+    require_http_requests_allowed,
+    validate_outbound_url,
+)
 from cognee.tasks.web_scraper.types import UrlsToHtmls
 
 from .config import DefaultCrawlerConfig, KeenableConfig, TavilyConfig
 from .default_url_crawler import DefaultUrlCrawler
 
 logger = get_logger(__name__)
+
+
+async def _filter_outbound_urls(url_list: list[str]) -> list[str]:
+    """Pre-flight SSRF check for provider-backed fetches; returns the URLs that may be sent.
+
+    Tavily and Keenable resolve and fetch URLs on their own side, so this does not
+    pin DNS resolution; it keeps a URL that fails ``validate_outbound_url`` from
+    being handed to a third party: a scheme other than http(s), no host, a host
+    this machine cannot resolve, or a non-public address. A blocked URL in a batch
+    is skipped with a warning and the rest are returned. Duplicate URLs are checked
+    (and returned) once, and lookups run concurrently.
+
+    Raises:
+        SSRFProtectionError: if outbound HTTP requests are disabled, or if every
+            URL is blocked (the first one's error), so a refused request is not
+            returned to the caller as an empty result.
+    """
+    require_http_requests_allowed()
+    unique_urls = list(dict.fromkeys(url_list))
+    outcomes = await asyncio.gather(
+        *(validate_outbound_url(url) for url in unique_urls), return_exceptions=True
+    )
+
+    allowed_urls = []
+    blocked = []
+    for position, (url, outcome) in enumerate(zip(unique_urls, outcomes), start=1):
+        if isinstance(outcome, SSRFProtectionError):
+            logger.warning("Skipping URL %d of %d: %s", position, len(unique_urls), outcome)
+            blocked.append(outcome)
+        elif isinstance(outcome, BaseException):
+            raise outcome
+        else:
+            allowed_urls.append(url)
+    if blocked and not allowed_urls:
+        raise blocked[0]
+    return allowed_urls
 
 
 async def fetch_page_content(
@@ -88,6 +128,8 @@ async def fetch_page_content(
             retry_delay_factor=default_crawler_config.retry_delay_factor,
             headers=default_crawler_config.headers,
             robots_cache_ttl=default_crawler_config.robots_cache_ttl,
+            proxy_url=default_crawler_config.proxy_url,
+            ca_bundle=default_crawler_config.ca_bundle,
         )
         try:
             logger.info(
@@ -125,11 +167,19 @@ async def fetch_with_tavily(
 
     Returns:
         Dict[str, str]: A dictionary mapping each URL to its raw content as a string.
+            URLs that fail SSRF validation are skipped with a warning.
 
     Raises:
+        SSRFProtectionError: If outbound HTTP requests are disabled, or every URL
+            fails SSRF validation.
         ImportError: If tavily-python is not installed.
         Exception: If the Tavily API request fails.
     """
+    tavily_config = tavily_config or TavilyConfig()
+    url_list = [urls] if isinstance(urls, str) else urls
+
+    url_list = await _filter_outbound_urls(url_list)
+
     try:
         from tavily import AsyncTavilyClient
     except ImportError:
@@ -138,8 +188,6 @@ async def fetch_with_tavily(
         )
         raise
 
-    tavily_config = tavily_config or TavilyConfig()
-    url_list = [urls] if isinstance(urls, str) else urls
     extract_depth = tavily_config.extract_depth if tavily_config else "basic"
     timeout = tavily_config.timeout if tavily_config else 10
 
@@ -153,7 +201,7 @@ async def fetch_with_tavily(
 
     logger.info(f"Sending extract request to Tavily API for {len(url_list)} URL(s)")
     results = await client.extract(
-        urls,
+        url_list,
         format="text",
         extract_depth=extract_depth,
         timeout=timeout,
@@ -189,13 +237,19 @@ async def fetch_with_keenable(
 
     Returns:
         Dict[str, str]: A dictionary mapping each requested URL to its extracted
-            content. URLs that fail to fetch are omitted with a warning.
+            content. URLs that fail SSRF validation or fail to fetch are omitted
+            with a warning.
 
     Raises:
-        Exception: If every requested URL fails to fetch (e.g., invalid API key).
+        SSRFProtectionError: If outbound HTTP requests are disabled, or every URL
+            fails SSRF validation (Keenable is not contacted).
+        Exception: If every URL that passed SSRF validation fails to fetch
+            (e.g., invalid API key).
     """
     keenable_config = keenable_config or KeenableConfig()
     url_list = [urls] if isinstance(urls, str) else urls
+
+    url_list = await _filter_outbound_urls(url_list)
 
     headers = {}
     if keenable_config.api_key:

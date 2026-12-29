@@ -22,9 +22,37 @@ async def report(
     cross-node_set connections, edge provenance, and LLM-suggested questions.
     No storage changes — reads solely via ``get_graph_data()``.
 
+    Use it after ``cognify`` to see what a dataset's graph contains before you
+    query it. The report helps in these ways:
+
+    - Hub nodes rank entities and entity types by combined degree and PageRank,
+      which shows the most connected concepts of the graph. Other content nodes
+      are ranked when the graph has no entities.
+    - Surprising connections list entity-to-entity edges whose endpoints have
+      different node-set membership, so data added under several ``node_set``
+      values shows where those sources link up.
+    - Edge provenance classifies edges by their endpoint types: edges between
+      two entities count as LLM-extracted relationships, and all other edges
+      count as structural edges, such as those that link chunks, documents and
+      types.
+    - Suggested questions are written for ``cognee.search()`` and come from the
+      only LLM call in the report. If that call fails, the report still returns
+      with one generic question.
+
+    ``SearchType.GRAPH_REPORT`` in ``cognee.search()`` builds the report with
+    the same ``GraphReportRetriever``, and the ``cognee report`` CLI command
+    calls this function. An empty graph yields a short report that says to run
+    ``cognify`` first.
+
     Args:
         datasets: Dataset name(s) to analyse. Defaults to ``"main_dataset"``.
-            The first accessible dataset determines which graph is read.
+            The first accessible dataset determines which graph is read. Names
+            resolve only among datasets the user owns in the current tenant, and
+            unmatched names are skipped. A matched dataset without read
+            permission raises ``PermissionDeniedError``. With backend access
+            control on, the graph is read from that dataset's own databases, and
+            the call raises ``CogneeValidationError`` when no dataset matches
+            (including ``None``). With it off, the process-wide graph is read.
         output_path: File path for the generated ``.md`` report. Pass
             ``None`` to skip writing and only return the content string.
         top_n: Number of hub nodes and surprising connections to surface.

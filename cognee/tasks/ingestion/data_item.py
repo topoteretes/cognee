@@ -24,6 +24,9 @@ class DataItem:
     # with the call-level node_set in ingest_data, not merged here — this
     # field only carries the item's own contribution.
     node_set: list[str] | None = None
+    # Item-level importance weight (e.g. an imported memory's ``weight``).
+    # Replaces the call-level importance_weight for this item; None keeps it.
+    importance_weight: float | None = None
     # When True, ``data`` (a str) is stored verbatim as a text document and
     # never interpreted as an http(s) URL, an s3:// path, or a local file
     # path. Set this on any DataItem whose text came from a field the caller

@@ -80,6 +80,15 @@ describe("recallKnowledge — JSON transport", () => {
     });
     expect(sentHeaders(instance).Accept).toBeUndefined();
   });
+
+  it.each([
+    [422, { detail: "Unknown recall scope(s): ['bogus']. Valid values: [...] [UnknownRecallScopeError]" }, "Unknown recall scope(s): ['bogus']"],
+    [409, { error: "An error occurred during recall." }, "An error occurred during recall."],
+  ])("raises the server's message for a %i", async (status, json, message) => {
+    const instance = instanceAnswering({ ...response("application/json", { json }), ok: false, status } as Response);
+
+    await expect(recallKnowledge(instance, { query: "q" })).rejects.toThrow(message);
+  });
 });
 
 describe("recallKnowledge — streamed transport", () => {

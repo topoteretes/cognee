@@ -27,6 +27,13 @@ every graph/vector adapter is covered without adapter-specific code):
   its ``{type}_{field}`` vector collection. Present in the graph but absent
   from the vector index means unreachable by every embedding-based search
   type, silently.
+
+``validate()`` is exported as ``cognee.validate`` and served at
+``GET /api/v1/validate``, which returns the same :class:`ValidationReport` with
+HTTP 503 when the status is ``unhealthy`` and HTTP 200 for the other
+statuses. A health probe or a CI step can therefore detect an unhealthy graph
+from the status code alone, for example after a ``cognify()`` run or a data
+migration.
 """
 
 from collections import defaultdict
@@ -80,29 +87,55 @@ _VECTOR_CHECKED_TYPES: dict[str, tuple] = {
 
 
 class IssueSeverity(str, Enum):
+    """How much an issue affects retrieval.
+
+    - ``ERROR``: issues that affect retrieval now (orphaned edges, missing
+      vector entries). Any error makes the report ``unhealthy``.
+    - ``WARNING``: data that breaks the dedup contract (identity-id
+      mismatches). Warnings alone make the report ``degraded``.
+    """
+
     ERROR = "error"
     WARNING = "warning"
 
 
 class IssueType(str, Enum):
+    """Which of the three checks described in the module docstring found the issue."""
+
     ORPHANED_EDGE = "orphaned_edge"
     IDENTITY_ID_MISMATCH = "identity_id_mismatch"
     MISSING_VECTOR_ENTRY = "missing_vector_entry"
 
 
 class ValidationStatus(str, Enum):
+    """Overall result, set by the most severe issue found.
+
+    - ``HEALTHY``: no issues.
+    - ``DEGRADED``: only ``WARNING`` issues.
+    - ``UNHEALTHY``: at least one ``ERROR`` issue. The HTTP endpoint returns 503.
+    """
+
     HEALTHY = "healthy"
     DEGRADED = "degraded"
     UNHEALTHY = "unhealthy"
 
 
 class ValidationIssue(BaseModel):
+    """One problem found, with a ``detail`` message that names the node or edge ids involved."""
+
     severity: IssueSeverity
     type: IssueType
     detail: str
 
 
 class ValidationReport(BaseModel):
+    """Result of :func:`validate`.
+
+    ``summary`` holds ``graph_nodes``, ``graph_edges`` and ``node_type_distribution``
+    (node count for each ``type`` property, with ``"unknown"`` for nodes without one).
+    ``issues`` lists every issue found, with no cap on the count.
+    """
+
     status: ValidationStatus
     summary: dict[str, Any]
     issues: list[ValidationIssue]
@@ -202,17 +235,37 @@ async def validate(
     """Cross-check the graph and vector stores of a dataset for consistency.
 
     Runs entirely through the standard adapter interfaces, so it works
-    unmodified against every supported graph/vector backend. Read-only: it
-    never writes to any store.
+    unmodified against every supported graph/vector backend. It never writes
+    graph or vector data. With access control on, entering the dataset context
+    may provision that dataset's databases on first use. It reads the whole
+    graph with ``get_graph_data()`` and looks up vector points for each checked
+    collection.
+
+    Every named dataset must exist and be readable by ``user``, which is checked
+    with ``get_authorized_existing_datasets(..., "read", user)``. The first dataset
+    that this check returns is then entered with
+    ``set_database_global_context_variables``. With backend access
+    control on, the check therefore reads that dataset's own graph and vector
+    databases. With it off, the process-wide stores are read, so the report covers
+    every dataset that they hold.
 
     Args:
         dataset: Dataset name(s) to validate. Defaults to ``"main_dataset"``.
             The first accessible dataset determines which graph is read.
+            ``None`` or an empty list skips the dataset lookup and reads the
+            process-wide stores, which works only with backend access control off.
         user: User context for dataset access. Defaults to the default user.
 
     Returns:
         A :class:`ValidationReport` with an overall status, a summary of the
         graph read, and every issue found.
+
+    Raises:
+        DatasetNotFoundError: If a named dataset does not resolve. Names resolve
+            only among datasets ``user`` owns in the current tenant, so a dataset
+            shared with ``user`` is reported as not found.
+        PermissionDeniedError: If ``user`` lacks ``read`` on a resolved dataset.
+            Both are raised before the graph or vector store is read.
     """
     if not user:
         user = await get_default_user()

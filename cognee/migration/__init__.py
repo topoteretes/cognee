@@ -16,7 +16,7 @@ Exporting (``cognee.export``)::
 Restoring / Cognee-to-Cognee migration::
 
     await cognee.export("main_dataset", format="cogx", destination="backup_cogx")
-    await cognee.remember(COGXArchiveSource("backup_cogx"))
+    await cognee.remember(open_archive_source("backup_cogx"))
 """
 
 from cognee.modules.migration import (
@@ -46,10 +46,12 @@ from cognee.modules.migration import (
     LettaSource,
     Mem0Source,
     MemorySource,
+    OMPSource,
     ZepSource,
     build_snapshot,
     datapoint_registry,
     export_dataset,
+    open_archive_source,
     read_archive,
     read_manifest,
     rehydrate_node,
@@ -82,10 +84,12 @@ __all__ = [
     "LettaSource",
     "Mem0Source",
     "MemorySource",
+    "OMPSource",
     "ZepSource",
     "build_snapshot",
     "datapoint_registry",
     "export_dataset",
+    "open_archive_source",
     "read_archive",
     "read_manifest",
     "rehydrate_node",

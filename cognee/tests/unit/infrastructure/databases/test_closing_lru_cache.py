@@ -1257,6 +1257,98 @@ def test_wait_for_pending_close_is_bounded(monkeypatch):
     assert "k" not in cache._closing  # ...but it is dropped, so no repeated waits
 
 
+class _SlowAsyncClose:
+    """Async close() that is still running after one loop iteration, like a
+    real engine dispose."""
+
+    def __init__(self, name):
+        self.name = name
+
+    async def close(self):
+        import asyncio
+
+        await asyncio.sleep(0.05)
+
+
+def _evict_on_a_loop_that_then_closes(cache):
+    """Evict inside a coroutine, then close its loop the way pytest-asyncio
+    0.26 ends a test: no cancellation, so the close task never runs again."""
+    import asyncio
+
+    async def evict():
+        cache.get_or_create("k", lambda: _SlowAsyncClose("old"))
+        assert cache.evict("k") is True
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(evict())
+    loop.run_until_complete(loop.shutdown_asyncgens())
+    loop.close()
+    assert "k" in cache._closing  # the close is registered and will never finish
+
+
+def test_async_creator_does_not_wait_for_a_close_on_a_closed_loop(monkeypatch):
+    """A close abandoned on a closed loop is not waited on: the next async
+    creator proceeds at once instead of after ``PENDING_CLOSE_WAIT_SECONDS``."""
+    import asyncio
+
+    from cognee.infrastructure.databases.utils import closing_lru_cache as cache_module
+
+    monkeypatch.setattr(cache_module, "PENDING_CLOSE_WAIT_SECONDS", 60)
+    cache = ClosingLRUCache(maxsize=8, lease=True)
+    _evict_on_a_loop_that_then_closes(cache)
+
+    async def recreate():
+        return await asyncio.wait_for(
+            cache.aget_or_create("k", lambda: _SlowAsyncClose("new")), timeout=5
+        )
+
+    assert asyncio.run(recreate()).name == "new"
+    assert "k" not in cache._closing
+
+
+def test_sync_creator_does_not_wait_for_a_close_on_a_closed_loop(monkeypatch):
+    """The sync path (no running loop) skips an abandoned close the same way."""
+    import time
+
+    from cognee.infrastructure.databases.utils import closing_lru_cache as cache_module
+
+    monkeypatch.setattr(cache_module, "PENDING_CLOSE_WAIT_SECONDS", 5)
+    cache = ClosingLRUCache(maxsize=8, lease=False)
+    _evict_on_a_loop_that_then_closes(cache)
+
+    started = time.monotonic()
+    assert cache.get_or_create("k", lambda: _SlowAsyncClose("new")).name == "new"
+    assert time.monotonic() - started < 1
+    assert "k" not in cache._closing
+
+
+def test_a_pending_close_may_be_resolved_by_more_than_one_waiter(monkeypatch):
+    """Lookups in different threads can find the same abandoned close and each
+    resolve it. Whichever comes second must proceed, not raise
+    ``InvalidStateError``."""
+    cache = ClosingLRUCache(maxsize=8)
+    pending = cache._register_pending_close("k")
+
+    # A resolver that asks ``done()`` first is overtaken right after asking:
+    # the other waiter resolves the close before this one does.
+    real_done = pending.done
+
+    def unresolved_until_the_other_waiter_resolves():
+        was_done = real_done()
+        if not was_done:
+            pending.set_result(None)
+        return was_done
+
+    monkeypatch.setattr(pending, "done", unresolved_until_the_other_waiter_resolves)
+
+    cache._resolve_pending_close("k", pending)
+    # And a waiter that arrives once the close is resolved.
+    cache._resolve_pending_close("k", pending)
+
+    assert pending.result(timeout=0) is None
+    assert "k" not in cache._closing
+
+
 # -- Exception surfacing: unexpected failures must never be silent -----------
 
 _CACHE_LOGGER = "cognee.infrastructure.databases.utils.closing_lru_cache"

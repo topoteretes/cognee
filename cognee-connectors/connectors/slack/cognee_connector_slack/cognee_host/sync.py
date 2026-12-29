@@ -803,6 +803,7 @@ async def _forget_workspace(credential: IntegrationCredential) -> None:
                 select(Dataset.id, Dataset.owner_id).where(Dataset.name == dataset_name)
             )
         ).all()
+    kept_with_other_data = []
     for dataset_id, owner_id in datasets:
         synced = [
             data.id
@@ -814,12 +815,17 @@ async def _forget_workspace(credential: IntegrationCredential) -> None:
             continue
         owner = await get_user(owner_id)
         for data_id in synced:
-            await datasets_api.delete_data(
+            receipt = await datasets_api.delete_data(
                 dataset_id, data_id, user=owner, delete_dataset_if_empty=True
             )
-    # forget leaves the staging copy, the dlt state and the load packages, which hold
-    # every message's text (G43).
-    await drop_dlt_dataset(dataset_name)
+        if not receipt["dataset_deleted"]:
+            kept_with_other_data.append(dataset_id)
+    # A dataset the connector wrote into that still holds other data is not deleted, so its
+    # staging copy, dlt state and load packages, which hold every message's text (G43), are
+    # dropped here; a deleted one's went with it. Staging is keyed by dataset id, so a
+    # dataset of this name that holds none of the connector's documents keeps its own.
+    for dataset_id in kept_with_other_data:
+        await drop_dlt_dataset(dataset_id)
     await forget_workspace_remembered(team_id)
     await forget_answer_records(team_id, credential.user_id, every_owner=True)
     uninstalled = (credential.provider_metadata or {}).get(UNINSTALLED_AT_KEY)

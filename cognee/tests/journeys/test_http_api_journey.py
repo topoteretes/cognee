@@ -25,6 +25,7 @@ SNAPSHOT_PATH = Path(__file__).parent / "api_routes_snapshot.json"
 
 DATASET = "journey_http"
 DATASET_BG = "journey_http_background"
+DATASET_IMPORT = "journey_http_import"
 DOC_1 = (
     "Title: Harrowgate Lifeboat\n\nThe Harrowgate lifeboat is coxswained by Nkechi Aldermann "
     "and was launched 41 times last year."
@@ -91,6 +92,22 @@ def api(tmp_path):
     _run(_reset(root))
 
 
+@pytest.fixture
+def packed_bundle(tmp_path) -> Path:
+    """A COGX 1.0 bundle of ``DOC_BG`` from another store, packed as ``cognee.push()`` sends it."""
+    return _run(_pack_bundle(tmp_path))
+
+
+async def _pack_bundle(root: Path) -> Path:
+    import cognee
+    from cognee.modules.migration.archive import pack_archive
+
+    await _reset(root / "exporter")
+    await cognee.remember([DOC_BG], dataset_name=DATASET_BG)
+    exported = await cognee.export(DATASET_BG, format="cogx", destination=root / "bundle")
+    return pack_archive(exported.destination, root / "bundle.tar.gz")
+
+
 class Session:
     """Thin helper: one authenticated user against the TestClient."""
 
@@ -144,6 +161,17 @@ class Session:
         if isinstance(value, dict):
             value = value.get(pipeline)
         return value
+
+    def wait_for(self, dataset_id: str, pipeline: str = "cognify_pipeline") -> str | None:
+        """Poll a background pipeline until it completes or errors; return its last status."""
+        deadline = time.monotonic() + 180
+        final = None
+        while time.monotonic() < deadline:
+            final = self.status(dataset_id, pipeline)
+            if final in ("DATASET_PROCESSING_COMPLETED", "DATASET_PROCESSING_ERRORED"):
+                break
+            time.sleep(1)
+        return final
 
     def search(self, query: str, search_type: str, dataset: str) -> str:
         response = self.post(
@@ -240,13 +268,7 @@ def test_http_api_user_journey(api):
         f"background cognify: {started.status_code} {started.text}"
     )
 
-    deadline = time.monotonic() + 180
-    final = None
-    while time.monotonic() < deadline:
-        final = alice.status(bg_id)
-        if final in ("DATASET_PROCESSING_COMPLETED", "DATASET_PROCESSING_ERRORED"):
-            break
-        time.sleep(1)
+    final = alice.wait_for(bg_id)
     assert final == "DATASET_PROCESSING_COMPLETED", f"background cognify ended as {final}"
     text = alice.search("Who rebuilt the Bellmere Windmill?", "CHUNKS", DATASET_BG)
     assert "grieg" in text, text[:300]
@@ -390,3 +412,24 @@ def test_http_session_entries_pin_a_node_set(api):
     schemas = api.get("/openapi.json").json()["components"]["schemas"]
     assert "node_set" in schemas["QAEntry"]["properties"]
     assert "node_set" in schemas["TraceEntry"]["properties"]
+
+
+@pytest.mark.journey
+def test_a_bundle_imported_in_the_background_lands_its_graph(packed_bundle, api):
+    alice = Session(api, f"alice-{uuid.uuid4().hex[:8]}@cognee-journeys.org").register_and_login()
+    with packed_bundle.open("rb") as archive:
+        started = alice.post(
+            "/api/v1/remember",
+            files={"data": ("bundle.tar.gz", archive, "application/gzip")},
+            data={
+                "content_type": "cogx-archive",
+                "datasetName": DATASET_IMPORT,
+                "run_in_background": "true",
+            },
+        )
+    assert started.status_code in (200, 201, 202), started.text
+
+    imported_id = alice.dataset(DATASET_IMPORT)["id"]
+    final = alice.wait_for(imported_id, "migration_import_pipeline")
+    assert final == "DATASET_PROCESSING_COMPLETED", f"background import ended as {final}"
+    assert "grieg" in alice.search("Who rebuilt the Bellmere Windmill?", "CHUNKS", DATASET_IMPORT)

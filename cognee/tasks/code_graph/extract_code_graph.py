@@ -192,8 +192,8 @@ def iter_fact_data_points(
     manifest's external_metadata by extract_code_repo_graph) tags every
     returned node -- CodeRepository included -- with the same
     belongs_to_set/source_node_set a document gets from classify_documents.
-    An untagged call (node_set=None, the per-file CODE route and the legacy
-    remember(content_type="code") path) produces byte-identical fact_hash
+    An untagged call (node_set=None: the per-file CODE route, or a
+    repository added without a node_set) produces byte-identical fact_hash
     values to before this parameter existed.
     """
     primary_repo = repo_scope or fallback_repo

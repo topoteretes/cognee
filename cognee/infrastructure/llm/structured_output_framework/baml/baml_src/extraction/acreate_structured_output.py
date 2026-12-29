@@ -75,7 +75,7 @@ async def acreate_structured_output(
     # Transform BAML response to proper pydantic reponse model
     if response_model is str:
         # Note: when a response model is set to string in python, result is stored in text property in the BAML response model
-        return str(result.text)  # ty:ignore[invalid-return-type, unresolved-attribute]
+        return str(result.text)  # ty:ignore[invalid-explicit-return, missing-attribute]
     return response_model.model_validate(result.dict())  # ty:ignore[invalid-argument-type, deprecated]
 
 

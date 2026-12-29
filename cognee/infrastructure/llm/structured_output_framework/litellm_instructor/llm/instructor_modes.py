@@ -6,15 +6,14 @@ duplicated across the individual adapter modules.
 
 import instructor
 
-# Values match each adapter's historical default. Azure is absent on purpose:
-# AzureOpenAIAdapter subclasses OpenAIAdapter and inherits the "openai" mode.
+# The shared LiteLLM client expects provider-neutral modes. Azure inherits OpenAI's mode.
 INSTRUCTOR_MODE_TABLE: dict[str, str | instructor.Mode] = {
     "openai": "json_schema_mode",
-    "anthropic": "anthropic_tools",
+    "anthropic": instructor.Mode.TOOLS.value,
     "gemini": "json_mode",
     "bedrock": "json_schema_mode",
     "ollama": "json_schema_mode",
-    "mistral": "mistral_tools",
+    "mistral": instructor.Mode.TOOLS.value,
     "generic": "json_mode",
     "llama_cpp": instructor.Mode.JSON,
 }

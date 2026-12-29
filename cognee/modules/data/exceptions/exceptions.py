@@ -1,20 +1,9 @@
 from fastapi import status
 
 from cognee.exceptions import (
-    CogneeConfigurationError,
     CogneeSystemError,
     CogneeValidationError,
 )
-
-
-class UnstructuredLibraryImportError(CogneeConfigurationError):
-    def __init__(
-        self,
-        message: str = "Import error. Unstructured library is not installed.",
-        name: str = "UnstructuredModuleImportError",
-        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-    ):
-        super().__init__(message, name, status_code)
 
 
 class UnauthorizedDataAccessError(CogneeValidationError):

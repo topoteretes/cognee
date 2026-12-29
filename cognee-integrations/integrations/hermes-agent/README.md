@@ -2,7 +2,6 @@
   <a href="https://www.cognee.ai">
     <img src="https://raw.githubusercontent.com/topoteretes/cognee/main/assets/cognee-logo.svg" alt="Cognee" width="260">
   </a>
-  <p><strong>Cognee memory for Hermes Agent</strong> — persistent, graph-backed memory with session recall, durable remember/forget, and automatic capture for your Hermes agents.</p>
   <p>
     <a href="https://docs.cognee.ai">Docs</a> ·
     <a href="https://discord.gg/NQPKmU5CCg">Discord</a> ·
@@ -16,80 +15,52 @@
 
 # Cognee Memory Plugin for Hermes Agent
 
-Standalone Hermes memory provider backed by Cognee.
+Graph memory for Hermes. Cognee turns your conversations into a knowledge graph
+that links the decisions you make with the reasoning behind them, and recalls the
+relevant part on every prompt. The same memory is shared with Cognee's plugins
+for Claude Code, Codex and OpenClaw.
 
-This replaces the closed in-tree Hermes PR path. Hermes no longer accepts new
-providers under `plugins/memory/`; this integration is shaped as a standalone
-plugin that can be installed into `~/.hermes/plugins/cognee` or distributed as a
-Python package with the `hermes_agent.plugins` entry point.
+Works with Cognee Cloud, or with a local cognee server the setup installs for
+you. Maintained by [Cognee](https://www.cognee.ai).
 
 ## Features
 
-- Stores each completed Hermes turn in Cognee session memory, and the turn's
-  tool calls as traces, under a capture policy that never stores calls touching
-  secret files and redacts secrets from what it stores (see
-  [Capture policy and redaction](#capture-policy-and-redaction)).
-- Queues turns the server never received (it was booting, or down) and replays
-  them once it answers again, so a cold start loses nothing.
-- Recalls memory per prompt: the retrieved graph context, trimmed to what
-  Hermes does not already have, plus the session's distilled guidance (see
-  [Per-prompt memory block](#per-prompt-memory-block)), with a plain-words hit
-  counter on top.
-- Uses `cognee_recall` for explicit search, `cognee_remember` for durable
-  graph memory.
-- Exposes `cognee_forget` for user-directed, per-document deletion ("forget
-  what we said about tennis"): find candidates with previews, then delete only
-  what the user confirms.
-- Recall is auto on the default dataset: the graph recall names no dataset, and
-  the server picks the best-matching one. Routing needs a cognee 1.6.6 server; an
-  older one searches every dataset you can read. Saves still go to the
-  conversation's dataset. A configured dataset other than the default
-  (`COGNEE_PLUGIN_DATASET`, or the setup wizard's dataset) keeps recall pinned to
-  it while no recall mode is set (reason `configured_pin`), as before; the first
-  reply of such a session says once (per machine and dataset) that auto exists.
-  A set recall mode decides either way: `COGNEE_PLUGIN_RECALL_MODE=auto|pinned`,
-  or `recall_mode` in `cognee.json` (the setup wizard asks, offering `pinned` for
-  a non-default dataset). `COGNEE_PLUGIN_DATASET=auto` means the default dataset
-  and says nothing about the recall mode.
-- Exposes `cognee_switch_dataset` to move a conversation to another dataset
-  mid-session, bridging the session it leaves behind, or to set its recall mode.
-  The conversation's own choice wins over the configured mode: `action='pin'`
-  pins recall to the active dataset (no new session; a `switch` to the dataset in
-  use does the same), a `switch` pins recall to its target, and `action='auto'`
-  lets the server pick, a configured pin lifted too, for that conversation.
-  `reset` goes back to the configured dataset and recall mode. `current` reports
-  the mode in effect and, when pinned, why (`dataset_picked` for the
-  conversation's own pin, `configured_pin` for the configured mode or a
-  configured non-default dataset with no mode set). Every result
-  carries a `message` line to relay to the user. A pin without a switch is stored
-  as the mode only, so it stays on the active dataset: after a change of the
-  configured dataset, recall is pinned to the new one.
-- Indexes repositories into a deterministic code graph (`hermes cognee
-  index-repo`) and answers structural code questions exactly via
-  `cognee_code_search`, plus an identifier-gated code recall lane.
-- Recaps recorded sessions with `cognee_recap` and `hermes cognee
-  standup|digest|timeline`: what was worked on and left open, the lessons
-  distilled into memory, or a dated timeline of one topic.
-- Runs `cognee.improve()` at Hermes session end to bridge session memory into
-  the graph, and before Hermes compresses a long conversation, so turns
-  compressed away still reach the graph.
-- `cognee_remember` returns as soon as the server has the text; the graph is
-  built in the background, so a slow LLM never turns a stored fact into a
-  reported timeout.
-- Mirrors explicit Hermes memory writes through `on_memory_write`, and steers
-  the agent to Cognee first: Hermes' built-in memory notes (`MEMORY.md`,
-  `USER.md`) are the fallback for when Cognee has nothing on a question, and
-  when the two disagree the agent goes with Cognee and says so. The rule is in
-  the system prompt and again on each prompt's Cognee memory block
-  (`COGNEE_MEMORY_STEER=false` turns both off). While Cognee is unavailable the
-  plugin adds nothing, so the agent simply uses Hermes' memory.
-- Works with Cognee Cloud or another cognee server out of the box, or with a
-  local cognee server run from a private cognee runtime the setup installs.
-- Closes every session out of process, the way the other cognee plugins do: a
-  detached worker bridges the session into the graph and only then unregisters
-  from the server. Exiting Hermes never waits on a graph build, and the promotion
-  is never cut short by the server retiring. The same worker covers an uncleanly
-  died Hermes, so no session is lost and no server lingers either way.
+- **Automatic capture.** Each finished turn and its tool calls go to Cognee.
+  Secrets are redacted, and calls that touch secret files are never stored (see
+  [Capture policy and redaction](#capture-policy-and-redaction)). Turns the server
+  missed while it was starting or down are queued and sent once it answers.
+- **Recall on every prompt.** The graph context that matches the prompt, minus
+  what Hermes already has, is added to it (see
+  [Per-prompt memory block](#per-prompt-memory-block)).
+- **Sessions become long-term memory.** At session end, and before Hermes
+  compresses a long conversation, the session is built into the graph in the
+  background. Exiting Hermes never waits for it.
+- **Memory tools for the agent** (table below): search, store and forget on
+  request. Forget shows what it found and deletes only what you confirm.
+- **Recall across datasets.** The server picks the best-matching dataset for each
+  recall, or recall stays pinned to one (see
+  [Recall mode and dataset switching](#recall-mode-and-dataset-switching)).
+- **Code graph.** Index a repository and get exact answers to structural
+  questions, with no LLM calls (see
+  [Code graph](#code-graph-index-a-repository)).
+- **Recaps.** What was worked on and left open, the lessons learned, or a dated
+  timeline of one topic: `cognee_recap` and `hermes cognee
+  standup|digest|timeline`.
+- **Cognee first.** The agent checks Cognee before Hermes' own `MEMORY.md` and
+  `USER.md`, and goes with Cognee, saying so, when the two disagree. The rule is
+  in the system prompt and on each prompt's memory block
+  (`COGNEE_MEMORY_STEER=false` turns it off). Explicit Hermes memory writes are
+  copied to Cognee. While Cognee is unavailable, the agent uses Hermes' memory as
+  usual.
+
+| Tool | What it does |
+| --- | --- |
+| `cognee_recall` | Searches memory on request. |
+| `cognee_remember` | Stores a fact in the graph. It returns once the server has the text; the graph is built in the background. |
+| `cognee_forget` | Finds the documents that match a request ("forget what we said about tennis"), shows previews, and deletes only what you confirm. |
+| `cognee_switch_dataset` | Moves the conversation to another dataset, or sets its recall mode. |
+| `cognee_code_search` | Answers structural questions about an indexed repository. |
+| `cognee_recap` | Recaps recorded sessions. |
 
 ## Quick start
 
@@ -181,7 +152,7 @@ the tenant, authenticated with your API key via `X-Api-Key`.
 Type **local** at the mode prompt and paste your LLM API key when asked, or leave
 it blank to run without one (below). If the
 cognee runtime is not installed yet, the wizard offers to install it:
-`cognee==1.6.6` and its dependencies, about 1 GB from PyPI, into
+`cognee==1.6.13` and its dependencies, about 1 GB from PyPI, into
 `~/.cognee-plugin/hermes/runtime/venv`. With uv on your PATH that takes under a
 minute; without it, pip takes a few. Choosing local also clears a Cognee Cloud
 URL and key saved by an earlier remote setup.
@@ -248,8 +219,10 @@ A server that reports no version is used.
 
 **Without an LLM key**, cognee builds memory with local models: the GLiNER
 extractor for the graph and a local fastembed embedder
-(`perplexity-ai/pplx-embed-v1-0.6b`, about 0.7 GB; `BAAI/bge-small-en-v1.5` in
-earlier cognee releases). The
+(`perplexity-ai/pplx-embed-v1-0.6b`, about 0.7 GB; `BAAI/bge-small-en-v1.5`, 67 MB,
+before cognee 1.6.11). A keyless store built with bge-small is re-embedded with
+the new model once, when the upgraded server first starts, which takes longer on
+a large store. The
 first graph build installs CPU PyTorch and `gliner2` into the runtime (about
 800 MB more) and downloads the GLiNER model (about 750 MB); later builds take
 seconds. Recall then returns the stored text that matches rather than a
@@ -500,17 +473,17 @@ LLM_API_KEY=sk-...
 ```
 
 Embedded mode, and the `sdk` transport (`COGNEE_TRANSPORT=sdk`), run cognee inside
-the Hermes process, so they need `cognee==1.6.6` in Hermes's own Python environment.
+the Hermes process, so they need `cognee==1.6.13` in Hermes's own Python environment.
 The plugin cannot declare it (its dependencies conflict with Hermes's, which is
 why local mode uses a private runtime), and the private runtime does not help here.
 You can install it into Hermes's venv yourself
-(`uv pip install --python <hermes venv python> cognee==1.6.6`), but this is
+(`uv pip install --python <hermes venv python> cognee==1.6.13`), but this is
 fragile: Hermes rebuilds its environment from its own lock whenever it updates or
 the enabled plugins change, which removes it, and cognee's pins may not resolve
 against your Hermes build at all. Prefer local mode unless you specifically need
 no server. With an older cognee there (such as the 1.6.5 that 1.3.x installed),
 embedded mode is unavailable, and Hermes's warning names the found version and
-the command that upgrades it (`<Hermes's python> -m pip install cognee==1.6.6`);
+the command that upgrades it (`<Hermes's python> -m pip install cognee==1.6.13`);
 `install-runtime` does not help embedded mode. Unset `COGNEE_EMBEDDED` to use
 local mode instead.
 
@@ -519,6 +492,33 @@ local mode instead.
 > server (or another process) is using `~/.cognee` at the same time, that is
 > exactly the contention embedded mode is warned about. For embedded use, point
 > `COGNEE_DATA_ROOT` / `COGNEE_SYSTEM_ROOT` at a private location.
+
+### Recall mode and dataset switching
+
+Recall is auto on the default dataset: the graph recall names no dataset, and the
+server picks the best-matching one. Routing needs a cognee 1.6.6 server; an older
+one searches every dataset you can read. Saves still go to the conversation's
+dataset. A configured dataset other than the default (`COGNEE_PLUGIN_DATASET`, or
+the setup wizard's dataset) keeps recall pinned to it while no recall mode is set
+(reason `configured_pin`), as before; the first reply of such a session says once
+(per machine and dataset) that auto exists. A set recall mode decides either way:
+`COGNEE_PLUGIN_RECALL_MODE=auto|pinned`, or `recall_mode` in `cognee.json` (the
+setup wizard asks, offering `pinned` for a non-default dataset).
+`COGNEE_PLUGIN_DATASET=auto` means the default dataset and says nothing about the
+recall mode.
+
+`cognee_switch_dataset` moves a conversation to another dataset mid-session,
+bridging the session it leaves behind, or sets its recall mode. The conversation's
+own choice wins over the configured mode: `action='pin'` pins recall to the active
+dataset (no new session; a `switch` to the dataset in use does the same), a
+`switch` pins recall to its target, and `action='auto'` lets the server pick, a
+configured pin lifted too, for that conversation. `reset` goes back to the
+configured dataset and recall mode. `current` reports the mode in effect and, when
+pinned, why (`dataset_picked` for the conversation's own pin, `configured_pin` for
+the configured mode or a configured non-default dataset with no mode set). Every
+result carries a `message` line to relay to the user. A pin without a switch is
+stored as the mode only, so it stays on the active dataset: after a change of the
+configured dataset, recall is pinned to the new one.
 
 ### Optional settings
 
@@ -826,6 +826,14 @@ hermes cognee index-repo ~/work/my-service --wait 120 # block until queryable
 Each repository gets its own `codebase-<repo>-<digest>` dataset. Indexing is
 deterministic — no LLM or embedding calls on either side (add semantic search
 over code entities with `--index-vectors`). Requires a cognee server >= 1.5.4.
+From cognee 1.6.13 on, the server, including the local one the plugin starts,
+refuses a local path (HTTP 400) unless it runs with `ACCEPT_LOCAL_FILE_PATH=true`,
+and a URL (HTTP 403) unless it runs with `ALLOW_HTTP_REQUESTS=true`. The plugin
+sets neither, like the other cognee plugins: with them, any client of that server
+can make it read a path on this disk or fetch a URL.
+`COGNEE_ALLOWED_LOCAL_FILE_ROOTS` limits the folders a client can name. To index
+repositories, put the settings you need in `~/.hermes/.env`; they apply to the next
+local server the plugin starts.
 
 Once indexed, two things light up in a Hermes session:
 

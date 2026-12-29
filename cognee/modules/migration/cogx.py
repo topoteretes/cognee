@@ -3,10 +3,27 @@
 COGX is the hub format for memory migration: importers translate external
 providers (Mem0, Zep/Graphiti, Letta, ...) into COGX records, a single loader
 ingests COGX into Cognee, and a single dumper exports Cognee datasets into a
-COGX archive that emitters can translate onward into other formats.
+COGX archive. Every source therefore shares one ingestion path: passing a
+source to ``cognee.remember`` routes its records through the loader. In
+``re-derive`` mode, text records and text digests of facts and of entities
+with descriptions go through ``add + cognify``, except for a COGX 1.0
+bundle, whose memories are cognified directly. In ``preserve`` and
+``hybrid`` modes, entities and facts are stored directly as
+graph nodes and edges without LLM calls. ``hybrid`` also cognifies the text
+records.
+
+``cognee.export(dataset, format="cogx")`` writes a COGX 1.0 bundle whose
+graph extension is written with this module's writer; ``open_archive_source``
+reads it back with ``OMPSource`` (and old 0.x archives with
+``COGXArchiveSource``), which gives backup/restore and Cognee-to-Cognee
+migration. The other export formats (pydantic, JSON, GraphML,
+Cypher) are built from the graph directly, not from COGX.
 
 An archive is a directory containing ``manifest.json`` plus one JSONL file per
 record kind. Records are Pydantic models discriminated by their ``kind`` field.
+``permissions.json``, written only on ``export(include_permissions=True)``,
+holds the dataset's owner and grants with their credentials (password
+hashes), so an archive that contains it must be handled as a secret.
 """
 
 import hashlib
@@ -16,11 +33,29 @@ from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from uuid import NAMESPACE_OID, UUID, uuid5
 
-from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import Self
 
-COGX_VERSION = "0.2"
+# The version an export is written in: an Open Memory Protocol bundle.
+COGX_VERSION = "1.0"
+# The version of the record archive this module reads and writes (a manifest
+# plus one JSONL file per record kind). It is what COGX 0.x exports were and
+# what the graph extension of a 1.0 bundle is made of.
+COGX_RECORD_ARCHIVE_VERSION = "0.2"
+
+
+def external_data_id(external_system: str, external_id: str) -> UUID:
+    """Deterministic data id of an imported record, so re-importing it is idempotent."""
+    return uuid5(NAMESPACE_OID, f"cogx:{external_system}:{external_id}")
 
 
 def parse_timestamp(value: Any) -> datetime | None:
@@ -181,6 +216,31 @@ def verify_checksum(record: BaseModel) -> bool | None:
     return checksum_of(record) == stored
 
 
+# The key under which a graph record names the memories it was derived from.
+DERIVED_FROM_FIELD = "cognee.derived_from"
+
+
+class COGXMemoryRef(BaseModel):
+    """A memory a graph element was derived from, named as OMP names it.
+
+    ``origin`` absent means the export's own origin; ``rev`` absent means the
+    current revision.
+    """
+
+    identifier: str
+    origin: str | None = None
+    rev: str | None = None
+
+
+def _derived_from_field() -> Any:
+    """``derived_from``, read from and written as ``cognee.derived_from``."""
+    return Field(
+        default=None,
+        validation_alias=AliasChoices(DERIVED_FROM_FIELD, "derived_from"),
+        serialization_alias=DERIVED_FROM_FIELD,
+    )
+
+
 class COGXRecordBase(BaseModel):
     external_system: str = "unknown"
     external_id: str
@@ -205,6 +265,9 @@ class COGXRecordBase(BaseModel):
     invalidated_by: str | None = None
     evidence: list[COGXEvidence] = Field(default_factory=list)
     confidence: COGXConfidence | None = None
+    # Graph records of an OMP bundle (COGX 1.0): the memories this element was
+    # derived from. None when the exporter states none.
+    derived_from: list[COGXMemoryRef] | None = _derived_from_field()
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -338,12 +401,16 @@ class COGXRawNode(BaseModel):
     """A graph node persisted verbatim (full fidelity) when no typed mapping exists.
 
     ``properties`` is the raw node property dict, including its ``id`` and
-    ``type``. On import these are rehydrated back into DataPoint instances so
-    facts referencing them stay resolvable.
+    ``type``. On ``preserve``/``hybrid`` import these are rehydrated back into
+    DataPoint instances with their original ids, so facts referencing them stay
+    resolvable. ``re-derive`` imports drop them because they carry no standalone
+    text.
     """
 
     kind: Literal["raw_node"] = "raw_node"
     properties: dict[str, Any] = Field(default_factory=dict)
+    # Not a node property: see COGXRecordBase.derived_from.
+    derived_from: list[COGXMemoryRef] | None = _derived_from_field()
 
 
 COGXRecord = (
@@ -478,7 +545,7 @@ PERMISSIONS_FILE = "permissions.json"
 
 
 class COGXManifest(BaseModel):
-    cogx_version: str = COGX_VERSION
+    cogx_version: str = COGX_RECORD_ARCHIVE_VERSION
     source_system: str = "unknown"
     exported_at: datetime | None = None
     counts: dict[str, int] = Field(default_factory=dict)
@@ -518,6 +585,12 @@ class COGXArchiveWriter:
     The destination is treated as owned by the writer: any record files or
     manifest left by a previous export session are removed at init so a
     re-export never appends duplicates next to a stale manifest.
+
+    :meth:`write` stamps each typed record with its integrity ``checksum``;
+    raw nodes are written without one. Used as a context manager, the writer
+    writes ``manifest.json`` (including counts, notes and coverage) only when
+    the block exits without an exception, so an archive from a failed export
+    has no manifest.
     """
 
     def __init__(self, directory: str | Path, source_system: str = "cognee"):
@@ -546,11 +619,15 @@ class COGXArchiveWriter:
             handle = open(self.directory / file_name, "a", encoding="utf-8")  # noqa: SIM115 - kept in self._handles, closed by __exit__
             self._handles[file_name] = handle
         record.checksum = checksum_of(record)
-        handle.write(record.model_dump_json(exclude_none=True) + "\n")
+        handle.write(record.model_dump_json(exclude_none=True, by_alias=True) + "\n")
         self.counts[record.kind] = self.counts.get(record.kind, 0) + 1
 
     def write_raw_node(self, node: dict[str, Any]) -> None:
-        """Persist a graph node that has no typed COGX mapping (full fidelity)."""
+        """Persist a graph node that has no typed COGX mapping (full fidelity).
+
+        The memories it was derived from travel beside its properties, under
+        ``DERIVED_FROM_FIELD``.
+        """
         handle = self._handles.get(RAW_NODES_FILE)
         if handle is None:
             handle = open(self.directory / RAW_NODES_FILE, "a", encoding="utf-8")  # noqa: SIM115 - kept in self._handles, closed by __exit__
@@ -630,7 +707,9 @@ def read_archive(directory: str | Path) -> Iterator[COGXRecord]:
 
     Raw graph nodes (``nodes.jsonl``) are yielded as :class:`COGXRawNode`
     records after the typed record files, so importers can restore them with
-    full fidelity.
+    full fidelity. Missing record files are skipped. Raises FileNotFoundError
+    when ``directory`` is not a directory. The manifest's COGX version is not
+    checked here; :func:`read_manifest` does that.
     """
     directory = Path(directory)
     if not directory.is_dir():
@@ -650,4 +729,6 @@ def read_archive(directory: str | Path) -> Iterator[COGXRecord]:
             for line in handle:
                 line = line.strip()
                 if line:
-                    yield COGXRawNode(properties=json.loads(line))
+                    properties = json.loads(line)
+                    derived_from = properties.pop(DERIVED_FROM_FIELD, None)
+                    yield COGXRawNode(properties=properties, derived_from=derived_from)

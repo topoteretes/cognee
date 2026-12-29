@@ -132,7 +132,7 @@ Useful optional profiles:
 
 ```shell
 docker compose --profile ui up        # frontend on http://localhost:3000
-docker compose --profile mcp up       # MCP server on http://localhost:8001
+docker compose --profile mcp up       # MCP server on http://localhost:8001 (asks you to sign in; set DEFAULT_USER_PASSWORD in .env first)
 docker compose --profile postgres up  # Postgres/PGVector
 docker compose --profile neo4j up     # Neo4j
 ```

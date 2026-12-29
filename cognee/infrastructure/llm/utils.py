@@ -51,15 +51,28 @@ _chunk_size_warnings_issued: set[tuple[int, int]] = set()
 async def resolve_chunk_size(chunk_size: int | None) -> int:
     """The chunk size a pipeline runs with: the caller's, capped at what can be embedded.
 
-    ``None`` (or 0) means the automatic size from :func:`get_max_chunk_tokens`. An
-    explicit value is kept unless it exceeds the embedding engine's token limit --
-    the model's own input limit, or ``EMBEDDING_MAX_COMPLETION_TOKENS`` when that
-    is lower -- in which case it is lowered to that limit with a warning: text past
-    the limit would be dropped from the embedding, or rejected by the provider.
-    The LLM half-context rule only applies to the automatic size.
+    ``None`` (or 0) means the deployment's default: ``DEFAULT_CHUNK_SIZE`` when it is
+    set, else ``BUILT_IN_DEFAULT_CHUNK_SIZE``, or the automatic size from
+    :func:`get_max_chunk_tokens` where that is smaller (no warning: nobody chose the
+    built-in value). A given value, the caller's or ``DEFAULT_CHUNK_SIZE``, is kept
+    unless it exceeds the embedding engine's token limit -- the model's own input
+    limit, or ``EMBEDDING_MAX_COMPLETION_TOKENS`` when that is lower -- in which case
+    it is lowered to that limit with a warning: text past the limit would be dropped
+    from the embedding, or rejected by the provider. The LLM half-context rule only
+    applies to the built-in default.
     """
+    # Named in the warnings below, so an operator knows which value to change.
+    setting = "chunk_size"
     if not chunk_size:
-        return await get_max_chunk_tokens()
+        from cognee.modules.cognify.config import (
+            BUILT_IN_DEFAULT_CHUNK_SIZE,
+            get_cognify_config,
+        )
+
+        chunk_size = get_cognify_config().default_chunk_size
+        if chunk_size is None:
+            return min(BUILT_IN_DEFAULT_CHUNK_SIZE, await get_max_chunk_tokens())
+        setting = "DEFAULT_CHUNK_SIZE"
     if chunk_size < 0:
         raise ValueError(f"chunk_size must be a positive number of tokens, got {chunk_size}")
 
@@ -79,8 +92,9 @@ async def resolve_chunk_size(chunk_size: int | None) -> int:
     _chunk_size_warnings_issued.add((chunk_size, limit))
     if limit == model_limit:
         logger.warning(
-            "chunk_size=%s exceeds what embedding model %r accepts (%s tokens of text); using %s. "
+            "%s=%s exceeds what embedding model %r accepts (%s tokens of text); using %s. "
             "Text beyond the model's limit would be dropped from the embedding.",
+            setting,
             chunk_size,
             embedding_engine.model,
             model_limit,
@@ -88,8 +102,9 @@ async def resolve_chunk_size(chunk_size: int | None) -> int:
         )
     else:
         logger.warning(
-            "chunk_size=%s exceeds EMBEDDING_MAX_COMPLETION_TOKENS (%s); using %s. Raise "
+            "%s=%s exceeds EMBEDDING_MAX_COMPLETION_TOKENS (%s); using %s. Raise "
             "EMBEDDING_MAX_COMPLETION_TOKENS to allow larger chunks%s.",
+            setting,
             chunk_size,
             limit,
             limit,

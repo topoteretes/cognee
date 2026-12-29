@@ -158,6 +158,50 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
         self.assertEqual(row["runs_silent"], 1)
         self.assertEqual(row["runs_unclassified"], 2)
 
+    def test_run_outcomes_are_split_by_stack_and_show_how_many_installs_are_silent(self):
+        def run(run_id, user, *events, vector="lancedb", relational="sqlite", scope="run"):
+            for event in events:
+                self._insert_event(
+                    f"Pipeline Run {event}",
+                    "1.6.12",
+                    {
+                        "pipeline_run_id": run_id,
+                        "pipeline_event_scope": scope,
+                        "graph": {"provider": "kuzu"},
+                        "vector": {"provider": vector},
+                        "relational": {"provider": relational},
+                    },
+                    user,
+                )
+
+        for number in range(3):
+            run(f"hosted-{number}", "hosted", "Started", "Completed", vector="pgvector",
+                relational="postgres")  # fmt: skip
+        for number in range(4):
+            run(f"stuck-{number}", "a", "Started")
+        run("a-done", "a", "Started", "Completed")
+        run("b-silent", "b", "Started")
+        run("b-failed", "b", "Started", "Errored")
+        run("c-done", "c", "Started", "Completed")
+        # Item-scoped runs cannot be silent, so they stay out of the denominators.
+        run("legacy", "d", "Started", scope=None)
+
+        rows = {row["vector_provider"]: row for row in self._rows("pipeline_runs_by_stack_daily")}
+        self.assertEqual(set(rows), {"pgvector", "lancedb"})
+        self.assertEqual(rows["pgvector"]["runs_started"], 3)
+        self.assertEqual(rows["pgvector"]["runs_silent"], 0)
+        self.assertEqual(rows["pgvector"]["identities_with_silent"], 0)
+        local = rows["lancedb"]
+        self.assertEqual(local["relational_provider"], "sqlite")
+        self.assertEqual(local["runs_started"], 8)
+        self.assertEqual(local["runs_completed"], 2)
+        self.assertEqual(local["runs_errored"], 1)
+        self.assertEqual(local["runs_silent"], 5)
+        self.assertEqual(local["distinct_identities"], 3)
+        self.assertEqual(local["identities_with_silent"], 2)
+        self.assertEqual(local["max_silent_runs_one_identity"], 4)
+        self.assertNotIn("identity", local)
+
     def test_recovery_closes_legacy_runs_without_inventing_a_duration(self):
         self._insert_event(
             "Pipeline Run Started",
@@ -522,6 +566,43 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
         )
         self.assertEqual(rows[("POST /api/v1/recall", "redacted", "redacted")]["events"], 1)
 
+    def test_socket_path_in_a_stored_endpoint_is_dropped_and_the_route_kept(self):
+        for socket_path in (
+            "/run/cognee/api.sock",
+            "/opt/cognee/api.sock",
+            "/private/var/x/api.sock",
+        ):
+            self._insert_event(
+                "API Exception Raised",
+                "1.6.3",
+                {"status_code": 500, "exception_type": "RuntimeError"},
+                endpoint=f"POST {socket_path}:None/api/v1/cognify",
+            )
+
+        rows = self._rows("api_exceptions_daily")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["endpoint"], "POST /api/v1/cognify")
+        self.assertEqual(rows[0]["events"], 3)
+
+        unclean_path = self.out_dir / "unclean.csv"
+        with unclean_path.open("w", newline="") as handle:
+            csv.writer(handle).writerows(
+                [
+                    ["endpoint"],
+                    ["POST /run/cognee/api.sock:None/api/v1/cognify"],
+                    ["POST /opt/cognee/api.sock:None/api/v1/cognify"],
+                    ["POST /private/var/x/api.sock:None/api/v1/cognify"],
+                ]
+            )
+        with self.assertRaisesRegex(SystemExit, "PRIVACY GUARD"):
+            self.extract._guard(unclean_path)
+
+        route_path = self.out_dir / "route.csv"
+        route_path.write_text(
+            "endpoint\nPOST /api/v1/pipelines/{pipeline_id}/run/now\n", encoding="utf-8"
+        )
+        self.extract._guard(route_path)
+
     def test_gliner_install_rows_keep_platform_names_only(self):
         props = {
             "os": "Darwin",
@@ -626,7 +707,16 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
         self.assertEqual(row["endpoint"], "GET /api/v1/datasets/{id}/graph")
 
     def test_path_like_models_are_redacted_and_rejected_by_the_guard(self):
-        for model in ("/Users/alice/models/x.gguf", "C:\\Users\\alice\\x.gguf", "/home/alice/m"):
+        for model in (
+            "/Users/alice/models/x.gguf",
+            "C:\\Users\\alice\\x.gguf",
+            "/home/alice/m",
+            "/run/cognee.sock/api/v1/health",
+            "/var/run/cognee.sock/api/v1/health",
+            "/tmp/cognee.sock/api/v1/health",
+            "/private/var/folders/xx/cognee.sock/api/v1/health",
+            "/private/tmp/cognee.sock/api/v1/health",
+        ):
             with self.subTest(model=model):
                 self.connection.execute("DELETE FROM analytics.main.pipeline_events")
                 self._insert(model=model)

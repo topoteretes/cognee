@@ -274,9 +274,12 @@ def test_bad_endpoints_are_configuration_errors(endpoint):
         transport_for(endpoint)
 
 
-def test_https_endpoints_use_tls_without_connecting():
+@pytest.mark.asyncio
+async def test_https_endpoints_use_tls_without_connecting():
+    # A grpc.aio channel belongs to the running event loop, so build it inside one.
     transport = transport_for("https://worker.example:443")
     assert transport.endpoint_label == "https://worker.example:443"
+    await transport.aclose()
 
 
 @pytest.mark.skipif(

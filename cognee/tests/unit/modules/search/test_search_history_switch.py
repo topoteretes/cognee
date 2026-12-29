@@ -381,6 +381,7 @@ async def test_forget_data_item_reports_history_kept():
     with (
         patch.object(datasets_mod, "datasets", fake_datasets),
         patch.object(forget_mod, "_resolve_dataset_id", AsyncMock(return_value=dataset_id)),
+        patch.object(forget_mod, "_tombstone_memory", AsyncMock(return_value=None)),
         patch(
             "cognee.modules.search.operations.delete_dataset_search_history",
             AsyncMock(),
@@ -393,6 +394,7 @@ async def test_forget_data_item_reports_history_kept():
         "dataset_id": str(dataset_id),
         "search_history_removed": False,
         "status": "success",
+        "tombstoned": False,
     }
     delete_dataset_history.assert_not_awaited()
 

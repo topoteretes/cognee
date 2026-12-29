@@ -605,3 +605,110 @@ async def test_recall_routes_a_node_name_filter_to_a_type_that_applies_it(
         not llm_available and expected_type is SearchType.HYBRID_COMPLETION
     )
     assert calls[0] == (expected_type, node_name, expected_only_context)
+
+
+@pytest.mark.asyncio
+async def test_recall_passes_max_routed_datasets_to_the_graph_search(monkeypatch, api_recall_mod):
+    captured = {}
+
+    async def dummy_set_session_user_context_variable(_user):
+        return None
+
+    async def dummy_authorized_search(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        api_recall_mod,
+        "set_session_user_context_variable",
+        dummy_set_session_user_context_variable,
+    )
+    serve_state = importlib.import_module("cognee.api.v1.serve.state")
+    search_methods = importlib.import_module("cognee.modules.search.methods.search")
+    monkeypatch.setattr(serve_state, "get_remote_client", lambda: None)
+    monkeypatch.setattr(search_methods, "authorized_search", dummy_authorized_search)
+
+    await api_recall_mod.recall(
+        query_text="q",
+        query_type=SearchType.GRAPH_COMPLETION,
+        max_routed_datasets=2,
+        user=_make_user(),
+    )
+
+    assert captured["dataset_ids"] is None
+    assert captured["max_routed_datasets"] == 2
+
+
+def _never_reached_remote(monkeypatch):
+    """A connected remote client that must never be reached: refusals happen first."""
+
+    async def remote_recall(*_args, **_kwargs):
+        raise AssertionError("an invalid call must not reach the remote instance")
+
+    serve_state = importlib.import_module("cognee.api.v1.serve.state")
+    monkeypatch.setattr(
+        serve_state, "get_remote_client", lambda: types.SimpleNamespace(recall=remote_recall)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [0, -1])
+async def test_recall_refuses_a_non_positive_max_routed_datasets(
+    monkeypatch, api_recall_mod, value
+):
+    from cognee.exceptions import CogneeValidationError
+
+    _never_reached_remote(monkeypatch)
+
+    with pytest.raises(CogneeValidationError, match="positive integer"):
+        await api_recall_mod.recall(query_text="q", max_routed_datasets=value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [{"datasets": ["docs"]}, {"dataset_ids": [uuid4()]}])
+async def test_recall_refuses_max_routed_datasets_with_a_dataset_scope(
+    monkeypatch, api_recall_mod, scope
+):
+    from cognee.exceptions import CogneeValidationError
+
+    _never_reached_remote(monkeypatch)
+
+    with pytest.raises(CogneeValidationError, match="no dataset"):
+        await api_recall_mod.recall(query_text="q", max_routed_datasets=1, **scope)
+
+
+@pytest.mark.asyncio
+async def test_recall_remote_client_forwards_max_routed_datasets(monkeypatch, api_recall_mod):
+    captured = {}
+
+    async def remote_recall(query_text, query_type, **kwargs):
+        captured.update(kwargs)
+        return []
+
+    serve_state = importlib.import_module("cognee.api.v1.serve.state")
+    monkeypatch.setattr(
+        serve_state, "get_remote_client", lambda: types.SimpleNamespace(recall=remote_recall)
+    )
+
+    await api_recall_mod.recall(query_text="q", max_routed_datasets=2)
+
+    assert captured["max_routed_datasets"] == 2
+
+
+@pytest.mark.asyncio
+async def test_cloud_client_recall_payload_includes_max_routed_datasets(monkeypatch):
+    from cognee.api.v1.serve.cloud_client import CloudClient
+
+    client = CloudClient("http://example", "key")
+    fake = _FakeRecallSession()
+
+    async def fake_get_session():
+        return fake
+
+    monkeypatch.setattr(client, "_get_session", fake_get_session)
+
+    await client.recall("q", None, max_routed_datasets=2)
+    assert fake.last_json["max_routed_datasets"] == 2
+
+    await client.recall("q", None)
+    assert "max_routed_datasets" not in fake.last_json

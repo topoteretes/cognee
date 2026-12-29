@@ -38,8 +38,19 @@ All cognee functions are async. Without `dataset_name` data goes to
   on PATH).
 - **Code files** (`.py`, `.ts`, `.go`, …) go down the code-graph route: a
   deterministic graph, no LLM calls, searchable only with
-  `SearchType.CODE`. To index a whole repository explicitly, pass
-  `content_type="code"`.
+  `SearchType.CODE`. Options for repositories go in `codegraph_config`:
+  `{"include_documents": False}` indexes the code graph only (no README or
+  docs), `{"treat_as_repository": True}` takes every item
+  as a repository where none is detected (an ssh remote, a forge URL without
+  `.git`, a tree with no build manifest), `{"repo_credentials": token}`
+  clones private URLs, `{"index_vectors": True}` also embeds the code.
+  `remember()` needs no LLM key only with the first two together
+  (`{"treat_as_repository": True, "include_documents": False}`): without the
+  declaration it checks the LLM provider before it knows the data is a
+  repository. Over HTTP, `codegraph_config` is a JSON string form field on
+  `POST /add` and `/remember` and an object in the `POST /cognify` body.
+  After `cognee.serve(url)` the client sends it and refuses a server too old
+  to read it, rather than let the options be dropped.
 - **Databases and dlt sources**: a SQL connection string, a dlt
   `DltResource` / `DltSource`, or a CSV. dlt is a core dependency, so no
   extra is needed (`cognee[dlt]` is an empty compatibility extra). Options: `primary_key` (default `"id"`),
@@ -65,7 +76,7 @@ All cognee functions are async. Without `dataset_name` data goes to
 | `graph_model=MyModel` | Extract into your own DataPoint model instead of the generic `KnowledgeGraph`. See the `cognee-custom-graph-models` skill. |
 | `custom_prompt` | Replaces the entity-extraction prompt (ignored by GLiNER). |
 | `config={"ontology_config": {...}}` | Ground entities in an OWL ontology (below). |
-| `chunk_size`, `chunker` | Max tokens per chunk (default: derived from the embedding and LLM limits) and the chunker class (default `TextChunker`). |
+| `chunk_size`, `chunker` | Max tokens per chunk (default: `DEFAULT_CHUNK_SIZE` when set, else 2048, or less where the embedding and LLM limits are lower) and the chunker class (default `TextChunker`). |
 | `preferred_loaders` | Choose a loader per file type (below). |
 | `self_improvement` | Default `True`: runs `improve()` after the graph is built. Its outcome is on `result.improve` / `result.improve_error`; a failed improve never fails the remember. |
 | `run_in_background=True` | Returns immediately with `status="running"`; `await result` to wait. |
@@ -95,10 +106,10 @@ error. Over HTTP, upload the ontology to `/api/v1/ontologies` and pass its
 ### Loaders
 
 Each file is claimed by the first loader that accepts it. Default order:
-code, text, pypdf, image, audio, video, dlt_csv, csv, unstructured,
+code, text, pypdf, image, audio, video, dlt_csv, csv,
 advanced_pdf, docling. Names: `text_loader`, `code_loader`, `csv_loader`,
 `dlt_csv_loader`, `pypdf_loader`, `image_loader`, `audio_loader`,
-`video_loader`, `unstructured_loader`, `advanced_pdf_loader`,
+`video_loader`, `advanced_pdf_loader`,
 `docling_loader`, `beautiful_soup_loader`.
 
 ```python
@@ -106,8 +117,9 @@ advanced_pdf, docling. Names: `text_loader`, `code_loader`, `csv_loader`,
 await cognee.remember("./script.py", preferred_loaders={"text_loader": {}})
 ```
 
-Office formats (DOCX, PPTX, …) need the `docs` (unstructured) or `docling`
-extra. A preferred loader that is not installed is skipped with only an info
+Office formats (DOCX, PPTX, …) need the `docs` or `docling` extra; both install
+docling. `advanced_pdf_loader` needs the `docling-full` extra and raises without
+it. A preferred loader that is not installed is skipped with only an info
 log, so check the extra is installed when a file comes out wrong.
 
 ### Check the cost first
@@ -156,8 +168,10 @@ or a remote instance.
   only the changed chunks and keeps the document's id. Identical content is
   a no-op.
 - **`content_type` is strict.** Only `None`, `"skills"`, or `"code"`.
-  `"code"` rejects `session_id` and needs repository paths or git URLs;
-  `"skills"` ingests into the target dataset like any other call (default
+  `"code"` is deprecated: it is a spelling of
+  `codegraph_config={"treat_as_repository": True, "include_documents": False}`,
+  emits a `FutureWarning` (the call still runs), rejects `session_id` and
+  needs repository paths or git URLs; `"skills"` ingests into the target dataset like any other call (default
   `main_dataset`); pass `dataset_name` to keep skills in their own dataset.
 - **Session mode needs `CACHING=true`**, and `extractor` cannot be combined
   with `session_id`.

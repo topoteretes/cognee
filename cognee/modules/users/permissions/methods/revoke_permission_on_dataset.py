@@ -1,6 +1,5 @@
 from uuid import UUID
 
-from sqlalchemy import delete
 from sqlalchemy.future import select
 
 from cognee.infrastructure.databases.relational import get_relational_engine
@@ -8,6 +7,7 @@ from cognee.modules.users.exceptions import PermissionNotFoundError
 from cognee.modules.users.permissions import PERMISSION_TYPES
 
 from ...models import ACL, Permission, Principal
+from .delete_grants import delete_grants
 
 
 async def revoke_permission_on_dataset(
@@ -17,6 +17,10 @@ async def revoke_permission_on_dataset(
 ):
     """
     Revoke a specific permission on a dataset from a principal.
+
+    A grant that was removed raises the dataset's ``acl_version`` in the same
+    transaction: the version an OMP export states for the grant list, by which
+    a receiver tells the copies made before the revoke.
 
     Args:
         principal: Principal whose permission is being revoked
@@ -40,11 +44,10 @@ async def revoke_permission_on_dataset(
         if permission is None:
             return  # Permission type doesn't exist yet, nothing to revoke
 
-        await session.execute(
-            delete(ACL).where(
-                ACL.principal_id == principal.id,
-                ACL.dataset_id == dataset_id,
-                ACL.permission_id == permission.id,
-            )
+        await delete_grants(
+            session,
+            ACL.principal_id == principal.id,
+            ACL.dataset_id == dataset_id,
+            ACL.permission_id == permission.id,
         )
         await session.commit()

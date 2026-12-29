@@ -382,7 +382,8 @@ async def get_session_row(
     unique per user in the composite PK). When the query matches
     multiple rows and ``prefer_other_owner`` is True, returns one
     whose owner is NOT the caller (useful for cache-reads via dataset
-    grants). Otherwise returns the first match.
+    grants). Otherwise returns the caller's own row when there is one:
+    writes and deletes only ever reach the caller's own session.
     """
     engine = get_relational_engine()
     async with engine.get_async_session() as session:
@@ -403,11 +404,8 @@ async def get_session_row(
         rows = list(result.scalars().all())
         if not rows:
             return None
-        if prefer_other_owner:
-            non_owner = [r for r in rows if r.user_id != user_id]
-            if non_owner:
-                return non_owner[0]
-        return rows[0]
+        preferred = [r for r in rows if (r.user_id != user_id) == prefer_other_owner]
+        return (preferred or rows)[0]
 
 
 @dataclass(slots=True)

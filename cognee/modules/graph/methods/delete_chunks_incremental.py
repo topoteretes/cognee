@@ -4,6 +4,7 @@ from uuid import UUID
 
 from cognee.infrastructure.databases.provenance import make_chunk_source_ref_key
 from cognee.infrastructure.databases.unified import get_unified_engine
+from cognee.modules.provenance.edge_evidence.cleanup import delete_chunk_evidence
 
 
 def edge_endpoints(source: dict, edge: dict, target: dict) -> tuple:
@@ -22,11 +23,12 @@ async def delete_chunks_incremental(chunk_ids: list[str], dataset_id, data_id):
     loads the whole graph to find orphaned EdgeTypes, so per-chunk calls
     made deletion cost grow with graph size times chunk count.
     """
-    keys = [
-        make_chunk_source_ref_key(UUID(str(dataset_id)), UUID(str(data_id)), UUID(chunk_id))
-        for chunk_id in dict.fromkeys(str(chunk_id) for chunk_id in chunk_ids)
-    ]
-    if not keys:
+    if not chunk_ids:
         return None
+    dataset_id, data_id = UUID(str(dataset_id)), UUID(str(data_id))
+    retired = list(dict.fromkeys(UUID(str(chunk_id)) for chunk_id in chunk_ids))
+    keys = [make_chunk_source_ref_key(dataset_id, data_id, chunk_id) for chunk_id in retired]
+    # Evidence first: if the graph delete then fails, a retry still finds the chunks.
+    await delete_chunk_evidence(dataset_id, data_id, retired)
     unified = await get_unified_engine()
     return await unified.delete_by_source_refs(keys)

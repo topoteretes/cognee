@@ -348,7 +348,10 @@ async def test_pipeline_tasks_preserve_reader_object_and_skip_subjects_without_a
     entity = {"id": "acme", "name": "Acme", "type": "Entity"}
     graph = SimpleNamespace(
         get_filtered_graph_data=AsyncMock(
-            side_effect=lambda filters: ([("acme", entity)] if "id" in filters[0] else [], [])
+            side_effect=lambda filters, **kwargs: (
+                [("acme", entity)] if "id" in filters[0] else [],
+                [],
+            )
         ),
         get_neighborhood=AsyncMock(return_value=([("acme", entity)], [])),
     )

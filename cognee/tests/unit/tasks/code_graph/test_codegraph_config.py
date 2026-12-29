@@ -2,12 +2,17 @@
 task lists."""
 
 import importlib
+import warnings
 
 import pytest
 
 from cognee.tasks.code_graph.code_files import get_code_file_tasks
 from cognee.tasks.code_graph.code_repo import get_code_repo_tasks
-from cognee.tasks.code_graph.config import DEFAULT_CODE_GRAPH_BATCH_SIZE, validate_codegraph_config
+from cognee.tasks.code_graph.config import (
+    DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    apply_branch_argument,
+    validate_codegraph_config,
+)
 
 
 def test_none_is_an_empty_config():
@@ -42,6 +47,55 @@ def test_a_batch_size_that_is_not_an_int_is_rejected(value):
 def test_a_batch_size_below_one_is_rejected(value):
     with pytest.raises(ValueError, match=r"codegraph_config\['batch_size'\] must be >= 1"):
         validate_codegraph_config({"batch_size": value})
+
+
+@pytest.mark.parametrize(
+    "key", ["index_vectors", "include_documents", "treat_as_repository", "extract_first_lessons"]
+)
+def test_a_flag_that_is_not_a_bool_is_rejected(key):
+    # "false" is truthy: accepting a string would invert the flag.
+    with pytest.raises(TypeError, match=rf"codegraph_config\['{key}'\] must be a bool"):
+        validate_codegraph_config({key: "false"})
+    assert validate_codegraph_config({key: False}) == {key: False}
+
+
+def test_a_valid_branch_is_kept():
+    assert validate_codegraph_config({"branch": "feature/ui"}) == {"branch": "feature/ui"}
+
+
+@pytest.mark.parametrize("value", ["-x", "", " ", 7])
+def test_an_unusable_branch_is_rejected(value):
+    with pytest.raises(ValueError, match="Invalid branch name"):
+        validate_codegraph_config({"branch": value})
+
+
+def test_the_branch_argument_warns_and_becomes_the_key():
+    with pytest.warns(FutureWarning, match="codegraph_config"):
+        config = apply_branch_argument({"include_documents": False}, "dev")
+    assert config == {"include_documents": False, "branch": "dev"}
+
+
+def test_without_the_branch_argument_the_config_passes_untouched():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert apply_branch_argument({"branch": "dev"}, None) == {"branch": "dev"}
+        assert apply_branch_argument(None, None) is None
+
+
+def test_the_branch_argument_and_key_together_are_rejected():
+    with pytest.warns(FutureWarning), pytest.raises(ValueError, match="Pass the branch once"):
+        apply_branch_argument({"branch": "main"}, "dev")
+    with pytest.warns(FutureWarning), pytest.raises(ValueError, match="Invalid branch name"):
+        apply_branch_argument(None, "-x")
+
+
+@pytest.mark.parametrize("get_tasks", [get_code_file_tasks, get_code_repo_tasks])
+def test_routes_build_the_graph_only_unless_index_vectors(get_tasks):
+    (task,) = get_tasks()
+    assert task.default_params["kwargs"]["index_vectors"] is False
+    (task,) = get_tasks(index_vectors=True)
+    assert task.default_params["kwargs"]["index_vectors"] is True
+    assert task.needs_llm is False
 
 
 @pytest.mark.parametrize("get_tasks", [get_code_file_tasks, get_code_repo_tasks])
@@ -81,17 +135,82 @@ async def test_cognify_rejects_a_bad_batch_size_before_touching_anything(monkeyp
         await cognify_module.cognify(codegraph_config={"batch_size": 0})
 
 
-def test_only_a_non_default_batch_size_requests_options():
+def test_only_what_cognify_would_do_differently_requests_options():
     from cognee.tasks.code_graph.config import requests_codegraph_options
 
     assert requests_codegraph_options(None) is False
     assert requests_codegraph_options({}) is False
     assert requests_codegraph_options({"batch_size": DEFAULT_CODE_GRAPH_BATCH_SIZE}) is False
     assert requests_codegraph_options({"batch_size": 1}) is True
+    assert requests_codegraph_options({"index_vectors": False}) is False
+    assert requests_codegraph_options({"index_vectors": True}) is True
+    assert requests_codegraph_options({"extract_first_lessons": False}) is False
+    assert requests_codegraph_options({"extract_first_lessons": True}) is True
+    # add() reads these; a cognify handed the same dict does nothing with them.
+    assert (
+        requests_codegraph_options(
+            {"include_documents": False, "treat_as_repository": True, "repo_credentials": "t"}
+        )
+        is False
+    )
+
+
+def test_each_call_is_handed_only_what_it_would_do_differently():
+    from cognee.tasks.code_graph.config import add_codegraph_options, cognify_codegraph_options
+
+    everything = {
+        "include_documents": False,
+        "treat_as_repository": True,
+        "repo_credentials": "tok",
+        "branch": "dev",
+        "index_vectors": True,
+        "extract_first_lessons": True,
+        "batch_size": 5,
+    }
+    assert add_codegraph_options(everything) == {
+        "include_documents": False,
+        "treat_as_repository": True,
+        "repo_credentials": "tok",
+        "branch": "dev",
+    }
+    # A cognify clones nothing, so the token and branch are not its to carry.
+    assert cognify_codegraph_options(everything) == {
+        "index_vectors": True,
+        "extract_first_lessons": True,
+        "batch_size": 5,
+    }
+
+    defaults = {
+        "include_documents": True,
+        "treat_as_repository": False,
+        "index_vectors": False,
+        "extract_first_lessons": False,
+        "batch_size": DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    }
+    assert add_codegraph_options(defaults) == {}
+    assert cognify_codegraph_options(defaults) == {}
+    assert add_codegraph_options(None) == {} and cognify_codegraph_options(None) == {}
+
+
+def test_a_config_is_echoed_without_its_token():
+    import json
+
+    from cognee.tasks.code_graph.config import redact_codegraph_config
+
+    config = {"repo_credentials": "s3cret", "include_documents": False}
+    redacted = {"repo_credentials": "[redacted]", "include_documents": False}
+
+    assert redact_codegraph_config(config) == redacted
+    assert config["repo_credentials"] == "s3cret"  # the caller's dict is not changed
+    assert json.loads(redact_codegraph_config(json.dumps(config))) == redacted
+    assert redact_codegraph_config({"index_vectors": True}) == {"index_vectors": True}
+    # Not a JSON object: the token could be anywhere in it.
+    assert redact_codegraph_config('{"repo_credentials": "s3cret"') == "[redacted]"
+    assert redact_codegraph_config('"s3cret"') == "[redacted]"
 
 
 @pytest.mark.asyncio
-async def test_a_remote_instance_rejects_only_a_non_default_batch_size(monkeypatch):
+async def test_a_remote_instance_is_sent_only_what_cognify_would_do_differently(monkeypatch):
     from unittest.mock import AsyncMock, MagicMock
 
     serve_state = importlib.import_module("cognee.api.v1.serve.state")
@@ -100,10 +219,16 @@ async def test_a_remote_instance_rejects_only_a_non_default_batch_size(monkeypat
     client.cognify = AsyncMock(return_value={"remote": True})
     monkeypatch.setattr(serve_state, "get_remote_client", lambda: client)
 
-    # Restating the default asks for nothing the remote would not do anyway.
+    # Restating the default asks for nothing the remote would not do anyway, so
+    # nothing is sent and a server that predates the field is not refused.
     result = await cognify_module.cognify(codegraph_config={"batch_size": 2000})
     assert result == {"remote": True}
+    assert client.cognify.await_args.kwargs["codegraph_config"] is None
 
-    with pytest.raises(ValueError, match="codegraph_config is not supported"):
-        await cognify_module.cognify(codegraph_config={"batch_size": 1})
-    client.cognify.assert_awaited_once()
+    for options in ({"batch_size": 1}, {"index_vectors": True}, {"extract_first_lessons": True}):
+        await cognify_module.cognify(codegraph_config=options)
+        assert client.cognify.await_args.kwargs["codegraph_config"] == options
+
+    # A clone token is add()'s: a cognify never sends it.
+    await cognify_module.cognify(codegraph_config={"index_vectors": True, "repo_credentials": "t"})
+    assert client.cognify.await_args.kwargs["codegraph_config"] == {"index_vectors": True}

@@ -14,10 +14,15 @@ MCP host, no LLM_API_KEY): the mock is injected by patching
 * when no host session is available, the adapter raises
   ``MCPSamplingUnavailableError`` instead of silently doing nothing.
 
-The capability-gating tests additionally exercise the automatic per-request
-resolution against the real MCP SDK, and skip when ``mcp`` is not installed.
+The per-request resolution reads FastMCP's request context. Those tests install
+a stand-in ``fastmcp.server.dependencies``, so they run without ``fastmcp``; the
+ones that check the granted capability against real MCP SDK types skip when
+``mcp`` is not installed.
 """
 
+import importlib.util
+import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -227,14 +232,49 @@ def test_factory_builds_mcp_sampling_adapter_without_api_key():
     assert client.max_completion_tokens == 256
 
 
-def _request_ctx_token(session):
-    """Bind ``session`` on the MCP SDK's per-request context; returns a reset token."""
-    from mcp.server.lowlevel.server import request_ctx
-    from mcp.shared.context import RequestContext
+def _bind_request_session(monkeypatch, session, *, fastmcp_installed=True, get_context=True):
+    """Make FastMCP's per-request context hold ``session`` (``None``: no active request).
 
-    return request_ctx.set(
-        RequestContext(request_id="test", meta=None, session=session, lifespan_context=None)
-    )
+    A stand-in ``fastmcp.server.dependencies`` is installed, so this works with
+    or without the real ``fastmcp``.
+    """
+    real_find_spec = importlib.util.find_spec
+
+    def find_spec(name, *args, **kwargs):
+        if name == "fastmcp":
+            return object() if fastmcp_installed else None
+        return real_find_spec(name, *args, **kwargs)
+
+    def get_context_():
+        if session is None:
+            raise RuntimeError("No active context found.")
+        return SimpleNamespace(session=session)
+
+    dependencies = types.ModuleType("fastmcp.server.dependencies")
+    if get_context:
+        dependencies.get_context = get_context_
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    for name in ("fastmcp", "fastmcp.server"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "fastmcp.server.dependencies", dependencies)
+
+
+def test_no_session_without_fastmcp_or_outside_a_request(monkeypatch):
+    # cognee is then not serving an MCP client.
+    _bind_request_session(monkeypatch, SimpleNamespace(), fastmcp_installed=False)
+    assert get_sampling_session() is None
+
+    _bind_request_session(monkeypatch, None)
+    assert get_sampling_session() is None
+
+
+def test_a_fastmcp_without_get_context_raises_instead_of_meaning_no_session(monkeypatch):
+    # The MCP SDK 2.x removed the request context core read, and swallowing that
+    # ImportError turned mcp-sampling off without a word. An API change must show.
+    _bind_request_session(monkeypatch, SimpleNamespace(), get_context=False)
+
+    with pytest.raises(ImportError):
+        get_sampling_session()
 
 
 class _CapabilitySession:
@@ -261,70 +301,52 @@ class _CapabilitySession:
         )
 
 
-def test_auto_session_requires_granted_sampling_capability():
+def test_auto_session_requires_granted_sampling_capability(monkeypatch):
     # A per-request session whose client did NOT grant sampling is treated as
     # unavailable, so the adapter can raise a clear error rather than let the SDK
     # emit a raw protocol error.
     pytest.importorskip("mcp")
-    from mcp.server.lowlevel.server import request_ctx
 
-    token = _request_ctx_token(_CapabilitySession(granted=False))
-    try:
-        assert get_sampling_session() is None
-    finally:
-        request_ctx.reset(token)
+    _bind_request_session(monkeypatch, _CapabilitySession(granted=False))
+    assert get_sampling_session() is None
 
 
-def test_session_without_capability_method_is_used():
+def test_session_without_capability_method_is_used(monkeypatch):
     # A stand-in session that lacks check_client_capability is assumed usable.
-    pytest.importorskip("mcp")
-    from mcp.server.lowlevel.server import request_ctx
-
     session = SimpleNamespace()  # no check_client_capability
-    token = _request_ctx_token(session)
-    try:
-        assert get_sampling_session() is session
-    finally:
-        request_ctx.reset(token)
+    _bind_request_session(monkeypatch, session)
+    assert get_sampling_session() is session
 
 
 @pytest.mark.asyncio
-async def test_ungranted_capability_raises_clear_error():
+async def test_ungranted_capability_raises_clear_error(monkeypatch):
     pytest.importorskip("mcp")
-    from mcp.server.lowlevel.server import request_ctx
 
     session = _CapabilitySession(granted=False)
-    token = _request_ctx_token(session)
-    try:
-        adapter = MCPSamplingAdapter(model="host-default", max_completion_tokens=64)
-        with pytest.raises(MCPSamplingUnavailableError):
-            await adapter.acreate_structured_output(
-                text_input="x", system_prompt="Extract.", response_model=_Person
-            )
-    finally:
-        request_ctx.reset(token)
+    _bind_request_session(monkeypatch, session)
+    adapter = MCPSamplingAdapter(model="host-default", max_completion_tokens=64)
+    with pytest.raises(MCPSamplingUnavailableError):
+        await adapter.acreate_structured_output(
+            text_input="x", system_prompt="Extract.", response_model=_Person
+        )
 
     # The clear error must fire before any sampling/createMessage is issued.
     assert session.create_message_calls == 0
 
 
 @pytest.mark.asyncio
-async def test_auto_session_used_when_sampling_granted():
+async def test_auto_session_used_when_sampling_granted(monkeypatch):
     # Full automatic path against real SDK types: granted capability + a real
     # CreateMessageResult parsed into the response model.
     pytest.importorskip("mcp")
-    from mcp.server.lowlevel.server import request_ctx
     from mcp.types import SamplingMessage
 
     session = _CapabilitySession(granted=True)
-    token = _request_ctx_token(session)
-    try:
-        adapter = MCPSamplingAdapter(model="host-default", max_completion_tokens=128)
-        result = await adapter.acreate_structured_output(
-            text_input="Ada Lovelace, 36", system_prompt="Extract.", response_model=_Person
-        )
-    finally:
-        request_ctx.reset(token)
+    _bind_request_session(monkeypatch, session)
+    adapter = MCPSamplingAdapter(model="host-default", max_completion_tokens=128)
+    result = await adapter.acreate_structured_output(
+        text_input="Ada Lovelace, 36", system_prompt="Extract.", response_model=_Person
+    )
 
     assert result.name == "Ada" and result.age == 36
     # Messages must be typed SamplingMessage objects: the real SDK validates them

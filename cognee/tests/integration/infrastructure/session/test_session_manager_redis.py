@@ -434,7 +434,7 @@ async def test_generate_completion_with_session_saves_qa(session_manager):
 
 @pytest.mark.asyncio
 async def test_generate_completion_with_session_feedback_only_records_qa(session_manager):
-    """When feedback only is detected: acknowledgement returned and recorded."""
+    """Feedback classification never replaces the retrieved answer."""
     qa_id = await session_manager.add_qa(
         user_id="u1",
         question="What is X?",
@@ -474,16 +474,16 @@ async def test_generate_completion_with_session_feedback_only_records_qa(session
             system_prompt_path="sys.txt",
         )
 
-    assert result == "Thanks for your feedback!"
+    assert result == "Generated answer"
     entries = await session_manager.get_session(user_id="u1", session_id="s1")
     assert len(entries) == 2
     assert entries[0].qa_id == qa_id
     assert entries[0].question == "What is X?"
     assert entries[-1].question == "thanks, that was helpful!"
-    assert entries[-1].answer == "Thanks for your feedback!"
+    assert entries[-1].answer == "Generated answer"
     assert entries[-1].feedback_text is None
     assert entries[-1].feedback_score is None
-    mock_generate.assert_not_called()
+    mock_generate.assert_awaited_once()
 
 
 @pytest.mark.asyncio

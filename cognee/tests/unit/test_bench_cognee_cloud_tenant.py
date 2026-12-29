@@ -33,6 +33,11 @@ T1 = "aaaaaaaa-0000-0000-0000-000000000001"
 T2 = "bbbbbbbb-0000-0000-0000-000000000002"
 
 
+def service_url(tenant_id: str) -> str:
+    """Where the fake controller says a tenant is served: not under its own address."""
+    return f"https://tenant-{tenant_id}.served.example"
+
+
 class FakeController:
     """Enough of the tenant-controller API for _create_cloud_tenant.
 
@@ -51,6 +56,7 @@ class FakeController:
         self.always_503 = False
         self.reject_400 = False
         self.rollback_on_poll: int | None = None
+        self.report_service_url = True
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -83,7 +89,15 @@ class FakeController:
 
     async def list_mine(self, request: web.Request):
         return web.json_response(
-            [{"id": tid, "name": name, "status": st} for name, (tid, st) in self.tenants.items()]
+            [
+                {
+                    "id": tid,
+                    "name": name,
+                    "status": st,
+                    "serviceUrl": service_url(tid) if self.report_service_url else None,
+                }
+                for name, (tid, st) in self.tenants.items()
+            ]
         )
 
     async def status(self, request: web.Request):
@@ -148,6 +162,35 @@ async def test_controller_rollback_and_retry_is_followed_not_leaked(controller):
     ctrl.rollback_on_poll = 2
     tid, _, _ = await bench._create_cloud_tenant(url, "k", "bench-x-4", ready_timeout_s=10)
     assert tid == T2
+
+
+@pytest.mark.asyncio
+async def test_the_service_url_is_the_one_the_controller_reports(controller):
+    """The tenant is served where the controller says, which its own address does not tell."""
+    _, url = controller
+    tid, reported, _ = await bench._create_cloud_tenant(url, "k", "bench-x-6", ready_timeout_s=5)
+    assert tid == T1
+    assert reported == service_url(T1)
+
+
+@pytest.mark.asyncio
+async def test_the_service_url_is_that_of_the_tenant_followed(controller):
+    """After a rollback the tenant to use is the re-created one, and so is its URL."""
+    ctrl, url = controller
+    ctrl.tenants["bench-x-7"] = (T1, "provisioning")
+    ctrl.rollback_on_poll = 2
+    tid, reported, _ = await bench._create_cloud_tenant(url, "k", "bench-x-7", ready_timeout_s=10)
+    assert (tid, reported) == (T2, service_url(T2))
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_without_a_service_url_is_reported_for_cleanup(controller):
+    """No URL to reach it at is a failure, and the tenant must still be torn down."""
+    ctrl, url = controller
+    ctrl.report_service_url = False
+    with pytest.raises(bench.TenantCreateFailed) as exc:
+        await bench._create_cloud_tenant(url, "k", "bench-x-8", ready_timeout_s=5)
+    assert exc.value.tenant_id == T1, f"no tenant_id on {exc.value!r} -> leak"
 
 
 @pytest.mark.asyncio

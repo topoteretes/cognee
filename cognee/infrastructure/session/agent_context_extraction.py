@@ -327,7 +327,7 @@ async def extract_batch_agent_context(
     The prompt is shown the session's existing agent lessons so the model only proposes
     genuinely new ones, and the output is capped at ``MAX_BATCH_LESSONS`` — together these bound
     store growth across repeated improve() runs. Exact-content dedup in the applier is the final
-    backstop. Fail-open -> [].
+    backstop. A failure is logged and raised: the callers own the fail-open policy.
     """
     try:
         traces = await session_manager.get_agent_trace_session(

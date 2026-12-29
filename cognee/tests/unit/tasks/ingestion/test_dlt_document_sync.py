@@ -132,7 +132,7 @@ async def sync(tmp_path, monkeypatch):
         source = resource(rows, key=key)
         setattr(source, DOCUMENT_SOURCE_ATTR, "notes")
         staged = await ingest.ingest_dlt_source(
-            source, "brain", primary_key=key, write_disposition=None
+            source, "brain", DATASET, primary_key=key, write_disposition=None
         )
         row_ids = await resolve._stable_row_ids(staged, USER, DATASET)
         items = [
@@ -488,14 +488,16 @@ async def test_documents_keep_the_ids_their_primary_key_gave_them(sync):
 
 @pytest.mark.asyncio
 async def test_datasets_sharing_a_name_keep_their_own_committed_loads(sync):
-    """Staging is keyed by dataset name; one dataset's commit must not cover another's."""
+    """Staging is keyed by dataset id; one dataset's load or commit must not cover another's."""
     await sync([_row("a")], dataset_id=DATASET)
-    await sync([_row("a")], dataset_id=OTHER_DATASET)
+    own = await sync([_row("a")], dataset_id=OTHER_DATASET)
     await sync([_row("a", "v2")], dataset_id=DATASET)
 
-    behind = await sync([], dataset_id=OTHER_DATASET)
+    untouched = await sync([], dataset_id=OTHER_DATASET)
 
-    assert behind.ids == ["a"]
+    assert own.ids == ["a"]
+    assert untouched.ids == []
+    assert untouched.forgotten == set()
 
 
 @pytest.mark.asyncio

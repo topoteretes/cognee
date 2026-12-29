@@ -5,17 +5,12 @@ writer that removes or rewrites rows. A failed run's rollback keeps the
 documents the run completed (``cognee/modules/cognify/rollback.py``), and
 ``keep_completed_items_evidence`` keeps their evidence readable with them, inside
 the rollback's own transaction.
-Rows become garbage in two situations:
 
-- the document is deleted (``forget()``, ``datasets.delete_data``,
-  ``delete_dataset``) — swept from the relational data-entity delete;
-- the document's memory is dropped (``forget(memory_only=True)``) — the edges
-  the rows point at are gone, and the next cognify recaptures evidence under
-  its own pipeline run.
-
-Lookups already exclude rows whose ``Data`` row no longer exists (inner join),
-so the sweep is hygiene against unbounded growth, not correctness. The sweep
-never raises: deletion must not fail because of a sidecar.
+The deletes raise. Conflict review cites the chunks the rows name and refuses one
+the graph no longer holds, so a row left behind for a kept ``Data`` row (a memory-only
+forget, an incremental edit, a dlt re-emission) would fail every later review.
+Lookups inner-join ``Data``, so only a caller that has already deleted the ``Data``
+row may treat a failed sweep as harmless.
 """
 
 from datetime import datetime, timezone
@@ -25,11 +20,9 @@ from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognee.infrastructure.databases.relational import get_relational_engine
-from cognee.shared.logging_utils import get_logger
+from cognee.modules.data.methods.get_existing_data_ids import id_batches
 
 from .models import ProvenanceEdgeEvidence
-
-logger = get_logger("provenance.cleanup")
 
 
 def evidence_delete_statement(dataset_id: UUID, data_id: UUID | None = None):
@@ -43,21 +36,28 @@ def evidence_delete_statement(dataset_id: UUID, data_id: UUID | None = None):
 
 async def delete_edge_evidence(dataset_id: UUID, data_id: UUID | None = None) -> int:
     """Remove the evidence rows of a dataset, or of one document in it."""
-    try:
-        engine = get_relational_engine()
-        async with engine.get_async_session() as session:
-            result = await session.execute(evidence_delete_statement(dataset_id, data_id))
-            await session.commit()
-            return result.rowcount or 0
-    except Exception as error:
-        logger.warning(
-            "Unable to remove edge evidence for dataset %s data %s: %s",
-            dataset_id,
-            data_id,
-            error,
-            exc_info=True,
-        )
-        return 0
+    async with get_relational_engine().get_async_session() as session:
+        result = await session.execute(evidence_delete_statement(dataset_id, data_id))
+        await session.commit()
+        return result.rowcount or 0
+
+
+async def delete_documents_evidence(dataset_id: UUID, data_ids: list[UUID]) -> None:
+    """Remove the evidence rows of several documents of a dataset in one commit."""
+    statement = evidence_delete_statement(dataset_id)
+    async with get_relational_engine().get_async_session() as session:
+        for batch in id_batches(data_ids):
+            await session.execute(statement.where(ProvenanceEdgeEvidence.data_id.in_(batch)))
+        await session.commit()
+
+
+async def delete_chunk_evidence(dataset_id: UUID, data_id: UUID, chunk_ids: list[UUID]) -> None:
+    """Remove only the retired chunks' evidence, including support for shared edges."""
+    statement = evidence_delete_statement(dataset_id, data_id)
+    async with get_relational_engine().get_async_session() as session:
+        for batch in id_batches(chunk_ids):
+            await session.execute(statement.where(ProvenanceEdgeEvidence.chunk_id.in_(batch)))
+        await session.commit()
 
 
 async def keep_completed_items_evidence(

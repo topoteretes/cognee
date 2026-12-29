@@ -28,8 +28,20 @@ async def serve(url: str | None = None, api_key: str | None = None) -> CloudClie
     A connection without a key (a local instance with auth off) is not reused:
     pass its ``url`` again.
 
-    Once connected, all operations (remember, recall, improve, forget,
-    visualize) route to the instance instead of running locally.
+    Once connected, these SDK calls run on the instance instead of locally:
+    remember, recall, improve, forget, add, cognify, search, update,
+    list_conflicts, resolve_conflict, and the
+    ``cognee.datasets`` calls ``list_datasets``, ``list_data``, ``find_data``,
+    ``sparql``, ``get_status`` and ``get_progress``. The instance's storage,
+    models and access control then apply. ``cognee.push()`` called without
+    ``url`` also reuses this connection to upload a local dataset's graph.
+
+    The connection lasts for the current process; ``cognee.disconnect()`` ends
+    it and returns operations to local execution. When ``url`` or
+    ``COGNEE_SERVICE_URL`` is given and the instance does not answer the health
+    check, ``serve()`` logs a warning and still connects. In a process that has
+    not called ``serve()``, operations run locally, and a warning is logged
+    once when a saved connection with an API key exists.
 
     Args:
         url: URL of the Cognee instance. Falls back to ``COGNEE_SERVICE_URL``,

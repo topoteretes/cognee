@@ -54,7 +54,7 @@ def _enrich_llm_span(model: str, name: str) -> None:
         return
 
     try:
-        from opentelemetry import trace as otel_trace  # ty:ignore[unresolved-import]
+        from opentelemetry import trace as otel_trace
 
         from cognee.context_global_variables import current_caller, current_pipeline_stage
         from cognee.modules.observability.tracing import (
@@ -135,7 +135,7 @@ class GenericAPIAdapter(LLMInterface):
         self.instructor_mode = instructor_mode if instructor_mode else self.default_instructor_mode
 
         self.aclient = instructor.from_litellm(
-            litellm.acompletion, mode=instructor.Mode(self.instructor_mode)
+            litellm.acompletion, async_client=True, mode=instructor.Mode(self.instructor_mode)
         )
 
     async def acreate_str_output(

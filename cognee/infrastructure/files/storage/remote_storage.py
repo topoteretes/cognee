@@ -5,7 +5,7 @@ differently from a local one asks here instead of testing for ``"s3://"`` itself
 """
 
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .RemoteFileStorage import RemoteFileStorage
@@ -44,7 +44,7 @@ def is_configured_backend(scheme: str) -> bool:
     return os.getenv("STORAGE_BACKEND", "").lower() == REMOTE_STORAGE_BACKENDS[scheme]
 
 
-def get_remote_storage_class(scheme: str) -> type["RemoteFileStorage"]:
+def get_remote_storage_class(scheme: str) -> type["RemoteFileStorage[Any]"]:
     """The backend class for a remote scheme, imported only when used."""
     if scheme == "s3":
         from .S3FileStorage import S3FileStorage

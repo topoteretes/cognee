@@ -11,11 +11,22 @@ native:
     blob = snapshot.model_dump_json()            # lossless serialization
     again = GraphSnapshot.model_validate_json(blob)  # typed objects restored
 
+``pydantic`` is the default export format. The export checks that the user can
+read the dataset, then reads the graph data with that dataset's database
+context set and passes the nodes and edges to :func:`build_snapshot`. The snapshot is an
+in-memory copy: changing it does not change stored memory.
+
 Rehydration resolves a node's stored ``type`` against all loaded DataPoint
 subclasses (discovered via ``__subclasses__``, so importing your custom model
 module is enough to get your own classes back). Unknown types degrade
 gracefully to dynamically created DataPoint subclasses with ``extra="allow"``
-so no property is lost.
+so no property is lost. Only when even that model rejects the record does
+rehydration keep just the base DataPoint fields (see :func:`rehydrate_node`).
+
+The same building blocks serve other parts of Cognee: the archive importer
+rehydrates raw nodes with :func:`rehydrate_node` before it stores them, and
+the HTTP search and recall endpoints resolve a ``node_type`` name with
+:func:`datapoint_registry`.
 """
 
 import json
@@ -40,7 +51,13 @@ def datapoint_registry() -> dict[str, type[DataPoint]]:
     """All currently loaded DataPoint subclasses, keyed by class name.
 
     Also keyed by ``module.ClassName`` so identically named classes from
-    different modules stay individually addressable.
+    different modules stay individually addressable. The bare name maps to the
+    first class found with that name.
+
+    The registry is rebuilt on every call, so a class becomes resolvable as soon
+    as its module is imported; no registration step is needed. Dynamic stand-in
+    models created by :func:`rehydrate_node` are excluded, so a stand-in never
+    takes the place of a real class.
     """
     registry: dict[str, type[DataPoint]] = {}
 
@@ -121,6 +138,19 @@ def rehydrate_node(
     Resolution order: the registered class for the node's ``type`` -> a
     dynamically created DataPoint subclass with the same name (``extra="allow"``)
     -> the dynamic class fed only DataPoint-safe base fields.
+
+    The dynamic class is also used when the registered class rejects the record,
+    for example when flat stored properties lack the relation fields the class
+    requires. It declares the record's properties as fields and keeps
+    ``metadata["index_fields"]`` as its class default. As a result, a
+    rehydrated node can go back through ``add_data_points``: its properties are
+    stored and, unless ``graph_only=True``, the fields named in ``index_fields``
+    are vector-indexed. The archive importer relies on this when it restores
+    raw nodes.
+
+    ``metadata`` and ``belongs_to_set`` stored as JSON strings are parsed; a
+    value that is not valid JSON is dropped. ``registry`` defaults to
+    :func:`datapoint_registry`; pass one to reuse it across many nodes.
     """
     props = _clean_properties(properties)
     type_name = str(props.get("type") or "DataPoint")
@@ -165,6 +195,13 @@ class GraphSnapshot(BaseModel):
     every subclass field through ``model_dump_json``; the before-validator
     rehydrates them on ``model_validate_json``), so the snapshot is both an
     in-memory object graph and a lossless file format.
+
+    Use :meth:`find` and :meth:`nodes_of_type` to query nodes, :meth:`save`
+    and :meth:`load` to keep a snapshot as a JSON file, and
+    :meth:`link_relations` to follow relations as object attributes. Loading
+    restores the original classes only for classes whose modules are imported
+    at load time; other nodes become dynamic stand-ins that keep their
+    properties, except in the base-fields-only case of :func:`rehydrate_node`.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -205,6 +242,11 @@ class GraphSnapshot(BaseModel):
         the edges back and, where the relationship name matches a field the
         source node's class declares (e.g. ``Entity.is_a``), sets the target
         instance on it — turning the two lists into a traversable object graph.
+
+        Edges whose relationship is not a declared field, or that name a base
+        DataPoint field, stay only in ``edges``. A field that already holds a
+        single value is left unchanged; a list field gains each new target
+        once. Mutates the nodes in place and returns ``self``.
         """
         by_id: dict[str, DataPoint] = {str(node.id): node for node in self.nodes}
         for edge in self.edges:
@@ -250,7 +292,11 @@ def build_snapshot(
     """Build a GraphSnapshot from ``get_graph_data()`` shapes.
 
     Nodes are ``(node_id, properties)`` tuples; edges are ``(source_id,
-    target_id, relationship_name, properties)`` tuples.
+    target_id, relationship_name, properties)`` tuples. Node ids are written
+    into each node's properties as strings before rehydration. Edge properties
+    drop the endpoint and relationship keys that the edge already carries, and
+    drop ``None`` values. ``link_relations=True`` calls
+    :meth:`GraphSnapshot.link_relations` on the result.
     """
     snapshot = GraphSnapshot(
         dataset_name=dataset_name,

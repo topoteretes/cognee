@@ -21,6 +21,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
 
+from cognee.exceptions import CogneeValidationError
+from cognee.shared.distillation import DistillationMode
 from cognee.shared.event_time import normalize_event_time
 from cognee.shared.logging_utils import get_logger
 
@@ -123,6 +125,15 @@ class TraceEntry(SessionNodeSetEntry):
     memory_context: str = ""
     error_message: str = ""
     generate_feedback_with_llm: bool = False
+    distillation_mode: DistillationMode | None = Field(
+        default=None,
+        # Keep fingerprints of existing idempotent captures stable on retry.
+        exclude_if=lambda mode: mode is None,
+        description=(
+            "Coding defers agent-context extraction to improve(). Default allows live "
+            "extraction. Omit to follow DISTILLATION_MODE. Applies only to this trace."
+        ),
+    )
     time: str | None = Field(
         default=None,
         examples=["2026-11-05T09:29:58+00:00"],
@@ -254,6 +265,20 @@ _VALID_SCOPES = {
 }
 
 
+class UnknownRecallScopeError(CogneeValidationError, ValueError):
+    """A recall ``scope`` names a source that does not exist.
+
+    A Cognee error so the REST layer returns its message with a 422, and a
+    ``ValueError`` so SDK callers that catch ``ValueError`` keep working.
+    """
+
+    def __init__(self, unknown: list[str]):
+        super().__init__(
+            message=f"Unknown recall scope(s): {unknown}. Valid values: {sorted(_VALID_SCOPES)}",
+            name="UnknownRecallScopeError",
+        )
+
+
 def normalize_scope(scope: str | list[str] | None) -> list[str]:
     """Normalize the recall ``scope`` parameter to a concrete source list.
 
@@ -272,7 +297,7 @@ def normalize_scope(scope: str | list[str] | None) -> list[str]:
       On a session hit it stops there and skips the graph and every other source.
     - ``"graph_context"`` is a deprecated alias of ``"graph"`` and logs a warning.
 
-    Raises ``ValueError`` on unknown scope names.
+    Raises ``UnknownRecallScopeError`` (a ``ValueError``) on unknown scope names.
     """
     if scope is None:
         return ["auto"]
@@ -283,9 +308,7 @@ def normalize_scope(scope: str | list[str] | None) -> list[str]:
 
     unknown = [s for s in scopes if s not in _VALID_SCOPES]
     if unknown:
-        raise ValueError(
-            f"Unknown recall scope(s): {unknown}. Valid values: {sorted(_VALID_SCOPES)}"
-        )
+        raise UnknownRecallScopeError(unknown)
 
     if any(s in _DEPRECATED_SCOPE_ALIASES for s in scopes):
         logger.warning(
