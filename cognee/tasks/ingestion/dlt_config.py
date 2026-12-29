@@ -13,6 +13,12 @@ every dlt source, connectors included. The two selections
 relational rows and are ignored by document-tagged connector sources. A key
 left unset falls back to its ``IngestionConfig`` (``DLT_*`` env) default
 where the option is consumed.
+
+``forget_empty_source`` applies to a database or dlt resource read as tables: when
+every table of the source loads empty, its record and graph are forgotten. Unset or
+false, they are kept and the add reports ``dlt_cleanup="skipped_empty_source"``:
+an empty read is also what a table truncated for a reload, a wrong database or a
+permission that hides the rows looks like. CSV files and connectors ignore it.
 """
 
 from typing import Any
@@ -35,6 +41,7 @@ class DltConfig(BaseModel):
     max_rows_per_table: int | None = None
     column_value_columns: dict[str, list[str]] | None = None
     temporal_columns: dict[str, list[str]] | None = None
+    forget_empty_source: bool | None = None
 
 
 DLT_OPTION_NAMES = frozenset(DltConfig.model_fields)
