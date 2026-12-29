@@ -512,9 +512,7 @@ async def test_batch_collection_not_found_lists_are_not_aliased():
     mock_vector_engine.batch_search = AsyncMock(side_effect=CollectionNotFoundError("gone"))
 
     vector_search = NodeEdgeVectorSearch(vector_engine=mock_vector_engine)
-    await vector_search.embed_and_retrieve_distances(
-        query_batch=["q1", "q2"], collections=["Gone"]
-    )
+    await vector_search.embed_and_retrieve_distances(query_batch=["q1", "q2"], collections=["Gone"])
 
     per_query = vector_search.node_distances["Gone"]
     assert len(per_query) == 2
