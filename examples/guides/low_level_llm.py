@@ -20,10 +20,10 @@ proxy path always scrubs included content, which needs the capture-scrub extra. 
 fails, it sends the metadata with null content fields.
 Capture uses local JSONL by default. Proxy mode needs no capture directory.
 It follows TELEMETRY_DISABLED and the ENV=test/dev guard used by product telemetry.
-Delivery is in memory. Network failures and HTTP 5xx responses retry with the
-same event IDs until delivery or shutdown. Other non-2xx responses are logged
-as delivery failures. Tenant authentication and durable acknowledgement depend
-on the receiver.
+Delivery is in memory. Network failures and HTTP 5xx, 408 and 429 responses retry
+with the same event IDs, up to 10 attempts. Other non-2xx responses are logged
+as delivery failures. A receiver on another machine needs an https:// URL.
+Tenant authentication and durable acknowledgement depend on the receiver.
 """
 
 import asyncio

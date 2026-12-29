@@ -25,33 +25,58 @@ MAX_DEFERRED_RECORDS = 1000
 BACKLOG_WARNING_INTERVAL_SECONDS = 60
 
 
+class CountedWarning:
+    """Count records and warn at most once a minute with the number since the last warning."""
+
+    def __init__(self, message: str) -> None:
+        self._message = message
+        self._lock = threading.Lock()
+        self.total = 0
+        self._since_warning = 0
+        self._last_warning: float | None = None
+
+    def add(self, count: int = 1) -> None:
+        with self._lock:
+            self.total += count
+            self._since_warning += count
+            now = monotonic()
+            if (
+                self._last_warning is not None
+                and now - self._last_warning < BACKLOG_WARNING_INTERVAL_SECONDS
+            ):
+                return
+            since_warning, self._since_warning = self._since_warning, 0
+            self._last_warning = now
+        logger.warning(self._message, since_warning)
+
+
+def scrub_backlog_warning() -> CountedWarning:
+    return CountedWarning(
+        f"LLM call capture scrub backlog is full ({MAX_DEFERRED_RECORDS} records waiting): "
+        "%d calls recorded as metadata only since the last warning"
+    )
+
+
+def log_scrub_backlog_total(rejected: CountedWarning) -> None:
+    if rejected.total:
+        logger.warning(
+            "LLM call capture recorded %d calls as metadata only because the scrub "
+            "backlog was full",
+            rejected.total,
+        )
+
+
 class ScrubBacklog:
     """Bound the records waiting to be scrubbed, so a slow writer cannot hold unlimited content."""
 
     def __init__(self) -> None:
         self._slots = threading.BoundedSemaphore(MAX_DEFERRED_RECORDS)
-        self.rejected = 0
-        self._rejected_since_warning = 0
-        self._last_warning: float | None = None
+        self._rejected = scrub_backlog_warning()
 
     def reserve(self, render: Callable[[], Any]) -> Callable[[], Any] | None:
         """Wrap ``render`` so it frees its slot when run, or return None while the backlog is full."""
         if not self._slots.acquire(blocking=False):
-            self.rejected += 1
-            self._rejected_since_warning += 1
-            now = monotonic()
-            if (
-                self._last_warning is None
-                or now - self._last_warning >= BACKLOG_WARNING_INTERVAL_SECONDS
-            ):
-                logger.warning(
-                    "LLM call capture scrub backlog is full (%d records waiting): "
-                    "%d calls recorded as metadata only since the last warning",
-                    MAX_DEFERRED_RECORDS,
-                    self._rejected_since_warning,
-                )
-                self._last_warning = now
-                self._rejected_since_warning = 0
+            self._rejected.add()
             return None
 
         def render_and_release() -> Any:
@@ -63,12 +88,7 @@ class ScrubBacklog:
         return render_and_release
 
     def log_rejected(self) -> None:
-        if self.rejected:
-            logger.warning(
-                "LLM call capture recorded %d calls as metadata only because the scrub "
-                "backlog was full",
-                self.rejected,
-            )
+        log_scrub_backlog_total(self._rejected)
 
 
 class JsonlWriter:

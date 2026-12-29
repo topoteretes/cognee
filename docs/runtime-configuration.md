@@ -234,23 +234,36 @@ cards, URLs, IP addresses, IBANs, US social security numbers, Italian fiscal cod
 and NIE numbers) and can miss personal data. Locations are not detected, so street addresses
 pass through, and neither are other national ids. Leak rates measured for the scrubber cover names only.
 
+#### Proxy LLM call capture
+
+Set `LLM_CALL_CAPTURE_ENABLED=true`, `LLM_CALL_CAPTURE_SINK=proxy`, and
+`LLM_CALL_CAPTURE_PROXY_URL` to the full `/capture` URL. The URL must use `https://`;
+`http://` is accepted only for a receiver on the same machine. Set
+`LLM_CALL_CAPTURE_TENANT_ID` to the UUID of the customer this server belongs to. Every
+record is sent with it, and without it nothing is captured. The tenant ID is one setting for
+the whole process, so use the export only on servers that serve a single customer, as every
+Cognee Cloud server does.
+
+Proxy mode sends schema-v2 records in the background and follows the product telemetry
+opt-out. The content fields default to null. With `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true`,
+the worker scrubs the system prompt, input, and output together for each call.
+`LLM_CALL_CAPTURE_SCRUB_CONTENT` controls the file sink only. If scrubbing fails,
+the proxy batch carries metadata with null content fields.
+
+The export uses the same batch sender as product telemetry, with its own limits
+(`cognee/modules/observability/llm_calls/proxy_writer.py`). A request carries at most 100
+records and 3 MB; a larger record is sent alone. It times out after 30 seconds. Network errors,
+5xx, 408 and 429 are retried up to 10 times, with waits that grow to 30 seconds (about three
+minutes in total), and then the batch is discarded; any other error status discards it at once.
+At most 10,000 records wait in memory, and the oldest are dropped first. Lost records are
+counted in a warning at most once a minute per cause, and in a total at exit. Exit waits up
+to 5 seconds for delivery.
+
 #### Embedding request timeouts
 
 LiteLLM and OpenAI-compatible embeddings wait up to 600 seconds for a free connection. That wait has its own timeout, so a request that waited long is still sent with its full read timeout. On HTTP transports that support separate timeouts, `EMBEDDING_ATTEMPT_TIMEOUT` sets the connect, write and read timeouts in seconds (default `60`, finite and positive). Increase it for a slow self-hosted endpoint.
 
 For OpenAI, Azure OpenAI and LiteLLM proxy requests, an endpoint that accepts connections but sends no data gets three attempts in about 187 seconds at the defaults, excluding queueing and connection setup. Some adapters apply their own timeouts. For example, LiteLLM 1.105 uses 300 seconds for Gemini batch embeddings. Transient errors are retried until at least three attempts and 128 seconds have elapsed. Authentication and budget errors fail immediately.
-
-#### Proxy LLM call capture
-
-Set `LLM_CALL_CAPTURE_ENABLED=true`, `LLM_CALL_CAPTURE_SINK=proxy`, and
-`LLM_CALL_CAPTURE_PROXY_URL` to the full HTTP(S) `/capture` URL. Set
-`LLM_CALL_CAPTURE_TENANT_ID` to the UUID of the customer this server belongs to. Every
-record is sent with it, and without it nothing is captured. Proxy mode sends
-schema-v2 records in the background and follows the product telemetry opt-out.
-The content fields default to null. With `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true`,
-the worker scrubs the system prompt, input, and output together for each call.
-`LLM_CALL_CAPTURE_SCRUB_CONTENT` controls the file sink only. If scrubbing fails,
-the proxy batch carries metadata with null content fields.
 
 #### Instructor Mode (Structured Output)
 ```bash

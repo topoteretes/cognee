@@ -59,6 +59,6 @@ The [Privacy Notice](https://www.cognee.ai/privacy-notice) limits de-identified 
 
 ## What happens on a retry
 
-If the SDK loses the response, it resends the original event IDs. The loader uses `(tenant_id, event_id)` to identify a call. Sending the sample twice for one tenant should leave exactly two rows in MotherDuck, one for the successful call and one for the failed call.
+If the SDK loses the response, or gets a 5xx, 408 or 429, it resends the original event IDs, up to 10 attempts in total, and then discards the batch. It discards the batch at once on any other error status. The loader uses `(tenant_id, event_id)` to identify a call. Sending the sample twice for one tenant should leave exactly two rows in MotherDuck, one for the successful call and one for the failed call.
 
 Before rollout, the proxy and analytics maintainers should confirm how the proxy saves batches for the loader, and how the loader writes the table.

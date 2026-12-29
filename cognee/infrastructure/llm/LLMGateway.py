@@ -229,7 +229,8 @@ class LLMGateway:
         - With ``LLM_CALL_CAPTURE_ENABLED=true`` the call is recorded, failures
           included, with its model, duration, tokens and pipeline stage, run and
           chunk. ``LLM_CALL_CAPTURE_INCLUDE_CONTENT`` includes prompts and outputs,
-          which are scrubbed unless ``LLM_CALL_CAPTURE_SCRUB_CONTENT=false``.
+          which are scrubbed unless ``LLM_CALL_CAPTURE_SCRUB_CONTENT=false``. That
+          setting applies to local files only: text sent to the proxy is always scrubbed.
 
         Usage accounting and capture never change the result or the error.
 

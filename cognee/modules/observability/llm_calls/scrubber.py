@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import calendar
 import json
 import re
@@ -35,6 +36,7 @@ _ENTITIES = (
 @cache
 def _get_scrubber() -> tuple[AnalyzerEngine, Faker, frozenset[str]]:
     import spacy
+    from blis import cy as spacy_math
     from faker import Faker
     from presidio_analyzer import AnalyzerEngine, PatternRecognizer, RecognizerRegistry
     from presidio_analyzer.nlp_engine import SpacyNlpEngine
@@ -51,6 +53,9 @@ def _get_scrubber() -> tuple[AnalyzerEngine, Faker, frozenset[str]]:
         UsSsnRecognizer,
     )
     from spacy.lang.en.stop_words import STOP_WORDS
+
+    # Its exit hook runs before the capture writer's, and scrubbing after it aborts the process.
+    atexit.unregister(spacy_math.finalize)
 
     engine = SpacyNlpEngine(models=[{"lang_code": "en", "model_name": _SPACY_MODEL}])
     # Loading the installed model directly bypasses Presidio's automatic download.

@@ -78,6 +78,7 @@ def gateway(monkeypatch, tmp_path):
         for key, value in capture_env.items():
             monkeypatch.setenv(f"LLM_CALL_CAPTURE_{key}", value)
         get_llm_call_capture_config.cache_clear()
+        llm_calls._logged_config_errors.clear()
         monkeypatch.setattr(
             llm_gateway_module, "resolve_structured_output_framework", lambda _: "litellm_native"
         )
@@ -303,11 +304,20 @@ async def test_proxy_rejection_is_reported_without_changing_the_call(
     assert not await asyncio.to_thread(flush_llm_call_capture)
     assert len(requests) == 1
     assert json.loads(requests[-1][2])["records"][0]["tokens_in"] == 0
-    assert "LLM call capture proxy POST returned HTTP 400" in caplog.text
+    assert "the proxy returned HTTP 400" in caplog.text
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("url", ["", "file:///capture", "http://127.0.0.1/"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "file:///capture",
+        "http://127.0.0.1/",
+        "http://proxy.example/capture",
+        "http://127.0.0.1.proxy.example/capture",
+    ],
+)
 async def test_invalid_proxy_url_leaves_the_call_unchanged(gateway, monkeypatch, caplog, url):
     monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
     monkeypatch.delenv("ENV", raising=False)
