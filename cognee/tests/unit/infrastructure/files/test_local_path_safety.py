@@ -87,3 +87,29 @@ def test_repos_root_is_always_allowed(monkeypatch, tmp_path: Path):
     readme = repos_root / "github.com-org-repo" / "README.md"
 
     assert resolve_local_path(readme) == Path(os.path.realpath(readme))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "Q1 report.txt",
+        "résumé.txt",
+        "report#1.txt",
+        "100%.txt",
+    ],
+)
+async def test_local_file_storage_round_trips_percent_encoded_file_uri(
+    tmp_path: Path, filename: str
+):
+    """store() returns Path.as_uri(), which percent-encodes spaces, '#', '%', and
+    non-ASCII characters; file_exists(), open(), and remove() must decode it back."""
+    storage = LocalFileStorage(str(tmp_path))
+
+    uri = await storage.store(filename, "hello")
+
+    assert await storage.file_exists(uri) is True
+    async with storage.open(uri, "rb") as f:
+        assert f.read() == b"hello"
+    await storage.remove(uri)
+    assert await storage.file_exists(uri) is False
