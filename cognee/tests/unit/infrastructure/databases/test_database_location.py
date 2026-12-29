@@ -107,10 +107,10 @@ def test_the_vector_factory_checks_before_building_anything():
         _create_vector_engine,
     )
 
-    with pytest.raises(DatabaseOnObjectStoreError, match="not_a_registered_engine"):
+    with pytest.raises(DatabaseOnObjectStoreError, match="turso"):
         _create_vector_engine(
-            "not_a_registered_engine",
-            "s3://bucket/system/databases/cognee.lancedb",
+            "turso",
+            BUCKET_PATH,
             "",
             "",
             "",
