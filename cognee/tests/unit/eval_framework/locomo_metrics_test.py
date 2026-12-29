@@ -27,6 +27,24 @@ def test_parse_judge_output_variants():
     assert llm_judge.parse_judge_output("no idea")["label"] is None
 
 
+def test_parse_judge_output_rejects_invalid_json_label():
+    for reason in ("The answer is incorrect.", "The answer is not correct."):
+        reply = json.dumps({"reason": reason, "label": "WRNG"})
+        assert llm_judge.parse_judge_output(reply)["label"] is None
+
+    missing_label = json.dumps({"reason": "The answer is not correct."})
+    assert llm_judge.parse_judge_output(missing_label)["label"] is None
+
+    trailing_brace = '{"label": "WRNG", "reason": "not correct"} (see {appendix})'
+    assert llm_judge.parse_judge_output(trailing_brace)["label"] is None
+
+    two_objects = '{"label": "WRNG", "reason": "not correct"} {"extra": 1}'
+    assert llm_judge.parse_judge_output(two_objects)["label"] is None
+
+    malformed_json = '{"label": "WRNG", "reason": "not correct"'
+    assert llm_judge.parse_judge_output(malformed_json)["label"] is None
+
+
 def test_render_judge_prompt_adversarial_mentions_distractor():
     prompt = llm_judge.render_judge_prompt(
         question="What did Melanie realize?",
