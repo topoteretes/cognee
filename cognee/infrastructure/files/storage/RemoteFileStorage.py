@@ -54,10 +54,11 @@ class RemoteFileStorage(Storage, Generic[FileSystemT]):
 
     def _root(self) -> str:
         """The storage root as a filesystem path, without its scheme."""
-        return self.storage_path.removeprefix(f"{self.scheme}://")
+        path = self.storage_path.removeprefix(f"{self.scheme}://")
+        return posixpath.normpath(path).rstrip("/")
 
     def _full_path(self, file_path: str) -> str:
-        root = posixpath.normpath(self._root()).rstrip("/")
+        root = self._root()
         if not file_path:
             return root
         if file_path.startswith(("/", "\\")):
@@ -362,7 +363,7 @@ class RemoteFileStorage(Storage, Generic[FileSystemT]):
 
             - tree_path (str): The root path of the directory tree to be removed.
         """
-        root = posixpath.normpath(self._root()).rstrip("/")
+        root = self._root()
         if root_path is None:
             target_path = root
         else:

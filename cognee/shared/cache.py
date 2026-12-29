@@ -78,7 +78,7 @@ class StorageAwareCache:
         """Delete the entire cache directory."""
         logger.info("Deleting cache...")
         try:
-            await self.storage_manager.remove_all(self.cache_base_path)
+            await self.storage_manager.remove_all(self.cache_base_path or None)
             logger.info("✓ Cache deleted successfully!")
         except Exception as e:
             logger.error(f"Error deleting cache: {e}")

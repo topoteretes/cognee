@@ -2,12 +2,15 @@
 same way for every object store (S3, Azure Blob), checked on an in-memory filesystem."""
 
 from io import BytesIO
+from types import SimpleNamespace
 
 import pytest
 from fsspec.implementations.memory import MemoryFileSystem
 
 from cognee.exceptions import CogneeConfigurationError
 from cognee.infrastructure.files.storage.RemoteFileStorage import RemoteFileStorage
+from cognee.infrastructure.files.storage.StorageManager import StorageManager
+from cognee.shared.cache import StorageAwareCache
 
 
 class _ObjectStoreMemoryFS(MemoryFileSystem):
@@ -63,6 +66,33 @@ async def test_list_files_is_relative_to_the_root(storage):
     assert await storage.list_files("dir") == ["dir/a.txt"]
     assert sorted(await storage.list_files("dir", recursive=True)) == ["dir/a.txt", "dir/sub/b.txt"]
     assert await storage.list_files("missing") == []
+
+
+@pytest.mark.parametrize("root", ["bucket//Root", "bucket/./Root"])
+@pytest.mark.asyncio
+async def test_list_files_normalizes_configured_root(storage, root):
+    storage = _MemoryStorage(f"{storage.scheme}://{root}", scheme=storage.scheme)
+    await storage.store("sub/a.txt", "a")
+
+    assert await storage.list_files("sub") == ["sub/a.txt"]
+    assert await storage.list_files("", recursive=True) == ["sub/a.txt"]
+
+
+@pytest.mark.asyncio
+async def test_delete_cache_clears_configured_remote_prefix(storage, monkeypatch):
+    manager = StorageManager(storage)
+    config = SimpleNamespace(cache_root_directory=storage.storage_path)
+    monkeypatch.setattr("cognee.shared.cache.get_base_config", lambda: config)
+    monkeypatch.setattr("cognee.shared.cache.get_file_storage", lambda _: manager)
+    cache = StorageAwareCache()
+
+    await storage.store("nested/cached.txt", "cached")
+    storage.fs.pipe_file("bucket/other/keep.txt", b"keep")
+
+    await cache.delete_cache()
+
+    assert not await storage.file_exists("nested/cached.txt")
+    assert storage.fs.isfile("bucket/other/keep.txt")
 
 
 @pytest.mark.asyncio
