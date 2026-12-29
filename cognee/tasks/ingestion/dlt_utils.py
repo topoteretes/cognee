@@ -28,6 +28,16 @@ FORGET_TABLE_ATTR = "cognee_forget_table"
 # database's name), so its table nodes can say which database they belong to.
 SOURCE_LABEL_ATTR = "cognee_source_label"
 
+# The name a table source's manifest is stored under, when it is not the dlt source's own:
+# dlt names every connection-string source ``sql_database``, so each database carries a
+# name of its own here (``create_dlt_source._database_source_name``).
+SOURCE_NAME_ATTR = "cognee_source_name"
+
+
+def table_source_name(source, dataset_name: str) -> str:
+    """The name a table source's manifest is stored under in a dataset."""
+    return getattr(source, SOURCE_NAME_ATTR, None) or getattr(source, "name", None) or dataset_name
+
 
 # The one pipeline every source without a scope (database and CSV sources) stages
 # through, whatever its dataset: its working directory is shared across datasets.

@@ -163,6 +163,7 @@ async def run_tasks_data_item_incremental(
     # write below re-resolves fresh content inside the session that records it.
     content_hash = None
     data_point = None
+    replaces_stored = False
     if isinstance(data_item, Data):
         data_point = data_item
         data_id = data_item.id
@@ -175,6 +176,7 @@ async def run_tasks_data_item_incremental(
             pin = data_item.data_id
             data_point = pinned_data.get(pin)
             data_id = data_point.id if data_point is not None else pin
+            replaces_stored = data_item.replaces_stored
         else:
             stored = await save_data_item_to_storage_detailed(data_item)
 
@@ -201,8 +203,9 @@ async def run_tasks_data_item_incremental(
             # otherwise re-uploads and re-hashes the very same item.
             publish_carried_source(ctx, data_item, stored)
 
-    # Check pipeline status, if Data already processed for pipeline before skip current processing
-    if data_point:
+    # Check pipeline status, if Data already processed for pipeline before skip current processing.
+    # An item that replaces what its row stores is processed whatever the row completed.
+    if data_point and not replaces_stored:
         status_for_pipeline = (data_point.pipeline_status or {}).get(pipeline_name) or {}
         if is_data_item_completed(status_for_pipeline.get(str(dataset.id))):
             # The copy saved above is left where it is, also when it landed
