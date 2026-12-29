@@ -476,6 +476,32 @@ async def test_all_attachment_excludes_a_transparent_wrapper():
 
 
 @pytest.mark.asyncio
+async def test_all_attachment_preserves_same_id_transparent_children_edges():
+    biking = _Activity(name="Biking")
+    basketball = _Activity(name="Basketball")
+    alice = _Person(name="Alice", likes=[biking])
+    other = _Person(name="Alice", likes=[basketball])
+    assert alice.id == other.id
+    graph = _TransparentDirectory(people=[alice, other])
+    chunk = _AttachmentChunk(text="Alice likes biking and basketball.")
+
+    await integrate_chunk_graphs(
+        [chunk], [graph], _TransparentDirectory, None, chunk_attachment="all"
+    )
+    _, edges = await get_graph_from_model(chunk)
+
+    assert [target for _, target, name, _ in edges if name == "contains"] == [
+        alice.id,
+        biking.id,
+        basketball.id,
+    ]
+    assert [edge[:3] for edge in edges if edge[2] != "contains"] == [
+        (alice.id, biking.id, "likes"),
+        (alice.id, basketball.id, "likes"),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "wrapper_class,attachment,expected_targets",
     [

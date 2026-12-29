@@ -135,6 +135,10 @@ class _WalkState:
     # graph cannot use them.
     claimed_datapoints: list[DataPoint] | None = None
 
+    # Different objects with the same node ID can declare different edges.
+    # Retain each object so its Python ID cannot be reused during the batch.
+    visited_objects: dict[int, DataPoint] = field(default_factory=dict)
+
     def claim_node(self, data_point) -> bool:
         """True the first time this node is seen. Records the claimed datapoint."""
         node_id = str(data_point.id)
@@ -166,6 +170,10 @@ def _walk_data_point(
     nodes: list[DataPoint] = []
     edges: list[tuple[str, str, str, dict[str, Any]]] = []
 
+    if id(data_point) in state.visited_objects:
+        return nodes, edges
+    state.visited_objects[id(data_point)] = data_point
+
     if is_transparent(data_point):
         for root in unwrap_transparent(data_point):
             root_nodes, root_edges = _walk_data_point(root, state)
@@ -173,11 +181,9 @@ def _walk_data_point(
             edges.extend(root_edges)
         return nodes, edges
 
-    if not state.claim_node(data_point):
-        return nodes, edges
-
     field_edges, plain_fields = split_field_edges(data_point)
-    nodes.append(_graph_node_from(data_point, field_edges, plain_fields))
+    if state.claim_node(data_point):
+        nodes.append(_graph_node_from(data_point, field_edges, plain_fields))
 
     for field_name, edge in field_edges:
         if is_transparent(edge.source):
@@ -197,7 +203,7 @@ def _walk_data_point(
                     )
                 )
             for endpoint in (edge.source, target):
-                if endpoint is not data_point and str(endpoint.id) not in state.added_nodes:
+                if endpoint is not data_point:
                     child_nodes, child_edges = _walk_data_point(endpoint, state)
                     nodes.extend(child_nodes)
                     edges.extend(child_edges)
@@ -210,6 +216,8 @@ async def get_graph_from_model(
     added_nodes: dict[str, bool] | None = None,
     added_edges: dict[str, bool] | None = None,
     visited_properties: dict[str, bool] | None = None,
+    *,
+    visited_objects: dict[int, DataPoint] | None = None,
 ) -> tuple[list[DataPoint], list[tuple[str, str, str, dict[str, Any]]]]:
     """
     Extract graph representation from a DataPoint model.
@@ -219,9 +227,11 @@ async def get_graph_from_model(
 
     Args:
         data_point: The DataPoint to extract graph from
-        added_nodes: Dictionary tracking already processed nodes
+        added_nodes: Dictionary tracking already emitted node IDs
         added_edges: Dictionary tracking already processed edges
         visited_properties: Retained for compatibility; unused.
+        visited_objects: Share with added_nodes and added_edges across roots in one
+            batch to walk each object once.
 
     Returns:
         Tuple of (nodes, edges) extracted from the model
@@ -233,6 +243,7 @@ async def get_graph_from_model(
         _WalkState(
             added_nodes={} if added_nodes is None else added_nodes,
             added_edges={} if added_edges is None else added_edges,
+            visited_objects={} if visited_objects is None else visited_objects,
         ),
     )
 
