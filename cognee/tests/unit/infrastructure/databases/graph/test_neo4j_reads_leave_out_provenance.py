@@ -44,9 +44,6 @@ READS = [
     ("get_edge_delete_data", ([EdgeIdentity("a", "b", "linked_to")],), [[]]),
 ]
 
-# get_connections returns each relationship's own properties whole, as it always has.
-WHOLE_BY_DESIGN = {"relation"}
-
 
 def test_the_property_map_drops_exactly_the_provenance_lists():
     assert _properties_without_provenance("n") == (
@@ -76,5 +73,5 @@ async def test_a_read_never_asks_for_a_whole_property_map(method, arguments, row
         for query in queries
         for removed, alias in re.findall(r"(apoc\.map\.removeKeys\()?properties\((\w+)\)", query)
     ]
-    assert any(removed for removed, _ in asked)
-    assert [alias for removed, alias in asked if not removed and alias not in WHOLE_BY_DESIGN] == []
+    assert asked
+    assert [alias for removed, alias in asked if not removed] == []

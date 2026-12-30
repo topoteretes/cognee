@@ -88,6 +88,7 @@ async def test_reads_receive_no_provenance_and_provenance_still_answers():
             await adapter.get_node(hub_id),
             await adapter.get_nodes([hub_id, first_id]),
             await adapter.get_neighbors(hub_id),
+            await adapter.get_connections(hub_id),
             await adapter.get_graph_data(),
             await adapter.get_neighborhood([hub_id]),
             await adapter.get_edges_between([hub_id], [first_id]),
@@ -99,7 +100,6 @@ async def test_reads_receive_no_provenance_and_provenance_still_answers():
         mention = EdgeIdentity(first_id, hub_id, "mentions")
         edge_data = await adapter.get_edge_delete_data([mention])
         adapter.query = run_query
-        connections = await adapter.get_connections(hub_id)
 
         # The server sent no provenance list, and every read found the nodes it should.
         assert _provenance_keys(received) == []
@@ -108,6 +108,7 @@ async def test_reads_receive_no_provenance_and_provenance_still_answers():
             {"hub"},
             {"hub", "first"},
             {"first", "second", "unowned"},
+            {"hub", "first", "second", "unowned"},
             {"hub", "first", "second", "unowned", "tag"},
             {"hub", "first", "second", "unowned"},
             {"hub", "first"},
@@ -115,9 +116,7 @@ async def test_reads_receive_no_provenance_and_provenance_still_answers():
             {"tag", "first"},
             {"hub", "first"},
         ]
-        # A connection's ends carry none either; its relationship is returned whole.
-        assert len(connections) == 3
-        assert _provenance_keys([(source, target) for source, _, target in connections]) == []
+        assert _provenance_keys(returned) == []
 
         # Deletion still reads who owns a node or an edge, from the lists' own columns.
         assert node_data[hub_id].node_properties["name"] == "hub"

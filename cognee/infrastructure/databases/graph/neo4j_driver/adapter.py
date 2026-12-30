@@ -1753,13 +1753,13 @@ class Neo4jAdapter(GraphDBInterface):
             - list: A list of connections represented as tuples of details.
         """
         # Each end is returned as its property map, source first, and the
-        # relationship as its type and its properties.
+        # relationship as its type and its property map.
         predecessors_query = f"""
         MATCH (node:`{BASE_LABEL}`)<-[relation]-(neighbour)
         WHERE node.id = $node_id
         RETURN {_properties_without_provenance("neighbour")} AS source,
                type(relation) AS relationship_name,
-               properties(relation) AS relation_properties,
+               {_properties_without_provenance("relation")} AS relation_properties,
                {_properties_without_provenance("node")} AS target
         """
         successors_query = f"""
@@ -1767,7 +1767,7 @@ class Neo4jAdapter(GraphDBInterface):
         WHERE node.id = $node_id
         RETURN {_properties_without_provenance("node")} AS source,
                type(relation) AS relationship_name,
-               properties(relation) AS relation_properties,
+               {_properties_without_provenance("relation")} AS relation_properties,
                {_properties_without_provenance("neighbour")} AS target
         """
 
