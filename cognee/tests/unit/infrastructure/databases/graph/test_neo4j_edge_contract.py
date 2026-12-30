@@ -69,13 +69,14 @@ async def test_get_connections_preserves_edge_properties():
     the relationship name — consumers such as legacy_delete read keys like
     ``edge_text`` from it."""
     adapter = _make_adapter()
-    relation_tuple = ({"id": "node-a"}, "knows", {"id": "node-b"})
     adapter.query = AsyncMock(
         side_effect=[
             [
                 {
-                    "relation": relation_tuple,
+                    "source": {"id": "node-a"},
+                    "relationship_name": "knows",
                     "relation_properties": {"edge_text": "a knows b", "weight": 0.7},
+                    "target": {"id": "node-b"},
                 }
             ],
             [],
@@ -97,11 +98,17 @@ async def test_get_connections_preserves_edge_properties():
 async def test_get_connections_handles_missing_edge_properties():
     """Edges without extra properties still yield a relationship_name-only dict."""
     adapter = _make_adapter()
-    relation_tuple = ({"id": "node-a"}, "knows", {"id": "node-b"})
     adapter.query = AsyncMock(
         side_effect=[
             [],
-            [{"relation": relation_tuple, "relation_properties": {}}],
+            [
+                {
+                    "source": {"id": "node-a"},
+                    "relationship_name": "knows",
+                    "relation_properties": {},
+                    "target": {"id": "node-b"},
+                }
+            ],
         ]
     )
 
