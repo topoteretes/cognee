@@ -66,8 +66,16 @@ _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PHONE_RE = re.compile(r"\+\d{1,3}[\s./-]?\(?\d{1,4}\)?(?:[\s./-]?\d{2,4}){2,4}")
 # Electronic format (no spaces) and the paper format IBANs are printed in:
 # groups of four separated by single spaces, e.g. "DE89 3704 0044 0532 0130 00".
+# The paper-format branches keep the compact length within the IBAN range of
+# 15-34 characters: 2 groups of four need a final group of exactly 3 (15),
+# 3-6 groups may end with 1-3 (16-31), and 7 groups may end with at most 2
+# (32-34). Longest branch first so a 32-34 character IBAN is not truncated
+# to its first 6 groups.
 _IBAN_RE = re.compile(
-    r"\b[A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}|(?: [A-Z0-9]{4}){2,7}(?: [A-Z0-9]{1,3})?)\b"
+    r"\b[A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}"
+    r"|(?: [A-Z0-9]{4}){7}(?: [A-Z0-9]{1,2})?"
+    r"|(?: [A-Z0-9]{4}){3,6}(?: [A-Z0-9]{1,3})?"
+    r"|(?: [A-Z0-9]{4}){2} [A-Z0-9]{3})\b"
 )
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _CARD_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
