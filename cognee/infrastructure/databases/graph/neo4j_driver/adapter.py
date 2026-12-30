@@ -65,10 +65,10 @@ BASE_LABEL = "__Node__"
 #
 # The four provenance fields live in NATIVE list properties on the node /
 # relationship (no delimiter encoding like Ladybug/Kuzu needs). Every read
-# normalizes a missing property to []. Provenance is storage-internal, so it is
-# stripped out of the domain node/edge dicts returned to retrieval and DataPoint
-# reconstruction — the same hygiene Postgres/Ladybug get for free by holding
-# provenance outside the property blob.
+# normalizes a missing property to []. Provenance is storage-internal, so the
+# domain node/edge dicts returned to retrieval and DataPoint reconstruction are
+# read without it (``_properties_without_provenance``) — the same hygiene
+# Postgres/Ladybug get for free by holding provenance outside the property blob.
 # ------------------------------------------------------------------
 PROVENANCE_COLUMNS = (
     "source_ref_keys",
@@ -76,16 +76,18 @@ PROVENANCE_COLUMNS = (
     "source_run_ids",
     "source_run_refs",
 )
-_PROVENANCE_KEY_SET = frozenset(PROVENANCE_COLUMNS)
+_PROVENANCE_KEYS_CYPHER = "[" + ", ".join(f"'{key}'" for key in PROVENANCE_COLUMNS) + "]"
 
 
-def _strip_provenance(properties: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Return ``properties`` without the four provenance list properties."""
-    if not properties:
-        return properties
-    if any(key in properties for key in _PROVENANCE_KEY_SET):
-        return {key: value for key, value in properties.items() if key not in _PROVENANCE_KEY_SET}
-    return properties
+def _properties_without_provenance(alias: str) -> str:
+    """Cypher for the property map of ``alias`` without the four provenance lists.
+
+    The lists are left out inside the query, so they never reach this process: a
+    node's lists grow with the documents that mention it, and a projection returns
+    a node once per edge it has. ``alias`` must be bound to a node or relationship:
+    ``apoc.map.removeKeys`` raises on a null map.
+    """
+    return f"apoc.map.removeKeys(properties({alias}), {_PROVENANCE_KEYS_CYPHER})"
 
 
 def _prov_list(value: Any) -> list[str]:
@@ -539,13 +541,13 @@ class Neo4jAdapter(GraphDBInterface):
         query = f"""
         UNWIND $node_ids AS id
         MATCH (node: `{BASE_LABEL}`{{id: id}})
-        RETURN node"""
+        RETURN {_properties_without_provenance("node")} AS node"""
 
         params = {"node_ids": node_ids}
 
         results = await self.query(query, params)
 
-        return [_strip_provenance(result["node"]) for result in results]
+        return [result["node"] for result in results]
 
     async def update_chunk_index(self, chunk_indexes: dict) -> None:
         """Set ONLY the chunk_index property on the given chunk nodes.
@@ -854,7 +856,7 @@ class Neo4jAdapter(GraphDBInterface):
         rows = await self.query(
             f"""
             MATCH (n:`{BASE_LABEL}`) WHERE n.id IN $ids
-            RETURN n.id AS id, properties(n) AS properties,
+            RETURN n.id AS id, {_properties_without_provenance("n")} AS properties,
                    coalesce(n.source_ref_keys, []) AS srk,
                    coalesce(n.source_dataset_ids, []) AS sdi,
                    coalesce(n.source_run_ids, []) AS sri,
@@ -869,7 +871,7 @@ class Neo4jAdapter(GraphDBInterface):
                 node_id=row["id"],
                 node_type=properties.get("type") or "",
                 indexed_fields=self._indexed_fields_from_properties(properties),
-                node_properties=_strip_provenance(properties),
+                node_properties=properties,
                 source_ref_keys=list(row["srk"]),
                 source_dataset_ids=list(row["sdi"]),
                 source_run_ids=list(row["sri"]),
@@ -888,7 +890,8 @@ class Neo4jAdapter(GraphDBInterface):
             UNWIND $edges AS e
             MATCH (a:`{BASE_LABEL}`)-[r]->(b:`{BASE_LABEL}`)
             WHERE a.id = e.s AND b.id = e.t AND type(r) = e.rel
-            RETURN a.id AS s, b.id AS t, type(r) AS rel, properties(r) AS properties,
+            RETURN a.id AS s, b.id AS t, type(r) AS rel,
+                   {_properties_without_provenance("r")} AS properties,
                    coalesce(r.source_ref_keys, []) AS srk,
                    coalesce(r.source_dataset_ids, []) AS sdi,
                    coalesce(r.source_run_ids, []) AS sri,
@@ -912,7 +915,7 @@ class Neo4jAdapter(GraphDBInterface):
             result[edge] = EdgeDeleteData(
                 edge=edge,
                 edge_text=edge_text,
-                edge_properties=_strip_provenance(properties),
+                edge_properties=properties,
                 source_ref_keys=list(row["srk"]),
                 source_dataset_ids=list(row["sdi"]),
                 source_run_ids=list(row["sri"]),
@@ -1537,11 +1540,11 @@ class Neo4jAdapter(GraphDBInterface):
         """
         query = f"""
            MATCH (n: `{BASE_LABEL}` {{id: $node_id}})--(m: `{BASE_LABEL}`)
-           RETURN DISTINCT properties(m) AS properties
+           RETURN DISTINCT {_properties_without_provenance("m")} AS properties
            """
         try:
             result = await self.query(query, {"node_id": node_id})
-            return [_strip_provenance(row["properties"]) for row in result] if result else []
+            return [row["properties"] for row in result] if result else []
         except Exception as exc:
             logger.error(f"Failed to get neighbors for node {node_id}: {exc}")
             raise
@@ -1563,10 +1566,10 @@ class Neo4jAdapter(GraphDBInterface):
         """
         query = f"""
         MATCH (node: `{BASE_LABEL}`{{id: $node_id}})
-        RETURN node
+        RETURN {_properties_without_provenance("node")} AS node
         """
         results = await self.query(query, {"node_id": node_id})
-        return _strip_provenance(results[0]["node"]) if results else None
+        return results[0]["node"] if results else None
 
     async def get_nodes(self, node_ids: list[str]) -> list[dict[str, Any]]:
         """
@@ -1585,10 +1588,10 @@ class Neo4jAdapter(GraphDBInterface):
         query = f"""
         UNWIND $node_ids AS id
         MATCH (node:`{BASE_LABEL}` {{id: id}})
-        RETURN node
+        RETURN {_properties_without_provenance("node")} AS node
         """
         results = await self.query(query, {"node_ids": node_ids})
-        return [_strip_provenance(result["node"]) for result in results]
+        return [result["node"] for result in results]
 
     async def get_node_ids_by_property(
         self, node_types: list[str], property_name: str, values: list[Any]
@@ -1749,17 +1752,23 @@ class Neo4jAdapter(GraphDBInterface):
 
             - list: A list of connections represented as tuples of details.
         """
-        # result.data() flattens a Relationship to (start_props, type, end_props)
-        # and discards its properties, so they must be returned explicitly.
+        # Each end is returned as its property map, source first, and the
+        # relationship as its type and its properties.
         predecessors_query = f"""
         MATCH (node:`{BASE_LABEL}`)<-[relation]-(neighbour)
         WHERE node.id = $node_id
-        RETURN neighbour, relation, node, properties(relation) AS relation_properties
+        RETURN {_properties_without_provenance("neighbour")} AS source,
+               type(relation) AS relationship_name,
+               properties(relation) AS relation_properties,
+               {_properties_without_provenance("node")} AS target
         """
         successors_query = f"""
         MATCH (node:`{BASE_LABEL}`)-[relation]->(neighbour)
         WHERE node.id = $node_id
-        RETURN node, relation, neighbour, properties(relation) AS relation_properties
+        RETURN {_properties_without_provenance("node")} AS source,
+               type(relation) AS relationship_name,
+               properties(relation) AS relation_properties,
+               {_properties_without_provenance("neighbour")} AS target
         """
 
         predecessors, successors = await asyncio.gather(
@@ -1769,29 +1778,10 @@ class Neo4jAdapter(GraphDBInterface):
 
         connections = []
 
-        for record in predecessors:
-            relation = record["relation"]
-            edge = {"relationship_name": relation[1]}
+        for record in [*predecessors, *successors]:
+            edge = {"relationship_name": record["relationship_name"]}
             edge.update(record["relation_properties"] or {})
-            connections.append(
-                (
-                    _strip_provenance(relation[0]),
-                    edge,
-                    _strip_provenance(relation[2]),
-                )
-            )
-
-        for record in successors:
-            relation = record["relation"]
-            edge = {"relationship_name": relation[1]}
-            edge.update(record["relation_properties"] or {})
-            connections.append(
-                (
-                    _strip_provenance(relation[0]),
-                    edge,
-                    _strip_provenance(relation[2]),
-                )
-            )
+            connections.append((record["source"], edge, record["target"]))
 
         return connections
 
@@ -1945,13 +1935,14 @@ class Neo4jAdapter(GraphDBInterface):
             # not returned as a data node — it has no `id` property either).
             query = (
                 f"MATCH (n:`{BASE_LABEL}`) "
-                "RETURN ID(n) AS id, labels(n) AS labels, properties(n) AS properties"
+                "RETURN ID(n) AS id, labels(n) AS labels, "
+                f"{_properties_without_provenance('n')} AS properties"
             )
             result = await self.query(query)
 
             nodes = []
             for record in result:
-                properties = _strip_provenance(record["properties"])
+                properties = record["properties"]
                 nodes.append(
                     (
                         properties["id"],
@@ -1962,13 +1953,14 @@ class Neo4jAdapter(GraphDBInterface):
             # Retrieve edges
             query = f"""
             MATCH (n:`{BASE_LABEL}`)-[r]->(m:`{BASE_LABEL}`)
-            RETURN ID(n) AS source, ID(m) AS target, TYPE(r) AS type, properties(r) AS properties
+            RETURN ID(n) AS source, ID(m) AS target, TYPE(r) AS type,
+                   {_properties_without_provenance("r")} AS properties
             """
             result = await self.query(query)
 
             edges = []
             for record in result:
-                properties = _strip_provenance(record["properties"])
+                properties = record["properties"]
                 edges.append(
                     (
                         properties["source_node_id"],
@@ -2041,24 +2033,24 @@ class Neo4jAdapter(GraphDBInterface):
             nodes_query = f"""
             MATCH (n:`{BASE_LABEL}`)
             WHERE n.id IN $ids
-            RETURN n.id AS id, properties(n) AS properties
+            RETURN n.id AS id, {_properties_without_provenance("n")} AS properties
             """
             nodes_result = await self.query(nodes_query, {"ids": all_ids})
             nodes = []
             for record in nodes_result:
-                properties = _strip_provenance(record["properties"])
+                properties = record["properties"]
                 nodes.append((properties["id"], properties))
 
             # Step 3: Fetch all edges between collected nodes
             edges_query = f"""
             MATCH (n:`{BASE_LABEL}`)-[r]->(m:`{BASE_LABEL}`)
             WHERE n.id IN $ids AND m.id IN $ids
-            RETURN properties(r) AS properties, TYPE(r) AS type
+            RETURN {_properties_without_provenance("r")} AS properties, TYPE(r) AS type
             """
             edges_result = await self.query(edges_query, {"ids": all_ids})
             edges = []
             for record in edges_result:
-                properties = _strip_provenance(record["properties"])
+                properties = record["properties"]
                 edges.append(
                     (
                         properties["source_node_id"],
@@ -2115,11 +2107,11 @@ class Neo4jAdapter(GraphDBInterface):
         edges_query = f"""
         MATCH (n:`{BASE_LABEL}`)-[r]->(m:`{BASE_LABEL}`)
         WHERE (n.id IN $first AND m.id IN $second) OR (n.id IN $second AND m.id IN $first)
-        RETURN properties(r) AS properties, TYPE(r) AS type
+        RETURN {_properties_without_provenance("r")} AS properties, TYPE(r) AS type
         """
         found = {}
         for record in await self.query(edges_query, {"first": first, "second": second}):
-            properties = _strip_provenance(record["properties"])
+            properties = record["properties"]
             edge = (
                 properties["source_node_id"],
                 properties["target_node_id"],
@@ -2135,13 +2127,13 @@ class Neo4jAdapter(GraphDBInterface):
             f"""
             MATCH (n:`{BASE_LABEL}`)
             WHERE n.id IN $ids
-            RETURN n.id AS id, properties(n) AS properties
+            RETURN n.id AS id, {_properties_without_provenance("n")} AS properties
             """,
             {"ids": ends},
         )
         nodes = []
         for record in nodes_result:
-            properties = _strip_provenance(record["properties"])
+            properties = record["properties"]
             nodes.append((properties["id"], properties))
         return nodes, edges
 
@@ -2161,16 +2153,16 @@ class Neo4jAdapter(GraphDBInterface):
                 logger.warning("No target IDs provided for ID-filtered graph retrieval.")
                 return [], []
 
-            query = """
+            query = f"""
             MATCH ()-[r]-()
             WHERE startNode(r).id IN $target_ids
                OR endNode(r).id IN $target_ids
             WITH DISTINCT r, startNode(r) AS a, endNode(r) AS b
             RETURN
-                properties(a) AS n_properties,
-                properties(b) AS m_properties,
+                {_properties_without_provenance("a")} AS n_properties,
+                {_properties_without_provenance("b")} AS m_properties,
                 type(r) AS type,
-                properties(r) AS properties
+                {_properties_without_provenance("r")} AS properties
             """
 
             result = await self.query(query, {"target_ids": target_ids})
@@ -2179,9 +2171,9 @@ class Neo4jAdapter(GraphDBInterface):
             edges = []
 
             for record in result:
-                n_props = _strip_provenance(record["n_properties"])
-                m_props = _strip_provenance(record["m_properties"])
-                r_props = _strip_provenance(record["properties"])
+                n_props = record["n_properties"]
+                m_props = record["m_properties"]
+                r_props = record["properties"]
                 r_type = record["type"]
 
                 nodes_dict[n_props["id"]] = (n_props["id"], n_props)
@@ -2246,10 +2238,10 @@ class Neo4jAdapter(GraphDBInterface):
                 RETURN
                   [n IN nodes |
                      {{ id: n.id,
-                        properties: properties(n) }}] AS rawNodes,
+                        properties: {_properties_without_provenance("n")} }}] AS rawNodes,
                   [r IN rels  |
                      {{ type: type(r),
-                        properties: properties(r) }}] AS rawRels
+                        properties: {_properties_without_provenance("r")} }}] AS rawRels
                 """
             else:
                 query = f"""
@@ -2269,8 +2261,12 @@ class Neo4jAdapter(GraphDBInterface):
                 WHERE a IN nodes AND b IN nodes
                 WITH nodes, collect(DISTINCT r) AS rels
                 RETURN
-                  [n IN nodes | {{ id: n.id, properties: properties(n) }}] AS rawNodes,
-                  [r IN rels  | {{ type: type(r), properties: properties(r) }}] AS rawRels
+                  [n IN nodes |
+                     {{ id: n.id,
+                        properties: {_properties_without_provenance("n")} }}] AS rawNodes,
+                  [r IN rels  |
+                     {{ type: type(r),
+                        properties: {_properties_without_provenance("r")} }}] AS rawRels
                 """
 
             result = await self.query(query, {"names": node_name})
@@ -2284,13 +2280,13 @@ class Neo4jAdapter(GraphDBInterface):
             # Process nodes
             nodes = []
             for n in raw_nodes:
-                properties = _strip_provenance(n["properties"])
+                properties = n["properties"]
                 nodes.append((properties["id"], properties))
 
             # Process edges
             edges = []
             for r in raw_rels:
-                properties = _strip_provenance(r["properties"])
+                properties = r["properties"]
                 edges.append(
                     (
                         properties["source_node_id"],
@@ -2338,17 +2334,11 @@ class Neo4jAdapter(GraphDBInterface):
         query_nodes = f"""
         MATCH (n)
         WHERE {where_clause}
-        RETURN n.id AS id, labels(n) AS labels, properties(n) AS properties
+        RETURN n.id AS id, labels(n) AS labels, {_properties_without_provenance("n")} AS properties
         """
         result_nodes = await self.query(query_nodes)
 
-        nodes = [
-            (
-                record["id"],
-                _strip_provenance(record["properties"]),
-            )
-            for record in result_nodes
-        ]
+        nodes = [(record["id"], record["properties"]) for record in result_nodes]
 
         if not include_edges:
             return nodes, []
@@ -2356,13 +2346,14 @@ class Neo4jAdapter(GraphDBInterface):
         query_edges = f"""
         MATCH (n)-[r]->(m)
         WHERE {where_clause} AND {where_clause.replace("n.", "m.")}
-        RETURN n.id AS source, m.id AS target, TYPE(r) AS type, properties(r) AS properties
+        RETURN n.id AS source, m.id AS target, TYPE(r) AS type,
+               {_properties_without_provenance("r")} AS properties
         """
         result_edges = await self.query(query_edges)
 
         edges = []
         for record in result_edges:
-            properties = _strip_provenance(record["properties"] or {})
+            properties = record["properties"]
             edges.append(
                 (
                     properties.get("source_node_id", record["source"]),
