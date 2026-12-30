@@ -2150,7 +2150,8 @@ class Neo4jAdapter(GraphDBInterface):
         Retrieve graph data filtered by specific node IDs, including their direct neighbors
         and only edges where one endpoint matches those IDs.
 
-        This version uses a single Cypher query for efficiency.
+        Seeds are matched through the unique id index. Edges are fetched with their
+        endpoint element ids only, then each endpoint's properties are fetched once.
         """
         import time
 
@@ -2161,35 +2162,52 @@ class Neo4jAdapter(GraphDBInterface):
                 logger.warning("No target IDs provided for ID-filtered graph retrieval.")
                 return [], []
 
-            query = """
-            MATCH ()-[r]-()
-            WHERE startNode(r).id IN $target_ids
-               OR endNode(r).id IN $target_ids
-            WITH DISTINCT r, startNode(r) AS a, endNode(r) AS b
+            edge_query = f"""
+            MATCH (s:`{BASE_LABEL}`)
+            WHERE s.id IN $target_ids
+            MATCH (s)-[r]-()
+            WITH DISTINCT r
             RETURN
-                properties(a) AS n_properties,
-                properties(b) AS m_properties,
+                elementId(startNode(r)) AS a_eid,
+                elementId(endNode(r)) AS b_eid,
                 type(r) AS type,
                 properties(r) AS properties
             """
 
-            result = await self.query(query, {"target_ids": target_ids})
+            edge_records = await self.query(edge_query, {"target_ids": target_ids})
 
+            if not edge_records:
+                return [], []
+
+            node_eids = list({record[key] for record in edge_records for key in ("a_eid", "b_eid")})
+            node_query = """
+            MATCH (n)
+            WHERE elementId(n) IN $node_eids
+            RETURN elementId(n) AS eid, properties(n) AS properties
+            """
+            node_records = await self.query(node_query, {"node_eids": node_eids})
+
+            props_by_eid = {
+                record["eid"]: _strip_provenance(record["properties"]) for record in node_records
+            }
             nodes_dict = {}
             edges = []
 
-            for record in result:
-                n_props = _strip_provenance(record["n_properties"])
-                m_props = _strip_provenance(record["m_properties"])
+            for record in edge_records:
+                n_props = props_by_eid.get(record["a_eid"])
+                m_props = props_by_eid.get(record["b_eid"])
+                # An endpoint can be deleted between the two queries.
+                if n_props is None or m_props is None:
+                    continue
+
                 r_props = _strip_provenance(record["properties"])
-                r_type = record["type"]
 
                 nodes_dict[n_props["id"]] = (n_props["id"], n_props)
                 nodes_dict[m_props["id"]] = (m_props["id"], m_props)
 
                 source_id = r_props.get("source_node_id", n_props["id"])
                 target_id = r_props.get("target_node_id", m_props["id"])
-                edges.append((source_id, target_id, r_type, r_props))
+                edges.append((source_id, target_id, record["type"], r_props))
 
             retrieval_time = time.time() - start_time
             logger.info(
