@@ -103,3 +103,26 @@ def test_chunk_by_word_leading_blank_lines_emit_no_paragraph_end(input_text):
     assert "".join(token for token, _ in tokens) == input_text
     for token in (token for token, _ in tokens):
         assert " " not in token.strip(), f"token {token!r} contains spaces"
+
+
+@pytest.mark.parametrize(
+    "input_text,expected_sentences",
+    [
+        pytest.param("वह घर गया। वह सो गया।", ["वह घर गया। ", "वह सो गया।"], id="hindi_danda"),
+        pytest.param(
+            "पहला श्लोक॥ दूसरा श्लोक॥", ["पहला श्लोक॥ ", "दूसरा श्लोक॥"], id="hindi_double_danda"
+        ),
+        pytest.param("وہ گھر گیا۔ وہ سو گیا۔", ["وہ گھر گیا۔ ", "وہ سو گیا۔"], id="urdu_full_stop"),
+        pytest.param(
+            "أين المكتب؟ متى يفتح؟", ["أين المكتب؟ ", "متى يفتح؟"], id="arabic_question_mark"
+        ),
+    ],
+)
+def test_chunk_by_word_non_latin_sentence_endings(input_text, expected_sentences):
+    sentences = [""]
+    for token, token_type in chunk_by_word(input_text):
+        sentences[-1] += token
+        if token_type == "sentence_end":
+            sentences.append("")
+
+    assert sentences == [*expected_sentences, ""]

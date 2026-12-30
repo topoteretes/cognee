@@ -1,7 +1,7 @@
 import re
 from collections.abc import Iterator
 
-SENTENCE_ENDINGS = r"[.;!?…。！？]"
+SENTENCE_ENDINGS = r"[.;!?…。！？।॥۔؟]"
 PARAGRAPH_ENDINGS = r"[\n\r]"
 BLANK_LINE_RE = re.compile(r"(?:\r\n|\r(?!\n)|\n)(?:[ \t]*(?:\r\n|\r(?!\n)|\n))+")
 
