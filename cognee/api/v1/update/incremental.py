@@ -741,7 +741,7 @@ async def incremental_update(
         dataset = await get_authorized_dataset(user, dataset_id, "write")
         await get_authorized_dataset(user, dataset_id, "delete")
     except PermissionDeniedError:
-        raise UnauthorizedDataAccessError(f"Dataset {dataset_id} not accessible.")
+        raise UnauthorizedDataAccessError(f"Dataset {dataset_id} not accessible.") from None
     dataset_data = await get_dataset_data(dataset.id)
     if not any(item.id == data_id for item in dataset_data):
         raise IncrementalUpdateNotPossible(

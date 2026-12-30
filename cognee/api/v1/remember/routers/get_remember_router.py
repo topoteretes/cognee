@@ -691,7 +691,7 @@ def get_remember_router() -> APIRouter:
                 raise HTTPException(
                     status_code=400,
                     detail=f"graph_model is not valid JSON: {parse_err}",
-                )
+                ) from parse_err
 
         try:
             config_to_use = None

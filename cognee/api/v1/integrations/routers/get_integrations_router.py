@@ -364,7 +364,7 @@ def _integration_or_404(provider: str) -> OAuthIntegration:
     try:
         return get_integration(provider)
     except KeyError:
-        raise HTTPException(status_code=404, detail=f"Unknown integration provider: {provider!r}")
+        raise HTTPException(status_code=404, detail=f"Unknown integration provider: {provider!r}") from None
 
 
 async def _credential_or_404(user: User, integration: OAuthIntegration, account_id: str | None):
@@ -498,7 +498,7 @@ async def _add_plugin_key(agent_user_id: UUID, plugin_key: str):
                 "keys. Revoke an old machine's key (GET and DELETE "
                 f"/api/v1/integrations/plugins/{plugin_key}/keys) and try again."
             ),
-        )
+        ) from error
 
 
 def _reject_agent_caller(user: User) -> None:
@@ -581,7 +581,7 @@ def _start_authorization(provider: str, user: User) -> tuple[str, str]:
         raise HTTPException(
             status_code=503,
             detail=f"{provider} integration is not configured on this server.",
-        )
+        ) from None
 
 
 def _set_install_nonce(response: Response, request: Request, provider: str, nonce: str) -> None:
@@ -636,7 +636,7 @@ def _frontend_redirect(integration: OAuthIntegration, outcome: str) -> RedirectR
         raise HTTPException(
             status_code=503,
             detail=f"{integration.provider} integration is not configured on this server.",
-        )
+        ) from None
     return RedirectResponse(url=f"{base}/integrations?{integration.provider}={quote(outcome)}")
 
 
@@ -896,7 +896,7 @@ def get_integrations_router():
                             detail=(
                                 f"Plugin agent for {plugin_key!r} exists but could not be resolved."
                             ),
-                        )
+                        ) from None
 
             new_key = await _add_plugin_key(agent_user.id, plugin_key)
 
@@ -983,7 +983,7 @@ def get_integrations_router():
             try:
                 await delete_api_key(agent_user, key_id)
             except ApiKeyNotFoundError:
-                raise HTTPException(status_code=404, detail="API key not found")
+                raise HTTPException(status_code=404, detail="API key not found") from None
             return PluginKeyRevokeResultDTO(revoked=True)
 
     @integrations_router.delete("/plugins/{plugin_key}")
@@ -1338,10 +1338,10 @@ def get_integrations_router():
         except ResourceParentError as error:
             raise HTTPException(status_code=422, detail=str(error)) from None
         except RateLimitedError as error:
-            raise _rate_limited_http_error(provider, error)
+            raise _rate_limited_http_error(provider, error) from error
         except Exception:
             logger.exception("Could not list %s resources for user %s", provider, user.id)
-            raise HTTPException(status_code=502, detail=f"Could not list {provider} resources")
+            raise HTTPException(status_code=502, detail=f"Could not list {provider} resources") from None
         if resources is None:
             raise HTTPException(status_code=404, detail=f"{provider} has no selectable resources")
 
@@ -1779,7 +1779,7 @@ def get_integrations_router():
                     raise HTTPException(
                         status_code=502,
                         detail=f"{provider} disconnected, but its data could not be deleted",
-                    )
+                    ) from None
             return ConnectionDisconnectResultDTO(
                 disconnected=True, remote_revoke_skipped=remote_revoke_skipped
             )

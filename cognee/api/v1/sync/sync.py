@@ -392,7 +392,7 @@ async def _sync_to_cognee_cloud(
 
     except Exception as e:
         logger.exception("Sync failed")
-        raise ConnectionError(f"Cloud sync failed: {e!s}")
+        raise ConnectionError(f"Cloud sync failed: {e!s}") from e
 
 
 @dataclass
@@ -629,7 +629,7 @@ async def _check_hashes_diff(
 
     except Exception as e:
         logger.exception("Error checking missing hashes")
-        raise ConnectionError(f"Failed to check missing hashes: {e!s}")
+        raise ConnectionError(f"Failed to check missing hashes: {e!s}") from e
 
 
 async def _download_missing_files(
@@ -819,7 +819,7 @@ async def _upload_missing_files(
 
             except Exception as e:
                 logger.exception(f"Error uploading file {file_info.name}")
-                raise ConnectionError(f"Upload failed for {file_info.name}: {e!s}")
+                raise ConnectionError(f"Upload failed for {file_info.name}: {e!s}") from e
 
     logger.info(f"All {uploaded_count} files uploaded successfully: {total_bytes_uploaded} bytes")
     return total_bytes_uploaded

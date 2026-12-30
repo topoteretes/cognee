@@ -275,10 +275,10 @@ async def begin_recall_stream(run_recall: Callable[[], Awaitable[Any]]) -> Recal
     first_event: StreamEvent | None = None
     try:
         first_event = await iterator.__anext__()
-    except StopAsyncIteration:
+    except StopAsyncIteration as stop:
         # Closed without emitting anything: either the recall failed, or it
         # answered without streaming. Surface a failure now, while a status code
         # is still possible; a successful payload becomes `final` in the relay.
         if task.done() and task.exception() is not None:
-            raise task.exception()
+            raise task.exception() from stop
     return RecallStream(task, sink, iterator, first_event)
