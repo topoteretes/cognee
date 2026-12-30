@@ -38,6 +38,10 @@ def get_parsed_path(file_path: str) -> str:
                     # This is a UNC path like ///server/share, convert to //server/share
                     parsed_path = parsed_path[1:]
             else:  # Unix-like systems
+                if parsed_url.netloc and parsed_url.netloc.lower() != "localhost":
+                    raise ValueError(
+                        f"Non-local file URI host is not supported on Unix: {parsed_url.netloc}"
+                    )
                 parsed_path = parsed_url.path
         else:
             # For non-file URLs, use the path as-is
