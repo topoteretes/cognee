@@ -102,6 +102,7 @@ EVENT_ALLOWLIST = (
     "GLiNER Runtime Install Started",
     "GLiNER Runtime Install Completed",
     "GLiNER Runtime Install Failed",
+    "GLiNER Runtime Install Cancelled",
     "Pipeline Run Started",
     "Pipeline Run Completed",
     "Pipeline Run Errored",
