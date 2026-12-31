@@ -465,3 +465,35 @@ async def test_install_events_carry_no_paths_urls_or_messages(events):
         flat = repr(properties)
         for leak in ("/home/alice", "mirror.internal", "secret", _sys.prefix, _sys.executable):
             assert leak not in flat
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_caller_is_reported_and_the_install_outcome_still_is(events):
+    installing = threading.Event()
+    release = threading.Event()
+
+    def slow_install(index_url, on_start):
+        on_start()
+        installing.set()
+        assert release.wait(5)
+        return install.InstallOutcome("pip", ["torch", "gliner2"], "2.9.1+cpu", 42)
+
+    with (
+        patch.object(install, "gliner_runtime_installed", return_value=False),
+        patch.object(install, "install_gliner_runtime", side_effect=slow_install),
+    ):
+        ensure = asyncio.create_task(
+            cognify_config_module.ensure_extractor_runtime("gliner_demo", _config())
+        )
+        await asyncio.to_thread(installing.wait, 5)
+        ensure.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ensure
+        release.set()
+        await asyncio.gather(*cognify_config_module._gliner_install_tasks)
+
+    assert [name for name, _ in events] == [
+        "GLiNER Runtime Install Started",
+        "GLiNER Runtime Install Cancelled",
+        "GLiNER Runtime Install Completed",
+    ]

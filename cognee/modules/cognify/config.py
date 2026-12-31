@@ -256,6 +256,15 @@ def resolve_extractor(
 GLINER_INSTALL_STARTED_EVENT = "GLiNER Runtime Install Started"
 GLINER_INSTALL_COMPLETED_EVENT = "GLiNER Runtime Install Completed"
 GLINER_INSTALL_FAILED_EVENT = "GLiNER Runtime Install Failed"
+GLINER_INSTALL_CANCELLED_EVENT = "GLiNER Runtime Install Cancelled"
+# Strong references: a task whose caller was cancelled must survive until it reports.
+_gliner_install_tasks: set = set()
+
+
+def _forget_install_task(task) -> None:
+    _gliner_install_tasks.discard(task)
+    if not task.cancelled():
+        task.exception()  # mark as retrieved if the caller already left
 
 
 def _gliner_install_properties(config: CognifyConfig) -> dict:
@@ -326,46 +335,56 @@ async def ensure_extractor_runtime(extractor: str, config: CognifyConfig) -> Non
         except concurrent.futures.TimeoutError:  # a distinct class on Python 3.10
             pass
 
+    async def install_and_report() -> None:
+        try:
+            outcome = await asyncio.to_thread(
+                install_gliner_runtime, config.gliner_torch_index_url, on_start
+            )
+        except GlinerInstallError as error:
+            send_telemetry(
+                GLINER_INSTALL_FAILED_EVENT,
+                "sdk",
+                additional_properties={
+                    **properties,
+                    "failed_step": error.step,
+                    "installer": error.installer,
+                    "exception_type": type(error.__cause__ or error).__name__,
+                },
+            )
+            raise
+        except Exception as error:
+            send_telemetry(
+                GLINER_INSTALL_FAILED_EVENT,
+                "sdk",
+                additional_properties={
+                    **properties,
+                    "failed_step": "unexpected",
+                    "exception_type": type(error).__name__,
+                },
+            )
+            raise
+        if not outcome.installed:
+            return  # another caller installed it while this one waited on the lock
+        send_telemetry(
+            GLINER_INSTALL_COMPLETED_EVENT,
+            "sdk",
+            additional_properties={
+                **properties,
+                "installer": outcome.installer,
+                "installed": outcome.installed,
+                "torch_version": outcome.torch_version,
+                "duration_seconds": outcome.seconds,
+            },
+        )
+
+    task = asyncio.create_task(install_and_report())
+    _gliner_install_tasks.add(task)
+    task.add_done_callback(_forget_install_task)
     try:
-        outcome = await asyncio.to_thread(
-            install_gliner_runtime, config.gliner_torch_index_url, on_start
-        )
-    except GlinerInstallError as error:
-        send_telemetry(
-            GLINER_INSTALL_FAILED_EVENT,
-            "sdk",
-            additional_properties={
-                **properties,
-                "failed_step": error.step,
-                "installer": error.installer,
-                "exception_type": type(error.__cause__ or error).__name__,
-            },
-        )
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        send_telemetry(GLINER_INSTALL_CANCELLED_EVENT, "sdk", additional_properties=properties)
         raise
-    except Exception as error:
-        send_telemetry(
-            GLINER_INSTALL_FAILED_EVENT,
-            "sdk",
-            additional_properties={
-                **properties,
-                "failed_step": "unexpected",
-                "exception_type": type(error).__name__,
-            },
-        )
-        raise
-    if not outcome.installed:
-        return  # another caller installed it while this one waited on the lock
-    send_telemetry(
-        GLINER_INSTALL_COMPLETED_EVENT,
-        "sdk",
-        additional_properties={
-            **properties,
-            "installer": outcome.installer,
-            "installed": outcome.installed,
-            "torch_version": outcome.torch_version,
-            "duration_seconds": outcome.seconds,
-        },
-    )
 
 
 def default_pipeline_needs_llm(extractor: str) -> bool:
