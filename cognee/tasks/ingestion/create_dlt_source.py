@@ -1,7 +1,9 @@
 import csv
+import glob
 import ipaddress
 import os
 import re
+from pathlib import Path
 
 from cognee.shared.logging_utils import get_logger
 
@@ -648,6 +650,9 @@ def create_dlt_source_from_csv(csv_path: str, source_name: str | None = None):
     The delimiter is detected from the file (see :func:`detect_csv_delimiter`)
     and forwarded to pandas through dlt's ``read_csv`` — semicolon, tab, and
     pipe files load as tables instead of failing on a ragged comma split.
+
+    Cells are read as text so values such as ``0042``, ``02079460018`` and
+    ``NA`` keep their exact spelling; only empty cells become null.
     """
     from dlt.sources.filesystem import filesystem, read_csv
 
@@ -655,9 +660,14 @@ def create_dlt_source_from_csv(csv_path: str, source_name: str | None = None):
     filename = os.path.basename(csv_path)
 
     source = filesystem(
-        bucket_url=f"file://{parent_dir}",
-        file_glob=filename,
-    ) | read_csv(sep=detect_csv_delimiter(csv_path))
+        bucket_url=Path(parent_dir).as_uri(),
+        file_glob=glob.escape(filename),
+    ) | read_csv(
+        sep=detect_csv_delimiter(csv_path),
+        dtype=str,
+        keep_default_na=False,
+        na_values=[""],
+    )
     # A piped read_csv resource is otherwise always named "_read_csv", and the
     # manifest identity is seeded from (dataset, source name) — every CSV in a
     # dataset would collapse into one identity. Name per file instead.

@@ -30,6 +30,7 @@ from cognee.infrastructure.loaders.create_loader_engine import create_loader_eng
 from cognee.infrastructure.loaders.external.dlt_csv_loader import DltCsvLoader  # noqa: E402
 from cognee.infrastructure.loaders.LoaderInterface import LoaderResult  # noqa: E402
 from cognee.modules.ingestion.exceptions import IngestionError  # noqa: E402
+from cognee.tasks.ingestion.create_dlt_source import create_dlt_source_from_csv  # noqa: E402
 from cognee.tasks.ingestion.data_item import DataItem  # noqa: E402
 
 CSV_BYTES = b"id,name\n1,Ada\n2,Alan\n"
@@ -124,6 +125,30 @@ class TestLoad:
             await DltCsvLoader().load(csv_file)
 
     @pytest.mark.asyncio
+    async def test_csv_cells_keep_their_text(self, tmp_path, staging):
+        path = tmp_path / "staff.csv"
+        path.write_text(
+            "badge,name,phone,region,desk\n"
+            "0042,Priya Shah,02079460018,NA,E-007\n"
+            "0311,Ada Cole,,APAC,E-021\n",
+            encoding="utf-8",
+        )
+        source = create_dlt_source_from_csv(str(path))
+        rows = await ingest_dlt_source_module.ingest_dlt_source(
+            source,
+            "brain",
+            uuid4(),
+            primary_key="badge",
+            write_disposition="replace",
+        )
+        by_badge = {row.row_data["badge"]: row.row_data for row in rows}
+
+        assert set(by_badge) == {"0042", "0311"}
+        assert by_badge["0042"]["phone"] == "02079460018"
+        assert by_badge["0042"]["region"] == "NA"
+        assert by_badge["0311"]["phone"] is None
+
+    @pytest.mark.asyncio
     async def test_empty_source_fails_loudly(self, csv_file, monkeypatch):
         monkeypatch.setattr(
             ingest_dlt_source_module, "ingest_dlt_source", AsyncMock(return_value=[])
@@ -135,3 +160,30 @@ class TestLoad:
             await DltCsvLoader().load(
                 csv_file, dataset_name="ds", dataset_id=uuid4(), user=SimpleNamespace(id=uuid4())
             )
+
+
+def test_create_dlt_source_escapes_glob_metacharacters(tmp_path, monkeypatch):
+    csv_path = tmp_path / "data[1].csv"
+    csv_path.write_text("id,name\n1,Ada\n", encoding="utf-8")
+    captured = {}
+
+    class FakeSource:
+        def __or__(self, other):
+            return self
+
+        def with_name(self, name):
+            return self
+
+    import dlt.sources.filesystem as dlt_filesystem
+
+    def fake_filesystem(**kwargs):
+        captured.update(kwargs)
+        return FakeSource()
+
+    def fake_read_csv(**kwargs):
+        return FakeSource()
+
+    monkeypatch.setattr(dlt_filesystem, "filesystem", fake_filesystem)
+    monkeypatch.setattr(dlt_filesystem, "read_csv", fake_read_csv)
+    create_dlt_source_from_csv(str(csv_path))
+    assert captured["file_glob"] == "data[[]1].csv"
