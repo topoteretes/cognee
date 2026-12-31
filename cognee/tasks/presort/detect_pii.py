@@ -64,7 +64,21 @@ FILENAME_HINTS: dict = {
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PHONE_RE = re.compile(r"\+\d{1,3}[\s./-]?\(?\d{1,4}\)?(?:[\s./-]?\d{2,4}){2,4}")
-_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
+# Electronic format (no spaces) and the paper format IBANs are printed in:
+# groups of four separated by single spaces, e.g. "DE89 3704 0044 0532 0130 00".
+# The paper-format branches keep the compact length within the IBAN range of
+# 15-34 characters: 2 groups of four need a final group of exactly 3 (15),
+# 3-6 groups may end with 1-3 (16-31), and 7 groups may end with at most 2
+# (32-34). Longest branch first so a 32-34 character IBAN is not truncated
+# to its first 6 groups. Case-insensitive: iban_valid() uppercases before
+# the mod-97 check, and a lowercase IBAN in a document is still PII.
+_IBAN_RE = re.compile(
+    r"\b[A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}"
+    r"|(?: [A-Z0-9]{4}){7}(?: [A-Z0-9]{1,2})?"
+    r"|(?: [A-Z0-9]{4}){3,6}(?: [A-Z0-9]{1,3})?"
+    r"|(?: [A-Z0-9]{4}){2} [A-Z0-9]{3})\b",
+    re.IGNORECASE,
+)
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _CARD_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
 # Credential shapes, adapted from scrub_error._SCRUB_PATTERNS.
@@ -100,9 +114,29 @@ def luhn_valid(digits: str) -> bool:
 
 
 def iban_valid(candidate: str) -> bool:
-    rearranged = candidate[4:] + candidate[:4]
+    compact = candidate.replace(" ", "").upper()
+    if not re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", compact):
+        return False
+    rearranged = compact[4:] + compact[:4]
     digits = "".join(str(int(char, 36)) for char in rearranged)
     return int(digits) % 97 == 1
+
+
+def _find_ibans(text: str) -> list[str]:
+    """IBANs in ``text``, electronic or paper (space-grouped) format.
+
+    The paper-format pattern can swallow one group too many when a short
+    word follows the IBAN ("... 0130 00 EUR" is also a candidate ending in
+    the trailing group), so a candidate that fails mod-97 is retried
+    without its last space-separated group before being dropped.
+    """
+    ibans = []
+    for candidate in _IBAN_RE.findall(text):
+        while candidate and not iban_valid(candidate):
+            candidate = candidate.rpartition(" ")[0]
+        if candidate:
+            ibans.append(candidate)
+    return ibans
 
 
 def scan_filename(record: FileRecord) -> list[PiiFinding]:
@@ -145,7 +179,7 @@ def scan_content(record: FileRecord, text: str) -> list[PiiFinding]:
     if phones:
         add("phone_number", "low", phones[0], f"{len(phones)} phone number(s)")
 
-    ibans = [candidate for candidate in _IBAN_RE.findall(text) if iban_valid(candidate)]
+    ibans = _find_ibans(text)
     if ibans:
         add("bank_account", "high", ibans[0], f"{len(ibans)} IBAN(s)")
 
