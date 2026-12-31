@@ -50,6 +50,10 @@ def test_iban():
         # A short word after a paper-format IBAN whose length is a multiple
         # of four must not be swallowed into the candidate.
         "Pay BE68 5390 0754 7034 EUR please.",
+        # Lowercase IBANs are still PII, in either format.
+        "IBAN: de89 3704 0044 0532 0130 00.",
+        "IBAN: de89370400440532013000.",
+        "IBAN: gb29 nwbk 6016 1331 9268 19.",
     ],
 )
 def test_content_detects_paper_format_iban(text):

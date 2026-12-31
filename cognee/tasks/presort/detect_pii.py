@@ -70,12 +70,14 @@ _PHONE_RE = re.compile(r"\+\d{1,3}[\s./-]?\(?\d{1,4}\)?(?:[\s./-]?\d{2,4}){2,4}"
 # 15-34 characters: 2 groups of four need a final group of exactly 3 (15),
 # 3-6 groups may end with 1-3 (16-31), and 7 groups may end with at most 2
 # (32-34). Longest branch first so a 32-34 character IBAN is not truncated
-# to its first 6 groups.
+# to its first 6 groups. Case-insensitive: iban_valid() uppercases before
+# the mod-97 check, and a lowercase IBAN in a document is still PII.
 _IBAN_RE = re.compile(
     r"\b[A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}"
     r"|(?: [A-Z0-9]{4}){7}(?: [A-Z0-9]{1,2})?"
     r"|(?: [A-Z0-9]{4}){3,6}(?: [A-Z0-9]{1,3})?"
-    r"|(?: [A-Z0-9]{4}){2} [A-Z0-9]{3})\b"
+    r"|(?: [A-Z0-9]{4}){2} [A-Z0-9]{3})\b",
+    re.IGNORECASE,
 )
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _CARD_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
