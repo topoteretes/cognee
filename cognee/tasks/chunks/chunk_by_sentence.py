@@ -87,9 +87,10 @@ def chunk_by_sentence(
         elif word_type in ["paragraph_end", "sentence_end"]:
             sentence += word
             sentence_size += word_size
-            paragraph_id = uuid4() if word_type == "paragraph_end" else paragraph_id
 
             yield (paragraph_id, sentence, sentence_size, word_type_state)
+            if word_type == "paragraph_end":
+                paragraph_id = uuid4()
             sentence = ""
             sentence_size = 0
         else:
