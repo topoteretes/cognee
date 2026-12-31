@@ -68,3 +68,13 @@ def test_paragraph_chunk_long_input(input_text, maximum_length):
     assert chunks, "an oversized trailing run must still produce a chunk"
     reconstructed_text = "".join(chunk[1] for chunk in chunks)
     assert reconstructed_text == input_text, "no text may be lost"
+
+
+@pytest.mark.parametrize("separator", ["\n\n", "\r\n\r\n"])
+def test_paragraph_ids_change_only_between_paragraphs(separator):
+    text = f"One. Two.{separator}Three. Four."
+    first, second, third, fourth = [chunk[0] for chunk in chunk_by_sentence(text)]
+
+    assert first == second
+    assert second != third
+    assert third == fourth
