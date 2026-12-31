@@ -160,3 +160,30 @@ class TestLoad:
             await DltCsvLoader().load(
                 csv_file, dataset_name="ds", dataset_id=uuid4(), user=SimpleNamespace(id=uuid4())
             )
+
+
+def test_create_dlt_source_escapes_glob_metacharacters(tmp_path, monkeypatch):
+    csv_path = tmp_path / "data[1].csv"
+    csv_path.write_text("id,name\n1,Ada\n", encoding="utf-8")
+    captured = {}
+
+    class FakeSource:
+        def __or__(self, other):
+            return self
+
+        def with_name(self, name):
+            return self
+
+    import dlt.sources.filesystem as dlt_filesystem
+
+    def fake_filesystem(**kwargs):
+        captured.update(kwargs)
+        return FakeSource()
+
+    def fake_read_csv(**kwargs):
+        return FakeSource()
+
+    monkeypatch.setattr(dlt_filesystem, "filesystem", fake_filesystem)
+    monkeypatch.setattr(dlt_filesystem, "read_csv", fake_read_csv)
+    create_dlt_source_from_csv(str(csv_path))
+    assert captured["file_glob"] == "data[[]1].csv"

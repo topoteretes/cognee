@@ -1,4 +1,5 @@
 import csv
+import glob
 import ipaddress
 import os
 import re
@@ -660,7 +661,7 @@ def create_dlt_source_from_csv(csv_path: str, source_name: str | None = None):
 
     source = filesystem(
         bucket_url=Path(parent_dir).as_uri(),
-        file_glob=filename,
+        file_glob=glob.escape(filename),
     ) | read_csv(
         sep=detect_csv_delimiter(csv_path),
         dtype=str,
