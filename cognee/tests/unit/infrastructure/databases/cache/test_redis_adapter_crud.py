@@ -863,3 +863,22 @@ async def test_delete_session_context_entry_missing_returns_false(adapter):
     await adapter.create_session_context_entry("u1", "s1", {"id": "c1", "kind": "context"})
     assert await adapter.delete_session_context_entry("u1", "s1", "missing") is False
     assert len(await adapter.get_session_context_entries("u1", "s1")) == 1
+
+
+@pytest.mark.asyncio
+async def test_get_agent_trace_session_open_ended_and_empty_range(adapter):
+    """start without end reads to the tail; an empty range returns nothing."""
+    for index in range(3):
+        await adapter.append_agent_trace_step(
+            "u1",
+            "s1",
+            trace_id=f"t{index}",
+            origin_function="plan_trip",
+            status="success",
+            session_feedback=f"step {index}.",
+        )
+
+    entries = await adapter.get_agent_trace_session("u1", "s1", start=1)
+    assert [entry.trace_id for entry in entries] == ["t1", "t2"]
+    assert await adapter.get_agent_trace_session("u1", "s1", start=0, end=0) == []
+    assert await adapter.get_agent_trace_session("u1", "s1", start=2, end=2) == []
