@@ -487,6 +487,19 @@ async def get_search_type_retriever_instance(
         # If it exists unpack the retriever class and its initialization arguments
         retriever_cls, retriever_args = retriever_info
 
+        # A per-call feedback_influence on a type that never reads it looks like
+        # feedback that changed nothing. The configured default reaches every
+        # search, so only a value that differs from it is reported.
+        if (
+            (feedback_influence or 0.0) > 0
+            and feedback_influence != get_base_config().default_feedback_influence
+            and "feedback_influence" not in retriever_args
+        ):
+            logger.warning(
+                f"feedback_influence={feedback_influence} has no effect on {query_type.value}: "
+                "only the graph completion search types rank by feedback weights."
+            )
+
         retriever_instance = retriever_cls(**retriever_args)
 
     return retriever_instance

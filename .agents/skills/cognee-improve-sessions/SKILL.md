@@ -158,6 +158,12 @@ There is no debounce timer: held-back entries wait for the next
 - **A plain `improve(dataset)` often does nothing.** Without `session_ids`,
   only stages 9–10 can run, and both are off by default. Result: every
   stage `skipped`. That is expected, not an error.
+- **Feedback ratings only reach graph completion.** Stage 1 moves
+  `feedback_weight` on everything in a rated answer's context, and only the
+  graph completion search types read it, with `feedback_influence` above 0.
+  `CHUNKS` and the other types ignore it. What a rating moved is in the
+  entry's `memify_metadata`. See "Feedback ranking" in
+  `docs/retrieval-internals.md` before picking a `feedback_influence`.
 - **A session's node set is pinned once.** The first write carrying
   `node_set` fixes it for the session; a different set is a 409, start a
   new session instead. Bridged Q&A, traces and lessons carry the set, user
