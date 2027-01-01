@@ -1959,10 +1959,12 @@ class Neo4jAdapter(GraphDBInterface):
                     )
                 )
 
-            # Retrieve edges
+            # Retrieve edges. The ends come from the nodes the edge connects: the
+            # source_node_id / target_node_id properties are a copy that only
+            # add_edges stamps, so an edge written another way has none.
             query = f"""
             MATCH (n:`{BASE_LABEL}`)-[r]->(m:`{BASE_LABEL}`)
-            RETURN ID(n) AS source, ID(m) AS target, TYPE(r) AS type, properties(r) AS properties
+            RETURN n.id AS source, m.id AS target, TYPE(r) AS type, properties(r) AS properties
             """
             result = await self.query(query)
 
@@ -1971,8 +1973,8 @@ class Neo4jAdapter(GraphDBInterface):
                 properties = _strip_provenance(record["properties"])
                 edges.append(
                     (
-                        properties["source_node_id"],
-                        properties["target_node_id"],
+                        record["source"],
+                        record["target"],
                         record["type"],
                         properties,
                     )
@@ -2003,6 +2005,8 @@ class Neo4jAdapter(GraphDBInterface):
 
         Every node looked up by id carries the base label: the id index is on
         that label, and a match without it scans every node of the graph.
+
+        An edge's ends are read from the nodes it connects, as in get_graph_data().
         """
         import time
 
@@ -2053,7 +2057,7 @@ class Neo4jAdapter(GraphDBInterface):
             edges_query = f"""
             MATCH (n:`{BASE_LABEL}`)-[r]->(m:`{BASE_LABEL}`)
             WHERE n.id IN $ids AND m.id IN $ids
-            RETURN properties(r) AS properties, TYPE(r) AS type
+            RETURN n.id AS source, m.id AS target, TYPE(r) AS type, properties(r) AS properties
             """
             edges_result = await self.query(edges_query, {"ids": all_ids})
             edges = []
@@ -2061,8 +2065,8 @@ class Neo4jAdapter(GraphDBInterface):
                 properties = _strip_provenance(record["properties"])
                 edges.append(
                     (
-                        properties["source_node_id"],
-                        properties["target_node_id"],
+                        record["source"],
+                        record["target"],
                         record["type"],
                         properties,
                     )
@@ -2115,14 +2119,14 @@ class Neo4jAdapter(GraphDBInterface):
         edges_query = f"""
         MATCH (n:`{BASE_LABEL}`)-[r]->(m:`{BASE_LABEL}`)
         WHERE (n.id IN $first AND m.id IN $second) OR (n.id IN $second AND m.id IN $first)
-        RETURN properties(r) AS properties, TYPE(r) AS type
+        RETURN n.id AS source, m.id AS target, TYPE(r) AS type, properties(r) AS properties
         """
         found = {}
         for record in await self.query(edges_query, {"first": first, "second": second}):
             properties = _strip_provenance(record["properties"])
             edge = (
-                properties["source_node_id"],
-                properties["target_node_id"],
+                record["source"],
+                record["target"],
                 record["type"],
                 properties,
             )
@@ -2248,7 +2252,9 @@ class Neo4jAdapter(GraphDBInterface):
                      {{ id: n.id,
                         properties: properties(n) }}] AS rawNodes,
                   [r IN rels  |
-                     {{ type: type(r),
+                     {{ source: startNode(r).id,
+                        target: endNode(r).id,
+                        type: type(r),
                         properties: properties(r) }}] AS rawRels
                 """
             else:
@@ -2270,7 +2276,11 @@ class Neo4jAdapter(GraphDBInterface):
                 WITH nodes, collect(DISTINCT r) AS rels
                 RETURN
                   [n IN nodes | {{ id: n.id, properties: properties(n) }}] AS rawNodes,
-                  [r IN rels  | {{ type: type(r), properties: properties(r) }}] AS rawRels
+                  [r IN rels  |
+                     {{ source: startNode(r).id,
+                        target: endNode(r).id,
+                        type: type(r),
+                        properties: properties(r) }}] AS rawRels
                 """
 
             result = await self.query(query, {"names": node_name})
@@ -2293,8 +2303,8 @@ class Neo4jAdapter(GraphDBInterface):
                 properties = _strip_provenance(r["properties"])
                 edges.append(
                     (
-                        properties["source_node_id"],
-                        properties["target_node_id"],
+                        r["source"],
+                        r["target"],
                         r["type"],
                         properties,
                     )
