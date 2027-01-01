@@ -133,7 +133,11 @@ async def run_pipeline_as_background_process(
     try:
         for dataset in datasets:
             call_params = dict(params)
-            if "datasets" in call_params:
+            if callable(pipeline):
+                # Scope every primed run to this dataset, including when
+                # `datasets` was resolved above rather than passed in:
+                # otherwise each iteration re-resolves all datasets and
+                # blocks on the first dataset's lock (deadlock).
                 call_params["datasets"] = dataset
             pipeline_run = pipeline(**call_params) if callable(pipeline) else pipeline
             pipeline_list.append(pipeline_run)

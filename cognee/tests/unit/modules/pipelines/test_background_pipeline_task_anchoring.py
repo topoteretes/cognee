@@ -111,3 +111,32 @@ async def test_failed_handoff_closes_already_started_runs():
     with pytest.raises(ValueError, match="second dataset"):
         await run_pipeline_as_background_process(pipeline, datasets=["first", "second"])
     assert set(closed) == {"first", "second"}
+
+
+@pytest.mark.asyncio
+async def test_background_pipeline_scopes_each_resolved_dataset_when_datasets_omitted(monkeypatch):
+    # Regression: with `datasets` omitted, each primed run must still be
+    # scoped to one resolved dataset; unscoped runs re-resolve every dataset
+    # and deadlock on the first dataset's lock.
+    monkeypatch.setattr(pipeline_execution_mode, "push_to_queue", lambda *a, **k: None)
+    monkeypatch.setattr(
+        pipeline_execution_mode,
+        "get_authorized_existing_datasets",
+        AsyncMock(
+            return_value=[SimpleNamespace(id="ds1"), SimpleNamespace(id="ds2")]
+        ),
+    )
+
+    seen = []
+
+    async def pipeline(**kwargs):
+        seen.append(kwargs.get("datasets"))
+        yield _FakeRunInfo(dataset_id=kwargs.get("datasets"))
+
+    started = await run_pipeline_as_background_process(
+        pipeline, user=SimpleNamespace(id="test-user-id")
+    )
+    await asyncio.gather(*list(pipeline_execution_mode._BACKGROUND_PIPELINE_TASKS))
+
+    assert seen == ["ds1", "ds2"]
+    assert set(started) == {"ds1", "ds2"}
