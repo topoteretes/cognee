@@ -25,7 +25,7 @@ async def test_every_id_lookup_of_a_neighborhood_read_carries_the_base_label(edg
                 {"id": "document", "properties": {"id": "document", "type": "TextDocument"}},
                 {"id": "chunk", "properties": {"id": "chunk", "type": "DocumentChunk"}},
             ],
-            [{"properties": edge, "type": "is_part_of"}],
+            [{"source": "chunk", "target": "document", "properties": edge, "type": "is_part_of"}],
         ]
     )
 
