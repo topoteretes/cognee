@@ -494,6 +494,48 @@ async def test_graph_search_retrievers_receive_feedback_influence(search_type, e
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "search_type", [SearchType.CHUNKS, SearchType.CHUNKS_LEXICAL, SearchType.RAG_COMPLETION]
+)
+async def test_feedback_influence_on_a_type_that_ignores_it_is_logged(search_type, caplog):
+    import cognee.modules.search.methods.get_search_type_retriever_instance as mod
+
+    with caplog.at_level("WARNING"):
+        await mod.get_search_type_retriever_instance(
+            search_type, query_text="q", feedback_influence=0.9
+        )
+
+    assert f"feedback_influence=0.9 has no effect on {search_type.value}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_feedback_influence_is_not_reported_where_it_is_read_or_unset(caplog):
+    import cognee.modules.search.methods.get_search_type_retriever_instance as mod
+
+    with caplog.at_level("WARNING"):
+        await mod.get_search_type_retriever_instance(
+            SearchType.GRAPH_COMPLETION, query_text="q", feedback_influence=0.9
+        )
+        await mod.get_search_type_retriever_instance(SearchType.CHUNKS, query_text="q")
+
+    assert "has no effect" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_configured_default_feedback_influence_is_not_reported(monkeypatch, caplog):
+    import cognee.modules.search.methods.get_search_type_retriever_instance as mod
+
+    monkeypatch.setattr(mod.get_base_config(), "default_feedback_influence", 0.3)
+
+    with caplog.at_level("WARNING"):
+        await mod.get_search_type_retriever_instance(
+            SearchType.CHUNKS, query_text="q", feedback_influence=0.3
+        )
+
+    assert "has no effect" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_graph_search_retrievers_default_triplet_penalty_is_updated():
     import cognee.modules.search.methods.get_search_type_retriever_instance as mod
 

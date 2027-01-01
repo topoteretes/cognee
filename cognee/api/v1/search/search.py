@@ -249,8 +249,10 @@ async def search(
             default 6.5). Rejected on HYBRID_COMPLETION like ``wide_search_top_k``.
 
         feedback_influence: Weight of learned user feedback in graph ranking (default from
-            DEFAULT_FEEDBACK_INFLUENCE, 0.0). Above 0, HYBRID_COMPLETION defers to
-            GRAPH_COMPLETION.
+            DEFAULT_FEEDBACK_INFLUENCE, 0.0), from 0 to 1: the share of a triplet's score
+            that comes from ratings instead of relevance. Only the graph completion types
+            read it. Above 0, HYBRID_COMPLETION defers to GRAPH_COMPLETION, and the other
+            types ignore it with a logged warning.
 
         verbose: Return every result field per dataset (``text_result``, ``context_result``,
             ``objects_result``, ``user_prompt_result``, ``system_prompt_result``,

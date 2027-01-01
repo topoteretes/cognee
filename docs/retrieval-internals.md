@@ -44,6 +44,20 @@ Key files:
 - `cognee/modules/retrieval/context_providers/TripletSearchContextProvider.py`
 - `cognee/modules/search/types/SearchType.py`
 
+## Feedback ranking
+
+A rating on an answer (`cognee.session.add_feedback`, 1 to 5) changes ranking in two steps.
+
+**Write.** `improve(session_ids=[...])` moves the `feedback_weight` (0.5 when unrated) of every node and edge in the rated answer's retrieved context toward `(score - 1) / 4` by `IMPROVE_FEEDBACK_ALPHA` (0.1): one 5 moves 0.5 to 0.55, one 1 moves it to 0.45, a 3 moves nothing, and a rating inferred from the user's next message moves at half that rate. The whole context is credited, not the part the answer relied on, so records retrieved together move together and a rating cannot tell two lookalike records apart. Each rated entry from `cognee.session.get_session()` lists what moved in `memify_metadata`: `feedback_weights_applied_node_ids`, `feedback_weights_applied_edge_ids`, `feedback_weights_applied_score`, and `feedback_weights_pruned_ids` (ids not found in the dataset's graph).
+
+**Read.** Only the graph completion types and `AGENTIC_COMPLETION` rank by the weight, and only when `feedback_influence` (per call, or `DEFAULT_FEEDBACK_INFLUENCE`) is above 0. `HYBRID_COMPLETION` then answers through `GRAPH_COMPLETION`, and every other type (`CHUNKS`, `CHUNKS_LEXICAL`, `RAG_COMPLETION`, ...) ignores it and logs a warning for a per-call value. So compare a ranking before and after feedback on the same graph completion type, not against a chunk search.
+
+The same `improve()` run stores the session's Q&A and its summary in the dataset as documents. They hold the questions that were asked, so an unscoped search for one of those questions can return them ahead of the source records. Give the records a `node_set` and search with `node_name` to keep session content out of a comparison.
+
+Each of a triplet's three elements (two nodes, one edge) is scored as `(1 - f) * distance + 2 * f * (1 - feedback_weight)` where `distance` is the element's vector distance scaled by its importance weight and `f` is `feedback_influence` (`CogneeGraph._calculate_query_top_triplet_importances`). `f` is therefore the share of the score that comes from ratings instead of from relevance. At 0.9 one rating of 5 lowers an element's score by 0.09 while a relevance gap of 0.34 counts as 0.034, so a single rating outranks almost any difference in relevance. At 0.2 the same rating is worth 0.02 and the same gap 0.27, so ratings only reorder near-ties until many agree.
+
+Feedback is a statistical signal. To make specific records come back every time, scope the search instead: ingest them with a `node_set` and search with `node_name`, which chunk and graph types apply as a filter.
+
 ## Session Search Modes
 
 A session search (a `search()` with an active session cache) runs in one of two modes, chosen deployment-wide by `SESSION_SEARCH_MODE`. There is no per-request override.

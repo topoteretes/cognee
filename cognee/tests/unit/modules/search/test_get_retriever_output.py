@@ -725,7 +725,10 @@ async def test_hybrid_deferral_to_graph_completion_is_logged_as_a_warning(caplog
         )
 
     assert effective is SearchType.GRAPH_COMPLETION
-    assert "HYBRID_COMPLETION is not available for this search" in caplog.text
+    assert (
+        "HYBRID_COMPLETION is not available for this search "
+        "(DocumentChunk_text collection missing)" in caplog.text
+    )
 
 
 @pytest.mark.asyncio

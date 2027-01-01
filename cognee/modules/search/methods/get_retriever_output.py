@@ -59,8 +59,8 @@ async def _effective_search_type(
             )
         if reason:
             logger.warning(
-                f"{resolved.value} is not available for this search; answering with "
-                f"{SearchType.GRAPH_COMPLETION.value} instead."
+                f"{resolved.value} is not available for this search ({reason}); answering "
+                f"with {SearchType.GRAPH_COMPLETION.value} instead."
             )
             # Payload.search_type records this. search() strips it; only_context
             # and verbose callers that parse shape must pin query_type.
