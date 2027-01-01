@@ -589,25 +589,37 @@ class SQLAlchemyAdapter:
 
             A dictionary of data results keyed by their unique identifiers.
         """
+        if not table_name.isidentifier():
+            raise ValueError("Invalid table name")
         async with self.engine.begin() as connection:
             query = f'SELECT * FROM "{table_name}"'
             if filters:
-                filter_conditions = " AND ".join(
-                    [
-                        f"{key} IN ({', '.join([f':{key}{i}' for i in range(len(value))])})"
-                        if isinstance(value, list)
-                        else f"{key} = :{key}"
-                        for key, value in filters.items()
-                    ]
-                )
-                query += f" WHERE {filter_conditions};"
-                query = text(query)
-                results = await connection.execute(query, filters)
+                conditions = []
+                params = {}
+                for key, value in filters.items():
+                    if not key.isidentifier():
+                        raise ValueError("Invalid filter key")
+                    if isinstance(value, list):
+                        if not value:
+                            conditions.append("1 = 0")
+                            continue
+                        placeholders = []
+                        for index, item in enumerate(value):
+                            param = f"{key}{index}"
+                            placeholders.append(f":{param}")
+                            params[param] = item
+                        conditions.append(f"{key} IN ({', '.join(placeholders)})")
+                    else:
+                        conditions.append(f"{key} = :{key}")
+                        params[key] = value
+                query += f" WHERE {' AND '.join(conditions)};"
+                results = await connection.execute(text(query), params)
             else:
                 query += ";"
-                query = text(query)
-                results = await connection.execute(query)
-            return {result["data_id"]: result["status"] for result in results}
+                results = await connection.execute(text(query))
+            return {
+                result["data_id"]: result["status"] for result in results.mappings()
+            }
 
     async def get_all_data_from_table(self, table_name: str, schema: str = "public"):
         """

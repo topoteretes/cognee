@@ -419,3 +419,52 @@ async def test_a_failed_evidence_delete_rolls_the_data_delete_back(tmp_path, mon
 
     assert await _data_count(adapter, data_id) == 1
     await adapter.engine.dispose()
+
+
+class TestGetDataFilters:
+    """get_data() list filters, row mapping, and identifier validation."""
+
+    def _seed(self, adapter):
+        async def run():
+            async with adapter.engine.begin() as conn:
+                await conn.execute(
+                    text("CREATE TABLE data_probe (data_id TEXT, status TEXT)")
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO data_probe VALUES "
+                        "('a', 'done'), ('b', 'pending'), ('c', 'done')"
+                    )
+                )
+
+        asyncio.run(run())
+
+    def test_list_filter_returns_matching_rows(self, tmp_path):
+        adapter = _make_sqlite_adapter(tmp_path)
+        self._seed(adapter)
+        result = asyncio.run(
+            adapter.get_data("data_probe", {"status": ["done", "pending"]})
+        )
+        assert result == {"a": "done", "b": "pending", "c": "done"}
+
+    def test_scalar_and_empty_list_filters(self, tmp_path):
+        adapter = _make_sqlite_adapter(tmp_path)
+        self._seed(adapter)
+        assert asyncio.run(adapter.get_data("data_probe", {"status": "done"})) == {
+            "a": "done",
+            "c": "done",
+        }
+        assert asyncio.run(adapter.get_data("data_probe", {"status": []})) == {}
+        assert asyncio.run(adapter.get_data("data_probe")) == {
+            "a": "done",
+            "b": "pending",
+            "c": "done",
+        }
+
+    def test_invalid_identifiers_are_rejected(self, tmp_path):
+        adapter = _make_sqlite_adapter(tmp_path)
+        self._seed(adapter)
+        with pytest.raises(ValueError, match="Invalid table name"):
+            asyncio.run(adapter.get_data('data_probe"; DROP TABLE data_probe; --'))
+        with pytest.raises(ValueError, match="Invalid filter key"):
+            asyncio.run(adapter.get_data("data_probe", {"status = 'done' OR 1": 1}))
