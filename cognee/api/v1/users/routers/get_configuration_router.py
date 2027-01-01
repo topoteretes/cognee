@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Form, Path
+from fastapi import APIRouter, Depends, Path
 from pydantic import Field
 
 from cognee.api.DTO import InDTO
@@ -23,21 +23,19 @@ logger = get_logger()
 
 class StorePrincipalConfigurationPayloadDTO(InDTO):
     name: str = Field(
-        default=(Form(..., description="Name of the configuration to store"),),
+        ...,
         examples=["default_llm_settings"],
         description=(
             "Name of the configuration to store. If a configuration with this name already "
-            "exists for the user it is updated in place. Always provide a value: omitting it "
-            "results in a server error."
+            "exists for the user it is updated in place."
         ),
     )
     config: dict = Field(
-        default=(Form(..., description="The configuration data to store as a JSON object"),),
+        ...,
         examples=[{"llm_model": "openai/gpt-4o-mini", "chunk_size": 4096}],
         description=(
             "The configuration data to store as a JSON object (e.g. a KG schema, LLM settings, "
-            "or ingestion parameters). Always provide a value: omitting it results in a server "
-            "error."
+            "or ingestion parameters)."
         ),
     )
 
