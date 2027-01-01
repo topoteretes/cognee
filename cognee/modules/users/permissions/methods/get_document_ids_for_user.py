@@ -1,12 +1,7 @@
 from uuid import UUID
 
-from sqlalchemy import select
-
-from cognee.infrastructure.databases.relational import get_relational_engine
+from cognee.infrastructure.databases.exceptions import EntityNotFoundError
 from cognee.modules.data.methods import get_dataset_data
-from cognee.modules.data.models import Dataset
-
-from ...models import ACL, Permission
 
 
 async def get_document_ids_for_user(
@@ -14,6 +9,8 @@ async def get_document_ids_for_user(
 ) -> list[str]:
     """
         Return a list of document ids for which the user has read permission.
+        Includes access inherited from roles, tenants and the user's agents,
+        limited to the user's active tenant.
         If dataset_ids are specified, return only documents from those datasets
         (still restricted to the ones the user can actually read).
     Args:
@@ -23,21 +20,17 @@ async def get_document_ids_for_user(
     Returns:
         list[str]: List of document ids for which the user has read permission
     """
-    db_engine = get_relational_engine()
+    # Imported here to avoid circular imports between the users packages.
+    from cognee.modules.users.permissions.methods.get_readable_datasets import (
+        get_readable_datasets,
+    )
 
-    async with db_engine.get_async_session() as session:
-        # Datasets the user has read permission for, regardless of ownership.
-        readable_dataset_ids = (
-            await session.scalars(
-                select(Dataset.id)
-                .join(ACL.dataset)
-                .join(ACL.permission)
-                .where(
-                    ACL.principal_id == user_id,
-                    Permission.name == "read",
-                )
-            )
-        ).all()
+    try:
+        datasets = await get_readable_datasets(user_id)
+    except EntityNotFoundError:
+        return []
+
+    readable_dataset_ids = [dataset.id for dataset in datasets]
 
     if dataset_ids is not None:
         # Keep only the requested datasets the user is allowed to read.
@@ -46,8 +39,6 @@ async def get_document_ids_for_user(
             dataset_id for dataset_id in readable_dataset_ids if dataset_id in requested
         ]
 
-    # get_dataset_data opens its own session per call; run these AFTER ours is
-    # closed so we never hold two pooled connections at once (#4197 class).
     document_ids = []
     for dataset_id in readable_dataset_ids:
         data_list = await get_dataset_data(dataset_id)
