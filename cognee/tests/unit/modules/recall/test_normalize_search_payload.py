@@ -243,3 +243,16 @@ def test_chunk_result_without_score_has_none_score():
     items = normalize_search_payload(payload)
 
     assert [item.score for item in items] == [None, None]
+
+
+def test_chunk_result_with_boolean_score_has_none_score():
+    """Boolean values should not be treated as numeric retrieval scores."""
+    for score in (True, False):
+        payload = SearchResultPayload(
+            completion=[{"text": "chunk", "score": score}],
+            search_type=SearchType.CHUNKS,
+        )
+
+        items = normalize_search_payload(payload)
+
+        assert items[0].score is None
