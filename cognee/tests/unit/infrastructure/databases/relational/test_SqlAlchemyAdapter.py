@@ -461,14 +461,54 @@ class TestGetDataFilters:
             "c": "done",
         }
 
-    def test_invalid_identifiers_are_rejected(self, tmp_path):
+    def test_quoted_identifiers_stay_compatible(self, tmp_path):
+        """Hyphenated / digit-led / reserved names work via quote-escaping."""
+        adapter = _make_sqlite_adapter(tmp_path)
+
+        async def seed():
+            async with adapter.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        'CREATE TABLE "my-table" '
+                        '(data_id TEXT, status TEXT, "tenant-id" TEXT, "order" TEXT)'
+                    )
+                )
+                await conn.execute(
+                    text(
+                        'INSERT INTO "my-table" VALUES '
+                        "('a', 'done', 't1', 'x'), ('b', 'pending', 't2', 'y')"
+                    )
+                )
+
+        asyncio.run(seed())
+        assert asyncio.run(adapter.get_data("my-table", {"tenant-id": "t1"})) == {
+            "a": "done"
+        }
+        assert asyncio.run(adapter.get_data("my-table", {"order": "y"})) == {
+            "b": "pending"
+        }
+        # Schema-qualified names quote each part (SQLite's main schema here).
+        assert asyncio.run(adapter.get_data("main.my-table")) == {
+            "a": "done",
+            "b": "pending",
+        }
+        # An embedded quote is escaped, so it names a (missing) table rather
+        # than breaking out into a second statement.
+        from sqlalchemy.exc import OperationalError
+
+        with pytest.raises(OperationalError, match="no such table"):
+            asyncio.run(adapter.get_data('my-table"; DROP TABLE "my-table"; --'))
+        assert asyncio.run(adapter.get_data("my-table")) == {
+            "a": "done",
+            "b": "pending",
+        }
+
+    def test_tuple_filter_expands_like_a_list(self, tmp_path):
         adapter = _make_sqlite_adapter(tmp_path)
         self._seed(adapter)
-        with pytest.raises(ValueError, match="Invalid table name"):
-            asyncio.run(adapter.get_data('data_probe"; DROP TABLE data_probe; --'))
-        with pytest.raises(ValueError, match="Invalid filter key"):
-            asyncio.run(adapter.get_data("data_probe", {"status = 'done' OR 1": 1}))
-
+        result = asyncio.run(adapter.get_data("data_probe", {"status": ("done",)}))
+        assert result == {"a": "done", "c": "done"}
+        assert asyncio.run(adapter.get_data("data_probe", {"status": ()})) == {}
     def test_list_and_scalar_filters_do_not_collide_on_param_names(self, tmp_path):
         adapter = _make_sqlite_adapter(tmp_path)
 

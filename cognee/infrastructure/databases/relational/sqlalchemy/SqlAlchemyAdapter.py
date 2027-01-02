@@ -589,18 +589,26 @@ class SQLAlchemyAdapter:
 
             A dictionary of data results keyed by their unique identifiers.
         """
-        if not table_name.isidentifier():
-            raise ValueError("Invalid table name")
+        def quote_identifier(name: str) -> str:
+            # Identifiers are emitted double-quoted; doubling embedded quotes
+            # is what keeps a name from breaking out of the quoting. That
+            # preserves previously valid quoted names (hyphenated, digit-led)
+            # instead of narrowing to Python identifier rules.
+            if not name or "\x00" in name:
+                raise ValueError("Invalid identifier")
+            return '"' + name.replace('"', '""') + '"'
+
+        # A schema-qualified name (public.data) quotes each part separately.
+        quoted_table = ".".join(quote_identifier(part) for part in table_name.split("."))
         async with self.engine.begin() as connection:
-            query = f'SELECT * FROM "{table_name}"'
+            query = f"SELECT * FROM {quoted_table}"
             if filters:
                 conditions = []
                 params = {}
                 param_index = 0
                 for key, value in filters.items():
-                    if not key.isidentifier():
-                        raise ValueError("Invalid filter key")
-                    if isinstance(value, list):
+                    quoted_key = quote_identifier(key)
+                    if isinstance(value, (list, tuple)):
                         if not value:
                             conditions.append("1 = 0")
                             continue
@@ -610,11 +618,11 @@ class SQLAlchemyAdapter:
                             param_index += 1
                             placeholders.append(f":{param}")
                             params[param] = item
-                        conditions.append(f'"{key}" IN ({", ".join(placeholders)})')
+                        conditions.append(f"{quoted_key} IN ({', '.join(placeholders)})")
                     else:
                         param = f"p{param_index}"
                         param_index += 1
-                        conditions.append(f'"{key}" = :{param}')
+                        conditions.append(f"{quoted_key} = :{param}")
                         params[param] = value
                 query += f" WHERE {' AND '.join(conditions)};"
                 results = await connection.execute(text(query), params)
