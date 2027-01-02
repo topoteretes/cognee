@@ -514,6 +514,7 @@ def _collect_sessions(ctx: _Ctx, cutoff: datetime, opts: dict) -> list[dict]:
     records = []
     projects = [p.lower() for p in opts["projects"]]
     for row, detail in zip(rows, details):
+        ctx.details[str(row.get("session_id") or "")] = detail
         rec = summarize_session(row, detail, opts["roots"])
         hay = f"{rec['project']}\n{rec['cwd']}".lower()
         if projects and not any(p in hay for p in projects):
@@ -660,11 +661,19 @@ def _collect_timeline(
             }
         )
     for sess in sessions:
-        for prompt in sess["prompts"]:
-            if needle in prompt.lower():
+        for qa in ctx.details.get(sess["session_id"], {}).get("qas") or []:
+            if not isinstance(qa, dict):
+                continue
+            prompt = _one_line(qa.get("question"))
+            when = (
+                parse_time(qa.get("prompt_time"))
+                or parse_time(qa.get("time"))
+                or parse_time(sess.get("last_activity_at"))
+            )
+            if prompt and needle in prompt.lower() and (when is None or when >= cutoff):
                 events.append(
                     {
-                        "time": sess.get("last_activity_at"),
+                        "time": when.isoformat() if when else None,
                         "kind": "prompt",
                         "session_id": sess["session_id"],
                         "project": sess["project"],
@@ -672,7 +681,7 @@ def _collect_timeline(
                         "text": prompt[:PASSAGE_CHARS],
                     }
                 )
-    events.sort(key=lambda e: e["time"] or "")
+    events.sort(key=lambda e: parse_time(e["time"]) or datetime.min.replace(tzinfo=timezone.utc))
     return events
 
 

@@ -266,6 +266,50 @@ class TestRender:
         assert ("recall_graph", "postgres", ("agent_sessions",), recap.TIMELINE_TOP_K) in api.calls
         assert "[learned" in out["markdown"] and "[asked" in out["markdown"]
 
+    def test_timeline_uses_turn_times_and_keeps_public_prompts(self):
+        api = FakeApi(
+            rows=[_row("hermes_a")],
+            details={
+                "hermes_a": {
+                    "qas": [
+                        {"question": "postgres old", "prompt_time": _iso(48), "time": _iso(47)},
+                        {
+                            "question": "postgres offset",
+                            "prompt_time": "2026-10-15T13:00:00+05:00",
+                            "time": _iso(1),
+                        },
+                        {
+                            "question": "postgres answer time",
+                            "prompt_time": "invalid",
+                            "time": _iso(3),
+                        },
+                        {"question": "postgres legacy"},
+                    ]
+                }
+            },
+            recall=[{"text": "# Session learning (session hermes_a)\nPostgres context"}],
+        )
+        out = _run(api, kind="timeline", topic="postgres", since="24h")
+        assert out["json"]["sessions"][0]["prompts"] == [
+            "postgres old",
+            "postgres offset",
+            "postgres answer time",
+            "postgres legacy",
+        ]
+        events = out["json"]["events"]
+        assert [e["text"] for e in events] == [
+            "postgres offset",
+            "postgres answer time",
+            "Postgres context",
+            "postgres legacy",
+        ]
+        assert [recap.parse_time(e["time"]) for e in events] == [
+            NOW - timedelta(hours=4),
+            NOW - timedelta(hours=3),
+            NOW - timedelta(hours=1),
+            NOW - timedelta(hours=1),
+        ]
+
     def test_timeline_needs_a_topic(self):
         with pytest.raises(ValueError, match="topic"):
             _run(FakeApi(), kind="timeline")

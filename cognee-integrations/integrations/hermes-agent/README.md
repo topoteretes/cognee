@@ -875,8 +875,10 @@ topic. Only sessions recorded into that dataset are listed, so on a shared serve
 a recap never shows other users' conversations; `--all-sessions` adds other
 clients' sessions in it (Claude Code, Codex). The server cannot filter sessions
 by dataset, so a recap reads up to 2,500 of the newest sessions and says so when
-it had more. The same recaps are available to the agent as the `cognee_recap`
-tool.
+it had more. Timeline prompts use their submission time, or their answer time
+when the submission time is unavailable; older entries without either use the
+session's last activity time. The same recaps are available to the agent as the
+`cognee_recap` tool.
 
 `keys` manages the API keys of your cognee plugin agents (Claude Code, Codex, …):
 every machine a plugin runs on holds its own key for that plugin's agent, and the
