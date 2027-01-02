@@ -557,7 +557,11 @@ def _event_row(calendar_id: str, calendar_name: str, event: dict) -> dict:
     title = event.get("summary") or "(no title)"
     lines = [f"Calendar event: {title}", f"Calendar: {calendar_name}"]
     start, end = event.get("start") or {}, event.get("end") or {}
-    if start.get("date"):
+    if event.get("endTimeUnspecified"):
+        # Google still sends an end for compatibility when the end is unspecified.
+        when = f"all day, {start['date']}" if start.get("date") else _when(start)
+        lines.append(f"When: {when}, end unspecified")
+    elif start.get("date"):
         # A confirmed event always has an end, so a missing one is a bug to see, not hide.
         lines.append(f"When: {_all_day(start['date'], end['date'])}")
     else:
