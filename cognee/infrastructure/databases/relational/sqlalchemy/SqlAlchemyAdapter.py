@@ -589,25 +589,48 @@ class SQLAlchemyAdapter:
 
             A dictionary of data results keyed by their unique identifiers.
         """
+
+        def quote_identifier(name: str) -> str:
+            # Identifiers are emitted double-quoted; doubling embedded quotes
+            # is what keeps a name from breaking out of the quoting. That
+            # preserves previously valid quoted names (hyphenated, digit-led)
+            # instead of narrowing to Python identifier rules.
+            if not name or "\x00" in name:
+                raise ValueError("Invalid identifier")
+            return '"' + name.replace('"', '""') + '"'
+
+        # A schema-qualified name (public.data) quotes each part separately.
+        quoted_table = ".".join(quote_identifier(part) for part in table_name.split("."))
         async with self.engine.begin() as connection:
-            query = f'SELECT * FROM "{table_name}"'
+            query = f"SELECT * FROM {quoted_table}"
             if filters:
-                filter_conditions = " AND ".join(
-                    [
-                        f"{key} IN ({', '.join([f':{key}{i}' for i in range(len(value))])})"
-                        if isinstance(value, list)
-                        else f"{key} = :{key}"
-                        for key, value in filters.items()
-                    ]
-                )
-                query += f" WHERE {filter_conditions};"
-                query = text(query)
-                results = await connection.execute(query, filters)
+                conditions = []
+                params = {}
+                param_index = 0
+                for key, value in filters.items():
+                    quoted_key = quote_identifier(key)
+                    if isinstance(value, (list, tuple)):
+                        if not value:
+                            conditions.append("1 = 0")
+                            continue
+                        placeholders = []
+                        for item in value:
+                            param = f"p{param_index}"
+                            param_index += 1
+                            placeholders.append(f":{param}")
+                            params[param] = item
+                        conditions.append(f"{quoted_key} IN ({', '.join(placeholders)})")
+                    else:
+                        param = f"p{param_index}"
+                        param_index += 1
+                        conditions.append(f"{quoted_key} = :{param}")
+                        params[param] = value
+                query += f" WHERE {' AND '.join(conditions)};"
+                results = await connection.execute(text(query), params)
             else:
                 query += ";"
-                query = text(query)
-                results = await connection.execute(query)
-            return {result["data_id"]: result["status"] for result in results}
+                results = await connection.execute(text(query))
+            return {result["data_id"]: result["status"] for result in results.mappings()}
 
     async def get_all_data_from_table(self, table_name: str, schema: str = "public"):
         """
