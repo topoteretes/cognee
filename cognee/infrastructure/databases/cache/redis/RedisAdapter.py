@@ -378,7 +378,10 @@ class RedisAdapter(CacheDBInterface):
     async def get_qa_entries_range(
         self, user_id: str, session_id: str, start: int, end: int
     ) -> list[SessionQAEntry]:
-        if start == end:
+        # Positions are [start, end); a non-positive width is empty. Without
+        # this, end <= start (e.g. end=0) computes a negative LRANGE stop,
+        # which Redis reads from the tail and widens the range instead.
+        if end <= start:
             return []
         return [
             SessionQAEntry(**entry)

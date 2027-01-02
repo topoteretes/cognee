@@ -882,3 +882,16 @@ async def test_get_agent_trace_session_open_ended_and_empty_range(adapter):
     assert [entry.trace_id for entry in entries] == ["t1", "t2"]
     assert await adapter.get_agent_trace_session("u1", "s1", start=0, end=0) == []
     assert await adapter.get_agent_trace_session("u1", "s1", start=2, end=2) == []
+
+
+@pytest.mark.asyncio
+async def test_get_qa_entries_range_empty_and_reversed_ranges(adapter):
+    """[start, end) with end <= start is empty, matching the trace reader."""
+    for index in range(3):
+        await adapter.create_qa_entry("u1", "s1", f"Q{index}", "C", "A", qa_id=f"id{index}")
+
+    entries = await adapter.get_qa_entries_range("u1", "s1", 1, 3)
+    assert [entry.qa_id for entry in entries] == ["id1", "id2"]
+    assert await adapter.get_qa_entries_range("u1", "s1", 0, 0) == []
+    assert await adapter.get_qa_entries_range("u1", "s1", 2, 0) == []
+    assert await adapter.get_qa_entries_range("u1", "s1", 0, -1) == []
