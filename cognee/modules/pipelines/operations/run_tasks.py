@@ -588,7 +588,13 @@ async def run_tasks(
                         PIPELINE_RUN_ERRORED,
                         user,
                         additional_properties=telemetry_properties
-                        | telemetry_exception_properties(error),
+                        | telemetry_exception_properties(error)
+                        # A follow-on close: the caller stopped this run because of a
+                        # failure it already has, so it is counted apart.
+                        | {
+                            "closed_with_cause": isinstance(error, GeneratorExit)
+                            and root_error is not error
+                        },
                     )
 
                 await log_pipeline_run_error(

@@ -247,6 +247,7 @@ class PipelineRunEvent(CloudEvent):
 
 class PipelineRunErroredEvent(PipelineRunEvent, ErrorEvent):
     recovered_at_startup: bool | None = None  # set only by abandoned-run recovery
+    closed_with_cause: bool | None = None  # follow-on of a failure the caller already has
 
 
 class PipelineItemErroredEvent(PipelineRunEvent, DataItemFields, ErrorEvent):
