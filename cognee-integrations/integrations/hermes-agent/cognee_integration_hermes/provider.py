@@ -452,6 +452,7 @@ class CogneeMemoryProvider(MemoryProvider):
         # watermark already makes improve incremental, but each call still costs.
         self._stored_lock = threading.Lock()
         self._stored_since_improve = 0
+        self._stored_generation = 0
 
     @property
     def name(self) -> str:
@@ -1339,22 +1340,25 @@ class CogneeMemoryProvider(MemoryProvider):
 
     def _note_stored(self, cognee_session_id: str, count: int = 1) -> None:
         """Count an entry that reached the current session's cache."""
-        if cognee_session_id and cognee_session_id == self._session_cognee_id:
-            with self._stored_lock:
+        with self._stored_lock:
+            if cognee_session_id and cognee_session_id == self._session_cognee_id:
                 self._stored_since_improve += count
 
-    def _stored_snapshot(self) -> int:
+    def _stored_snapshot(self) -> tuple[int, int]:
         with self._stored_lock:
-            return self._stored_since_improve
+            return self._stored_generation, self._stored_since_improve
 
-    def _mark_improved(self, snapshot: int) -> None:
-        """An improve bridged ``snapshot`` entries; later ones still count."""
+    def _mark_improved(self, snapshot: tuple[int, int]) -> None:
+        """An improve bridged its snapshot; later entries still count."""
+        generation, count = snapshot
         with self._stored_lock:
-            self._stored_since_improve = max(0, self._stored_since_improve - snapshot)
+            if generation == self._stored_generation:
+                self._stored_since_improve = max(0, self._stored_since_improve - count)
 
     def _reset_stored(self) -> None:
-        """A different cognee session: nothing of it has been stored yet."""
+        """A different cognee session: invalidate older improve snapshots."""
         with self._stored_lock:
+            self._stored_generation += 1
             self._stored_since_improve = 0
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
@@ -1376,7 +1380,7 @@ class CogneeMemoryProvider(MemoryProvider):
         # Nothing stored since the last improve (a compaction just bridged it,
         # or the session wrote nothing): the close still unregisters, but no
         # improve is paid for.
-        nothing_new = self._stored_snapshot() == 0
+        nothing_new = self._stored_snapshot()[1] == 0
         if nothing_new:
             logger.debug("Cognee session-end improve skipped: nothing new since the last one")
         if self._hand_off_session_close(improve=not nothing_new):
@@ -1411,6 +1415,8 @@ class CogneeMemoryProvider(MemoryProvider):
                 self._sync_thread,
             )
 
+            generation, _ = self._stored_snapshot()
+
             def _improve() -> None:
                 # The latest turn has to be in the session cache before it is bridged.
                 if sync_thread and sync_thread.is_alive():
@@ -1418,8 +1424,10 @@ class CogneeMemoryProvider(MemoryProvider):
                 # So must the turns buffered while the server was away.
                 self._drain_write_buffer(_DRAIN_BUDGET_SECS, session_id=session_id)
                 snapshot = self._stored_snapshot()
-                if snapshot == 0:
-                    # Nothing stored since the last improve: nothing to bridge.
+                if snapshot[0] != generation:
+                    # The old session may have received writes while draining.
+                    snapshot = (generation, 0)
+                elif snapshot[1] == 0:
                     logger.debug("Cognee pre-compress improve skipped: nothing new")
                     return
                 try:

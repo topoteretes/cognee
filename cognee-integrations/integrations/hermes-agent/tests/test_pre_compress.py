@@ -188,6 +188,44 @@ class TestNothingNewIsNotImproved(unittest.TestCase):
             provider.on_session_end(_MESSAGES)
             self.assertEqual(len(fake.kwargs_for("improve")), 2)
 
+    def test_delayed_compaction_does_not_consume_next_session_writes(self):
+        with fake_backend() as fake:
+            fake.gates["improve"] = threading.Event()
+            provider = make_provider(stored_since_improve=3)
+            provider.on_pre_compress(_MESSAGES)
+            self.assertTrue(fake.wait("improve", timeout=2.0))
+            provider.on_session_switch("s-2", reset=True)
+            provider.sync_turn("new", "answer")
+            provider._sync_thread.join(timeout=5.0)
+            fake.gates["improve"].set()
+            _settle(provider)
+            provider.on_session_end(_MESSAGES)
+            self.assertEqual(
+                [call["session_ids"] for call in fake.kwargs_for("improve")],
+                [["hermes_s-1"], ["hermes_s-2"]],
+            )
+
+    def test_switch_while_draining_still_improves_both_sessions(self):
+        with fake_backend() as fake:
+            draining, release = threading.Event(), threading.Event()
+            provider = make_provider(stored_since_improve=3)
+            original_drain = provider._drain_write_buffer
+
+            def drain(budget, session_id=""):
+                draining.set()
+                release.wait(timeout=5)
+                return original_drain(budget, session_id=session_id)
+
+            provider._drain_write_buffer = drain
+            provider.on_pre_compress(_MESSAGES)
+            self.assertTrue(draining.wait(timeout=2))
+            provider.on_session_switch("s-1", reset=True)
+            provider._note_stored(provider._session_cognee_id)
+            release.set()
+            _settle(provider)
+            provider.on_session_end(_MESSAGES)
+            self.assertEqual(len(fake.kwargs_for("improve")), 2)
+
     def test_a_handed_off_close_with_nothing_new_only_unregisters(self):
         with fake_backend():
             provider = make_provider(stored_since_improve=0, watcher_state_path=Path("/tmp/w.json"))
