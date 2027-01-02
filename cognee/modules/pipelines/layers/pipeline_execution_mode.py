@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable
 from typing import Any
 
@@ -25,6 +26,22 @@ AsyncGenLike = (
 # an in-flight task before it completes, silently aborting the background run. Tasks
 # remove themselves on done, so this set's size tracks currently-running pipelines.
 _BACKGROUND_PIPELINE_TASKS: set[asyncio.Task] = set()
+
+
+def _accepts_datasets(pipeline: Callable[..., Any]) -> bool | None:
+    """Whether ``pipeline(**params)`` can take a ``datasets`` keyword.
+
+    Returns ``None`` when the callable has no introspectable signature (e.g. some
+    builtins), so callers can fall back to the previous rule for those.
+    """
+    try:
+        parameters = inspect.signature(pipeline).parameters.values()
+    except (TypeError, ValueError):
+        return None
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD or parameter.name == "datasets"
+        for parameter in parameters
+    )
 
 
 async def run_pipeline_blocking(pipeline: AsyncGenLike, **params) -> dict[str, Any]:
@@ -85,8 +102,10 @@ async def run_pipeline_as_background_process(
     Args:
         pipeline (AsyncGenLike): The pipeline generator or callable producing async run information.
         **params: Arbitrary keyword arguments to be passed to the pipeline if it is callable.
-                  Expected to include "datasets", which may be a single dataset ID (str)
-                  or a list of dataset IDs.
+                  "datasets" may be a single dataset ID (str) or a list of dataset IDs. When it
+                  is omitted or empty, the datasets the user may write to are resolved here and
+                  each callable that accepts a "datasets" keyword is called once per dataset
+                  with that dataset as "datasets".
 
     Returns:
         Dict[str, Any]: A mapping of dataset_id -> initial run_info (with payload removed for serialization).
@@ -131,12 +150,16 @@ async def run_pipeline_as_background_process(
     # Every primed generator owns a run and must be closed if a later setup fails.
     pipeline_list = []
     try:
+        # Callables that take a "datasets" keyword are scoped to the dataset of their run.
+        # A callable without one (and not taking **kwargs) is called as before, without
+        # "datasets": passing a keyword it does not accept would raise TypeError.
+        accepts_datasets = _accepts_datasets(pipeline) if callable(pipeline) else False
         for dataset in datasets:
             call_params = dict(params)
-            if callable(pipeline):
-                # Scope each run to its own dataset. Without "datasets" in params the callable
-                # would resolve every writable dataset on every call and wait on the first
-                # dataset's lock, still held by the paused generator before it (#7503).
+            if accepts_datasets or (accepts_datasets is None and "datasets" in call_params):
+                # Without "datasets" in params the callable would resolve every writable
+                # dataset on every call and wait on the first dataset's lock, still held by
+                # the paused generator before it (#7503).
                 call_params["datasets"] = dataset
             pipeline_run = pipeline(**call_params) if callable(pipeline) else pipeline
             pipeline_list.append(pipeline_run)

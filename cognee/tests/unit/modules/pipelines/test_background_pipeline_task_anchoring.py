@@ -149,3 +149,69 @@ async def test_failed_handoff_closes_already_started_runs():
     with pytest.raises(ValueError, match="second dataset"):
         await run_pipeline_as_background_process(pipeline, datasets=["first", "second"])
     assert set(closed) == {"first", "second"}
+
+
+@pytest.mark.asyncio
+async def test_callable_without_datasets_keyword_is_called_without_it(monkeypatch):
+    """A callable that takes no ``datasets`` keyword is still called as before.
+
+    Passing ``datasets`` explicitly to such a callable has always raised TypeError; with
+    ``datasets`` omitted it was called without the keyword and never received one. The
+    background runner must not inject ``datasets`` into a callable that cannot accept it.
+    """
+    monkeypatch.setattr(pipeline_execution_mode, "push_to_queue", lambda *a, **k: None)
+    monkeypatch.setattr(
+        pipeline_execution_mode,
+        "get_authorized_existing_datasets",
+        AsyncMock(return_value=[SimpleNamespace(id="ds1")]),
+    )
+    received: list[dict] = []
+
+    async def pipeline(user=None):
+        received.append({"user": user})
+        yield _FakeRunInfo(dataset_id="ds1", payload=None, pipeline_run_id="run-ds1")
+
+    started = await run_pipeline_as_background_process(
+        pipeline, user=SimpleNamespace(id="test-user-id")
+    )
+
+    assert list(started) == ["ds1"]
+    assert received == [{"user": SimpleNamespace(id="test-user-id")}]
+    await asyncio.gather(*list(pipeline_execution_mode._BACKGROUND_PIPELINE_TASKS))
+
+
+@pytest.mark.asyncio
+async def test_callable_without_datasets_keyword_still_rejects_explicit_datasets():
+    # Unchanged contract: naming a dataset for a callable that does not accept ``datasets``
+    # has always raised TypeError from the call itself.
+    async def pipeline(user=None):
+        yield _FakeRunInfo(dataset_id="ds1")  # pragma: no cover
+
+    with pytest.raises(TypeError, match="unexpected keyword argument 'datasets'"):
+        await run_pipeline_as_background_process(pipeline, datasets=["ds1"])
+
+
+@pytest.mark.asyncio
+async def test_datasets_keyword_is_injected_for_kwargs_and_named_parameter_callables(monkeypatch):
+    monkeypatch.setattr(pipeline_execution_mode, "push_to_queue", lambda *a, **k: None)
+    monkeypatch.setattr(
+        pipeline_execution_mode,
+        "get_authorized_existing_datasets",
+        AsyncMock(return_value=[SimpleNamespace(id="ds1"), SimpleNamespace(id="ds2")]),
+    )
+    received = {"kwargs": [], "named": []}
+
+    async def with_kwargs(**kwargs):
+        received["kwargs"].append(kwargs["datasets"])
+        yield _FakeRunInfo(dataset_id=kwargs["datasets"], payload=None)
+
+    async def with_named(datasets=None, user=None):
+        received["named"].append(datasets)
+        yield _FakeRunInfo(dataset_id=datasets, payload=None)
+
+    for pipeline in (with_kwargs, with_named):
+        started = await run_pipeline_as_background_process(pipeline, user=SimpleNamespace(id="u"))
+        assert sorted(started) == ["ds1", "ds2"]
+        await asyncio.gather(*list(pipeline_execution_mode._BACKGROUND_PIPELINE_TASKS))
+
+    assert received == {"kwargs": ["ds1", "ds2"], "named": ["ds1", "ds2"]}
