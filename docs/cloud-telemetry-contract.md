@@ -97,7 +97,7 @@ variables are never sent.
 | Event | Fields |
 |---|---|
 | `Pipeline Run Started`, `Pipeline Run Completed` | pipeline run fields |
-| `Pipeline Run Errored` | pipeline run fields, error fields, `recovered_at_startup` (bool: abandoned-run recovery) |
+| `Pipeline Run Errored` | pipeline run fields, error fields, `recovered_at_startup` (bool: abandoned-run recovery), `closed_with_cause` (bool: follow-on close of a run stopped by another failure) |
 | `Pipeline Item Errored` | pipeline run fields, error fields, `item_count` (int), `item_loader` (loader registry name or `other`), `item_extension` (≤ 5 alphanumerics or `other`), `item_size_bucket`, `item_token_bucket` (closed size/token classes) |
 | `Incremental Update Run Started` | `dataset_id`, `data_id` (UUID or `""`) |
 | `Incremental Update Run Completed` | the above, `status` (`unchanged` / `incremental`), `regions`, `deleted_chunks`, `added_chunks`, `reused_chunks`, `redated_chunks`, `kept_chunks`, `reindexed_chunks`, `total_chunks` (ints) |

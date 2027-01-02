@@ -167,6 +167,8 @@ _EXCEPTION_TYPE = _closed_value("exception_type", "^[A-Za-z_][A-Za-z0-9_]*$")
 _EXCEPTION_CAUSE = _closed_value("exception_cause", "^[A-Za-z_][A-Za-z0-9_]*$", missing="none")
 _RUN_SCOPE = "coalesce(json_extract_string(properties, '$.pipeline_event_scope') = 'run', false)"
 _RECOVERED = "coalesce(json_extract_string(properties, '$.recovered_at_startup') = 'true', false)"
+# A run its caller closed because of another failure: not a second error.
+_FOLLOW_ON = "coalesce(json_extract_string(properties, '$.closed_with_cause') = 'true', false)"
 _EVENT_SCOPE = f"CASE WHEN {_RUN_SCOPE} OR {_RECOVERED} THEN 'run' ELSE 'legacy_item' END"
 
 # The HTTP status closest to a failure, when any error in its chain carried one
@@ -231,7 +233,8 @@ _RUNS_CTE = f"""
                max(event_timestamp) FILTER (
                    tracking_event IN ('Pipeline Run Completed', 'Pipeline Run Errored')
                    AND {_RUN_SCOPE} AND NOT {_RECOVERED}) AS ended_at,
-               bool_or({_RECOVERED}) AS recovered
+               bool_or({_RECOVERED}) AS recovered,
+               bool_or(tracking_event = 'Pipeline Run Errored' AND {_FOLLOW_ON}) AS follow_on
         FROM analytics.main.pipeline_events
         WHERE {_BASE_FILTER} AND tracking_event LIKE 'Pipeline Run%'
               AND {_RUN_ID} IS NOT NULL
@@ -264,6 +267,7 @@ QUERIES: dict[str, str] = {
                {_EXCEPTION_TYPE} AS exception_type,
                {_EXCEPTION_CAUSE} AS exception_cause,
                {_STATUS_CODE} AS status_code,
+               {_FOLLOW_ON} AS follow_on,
                count(*) AS errors,
                count(DISTINCT {_RUN_ID}) AS runs,
                count(DISTINCT {_IDENT}) AS distinct_identities
@@ -277,7 +281,8 @@ QUERIES: dict[str, str] = {
         SELECT day, version,
                count(*) AS runs_started,
                count(*) FILTER (completed AND NOT errored) AS runs_completed,
-               count(*) FILTER (errored) AS runs_errored,
+               count(*) FILTER (errored AND NOT follow_on) AS runs_errored,
+               count(*) FILTER (follow_on) AS runs_follow_on,
                count(*) FILTER (authoritative_start AND NOT completed AND NOT errored) AS runs_silent,
                count(*) FILTER (NOT authoritative_start AND NOT completed AND NOT errored) AS runs_unclassified
         FROM runs
@@ -297,7 +302,8 @@ QUERIES: dict[str, str] = {
             SELECT day, version, graph_provider, vector_provider, relational_provider, identity,
                    count(*) AS started,
                    count(*) FILTER (completed AND NOT errored) AS completed,
-                   count(*) FILTER (errored) AS errored,
+                   count(*) FILTER (errored AND NOT follow_on) AS errored,
+                   count(*) FILTER (follow_on) AS follow_on,
                    count(*) FILTER (NOT completed AND NOT errored) AS silent
             FROM runs
             WHERE day IS NOT NULL AND authoritative_start
@@ -307,6 +313,7 @@ QUERIES: dict[str, str] = {
                sum(started)::BIGINT AS runs_started,
                sum(completed)::BIGINT AS runs_completed,
                sum(errored)::BIGINT AS runs_errored,
+               sum(follow_on)::BIGINT AS runs_follow_on,
                sum(silent)::BIGINT AS runs_silent,
                count(DISTINCT identity) AS distinct_identities,
                count(DISTINCT identity) FILTER (silent > 0) AS identities_with_silent,
@@ -319,7 +326,8 @@ QUERIES: dict[str, str] = {
         SELECT ingestion_date AS day, {_VERSION} AS version, {_EVENT_SCOPE} AS event_scope,
                count(*) FILTER (tracking_event = 'Pipeline Run Started')   AS started,
                count(*) FILTER (tracking_event = 'Pipeline Run Completed') AS completed,
-               count(*) FILTER (tracking_event = 'Pipeline Run Errored')   AS errored,
+               count(*) FILTER (tracking_event = 'Pipeline Run Errored' AND NOT {_FOLLOW_ON}) AS errored,
+               count(*) FILTER (tracking_event = 'Pipeline Run Errored' AND {_FOLLOW_ON}) AS follow_on,
                count(DISTINCT {_IDENT}) FILTER (tracking_event = 'Pipeline Run Errored')
                    AS identities_with_errors
         FROM analytics.main.pipeline_events
@@ -383,7 +391,8 @@ QUERIES: dict[str, str] = {
                {_VERSION} AS version,
                count(*) FILTER (tracking_event = 'Pipeline Run Started') AS started_runs,
                count(*) FILTER (tracking_event = 'Pipeline Run Completed') AS completed_runs,
-               count(*) FILTER (tracking_event = 'Pipeline Run Errored') AS errored_runs,
+               count(*) FILTER (tracking_event = 'Pipeline Run Errored' AND NOT {_FOLLOW_ON}) AS errored_runs,
+               count(*) FILTER (tracking_event = 'Pipeline Run Errored' AND {_FOLLOW_ON}) AS follow_on_runs,
                count(DISTINCT {_IDENT}) AS distinct_identities
         FROM analytics.main.pipeline_events
         WHERE {_BASE_FILTER} AND tracking_event LIKE 'Pipeline Run%'

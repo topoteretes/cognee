@@ -84,3 +84,27 @@ async def test_a_plain_close_still_records_the_closure(paused_run):
     log_error.assert_awaited_once()
     assert isinstance(log_error.await_args.args[4], GeneratorExit)
     assert run_tasks_module._close_cause.get() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", [RuntimeError("indexing failed"), None])
+async def test_only_a_close_with_a_cause_is_flagged_as_follow_on(paused_run, monkeypatch, cause):
+    events = []
+    monkeypatch.setattr(
+        run_tasks_module,
+        "send_telemetry",
+        lambda name, _user, additional_properties=None: events.append(
+            (name, additional_properties)
+        ),
+    )
+    start, _log_error = paused_run
+    run = start()
+    await anext(run)
+
+    if cause is None:
+        await run.aclose()
+    else:
+        await run_tasks_module.close_run_with_cause(run, cause)
+
+    errored = [props for name, props in events if name == run_tasks_module.PIPELINE_RUN_ERRORED]
+    assert [props["closed_with_cause"] for props in errored] == [cause is not None]

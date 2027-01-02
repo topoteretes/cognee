@@ -85,6 +85,30 @@ class TelemetryAggregateExtractTest(unittest.TestCase):
             ],
         )
 
+    def test_a_follow_on_close_is_not_a_second_run_error(self):
+        def event(name, run_id, **extra):
+            properties = {"pipeline_run_id": run_id, "pipeline_event_scope": "run", **extra}
+            self._insert_event(f"Pipeline Run {name}", "1.6.22", properties)
+
+        # One failed build: the indexing run fails, then the cognify run is closed with it.
+        event("Started", "indexing")
+        event("Errored", "indexing")
+        event("Started", "cognify")
+        event("Errored", "cognify", closed_with_cause=True)
+
+        for query, errored, follow_on in (
+            ("pipeline_runs_daily", "runs_errored", "runs_follow_on"),
+            ("pipeline_runs_by_stack_daily", "runs_errored", "runs_follow_on"),
+            ("pipeline_outcomes_daily", "errored", "follow_on"),
+            ("provider_stack_daily", "errored_runs", "follow_on_runs"),
+        ):
+            rows = self._rows(query)
+            self.assertEqual(sum(row[errored] for row in rows), 1, query)
+            self.assertEqual(sum(row[follow_on] for row in rows), 1, query)
+
+        rows = self._rows("pipeline_error_types_daily")
+        self.assertEqual({row["follow_on"]: row["errors"] for row in rows}, {False: 1, True: 1})
+
     def test_error_types_are_class_names_or_buckets(self):
         self._insert_event("Pipeline Run Errored", "1.6.0", {"exception_type": "ValueError"})
         self._insert_event("Pipeline Run Errored", "1.6.0", {"exception_type": "ValueError"}, "b")
