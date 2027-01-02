@@ -388,6 +388,40 @@ async def test_get_agent_trace_session_range_returns_those_positions(adapter):
 
 
 @pytest.mark.asyncio
+async def test_get_agent_trace_session_start_without_end_reads_to_the_last_step(adapter):
+    """A start with no end reads from that position to the last step; it used to raise TypeError."""
+    for index in range(4):
+        await adapter.append_agent_trace_step(
+            "u1",
+            "s1",
+            trace_id=f"t{index}",
+            origin_function="plan_trip",
+            status="success",
+            session_feedback=f"step {index}.",
+        )
+
+    entries = await adapter.get_agent_trace_session("u1", "s1", start=2)
+    assert [entry.trace_id for entry in entries] == ["t2", "t3"]
+
+
+@pytest.mark.asyncio
+async def test_get_agent_trace_session_empty_range_returns_nothing(adapter):
+    """An empty range is empty, not the whole session: start=0, end=0 used to read LRANGE 0 -1."""
+    for index in range(3):
+        await adapter.append_agent_trace_step(
+            "u1",
+            "s1",
+            trace_id=f"t{index}",
+            origin_function="plan_trip",
+            status="success",
+            session_feedback=f"step {index}.",
+        )
+
+    assert await adapter.get_agent_trace_session("u1", "s1", start=0, end=0) == []
+    assert await adapter.get_agent_trace_session("u1", "s1", start=2, end=1) == []
+
+
+@pytest.mark.asyncio
 async def test_get_agent_trace_feedback_returns_feedback_only(adapter):
     """Trace feedback helper returns ordered feedback strings only."""
     await adapter.append_agent_trace_step(
