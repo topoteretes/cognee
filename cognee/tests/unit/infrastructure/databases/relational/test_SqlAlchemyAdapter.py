@@ -468,3 +468,54 @@ class TestGetDataFilters:
             asyncio.run(adapter.get_data('data_probe"; DROP TABLE data_probe; --'))
         with pytest.raises(ValueError, match="Invalid filter key"):
             asyncio.run(adapter.get_data("data_probe", {"status = 'done' OR 1": 1}))
+
+    def test_list_and_scalar_filters_do_not_collide_on_param_names(self, tmp_path):
+        adapter = _make_sqlite_adapter(tmp_path)
+
+        async def seed():
+            async with adapter.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "CREATE TABLE collision_probe "
+                        "(data_id TEXT, status TEXT, status0 TEXT)"
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO collision_probe VALUES "
+                        "('a', 'done', 'x'), ('b', 'pending', 'x'), "
+                        "('c', 'done', 'y'), ('d', 'x', 'x')"
+                    )
+                )
+
+        asyncio.run(seed())
+        result = asyncio.run(
+            adapter.get_data(
+                "collision_probe", {"status": ["done", "pending"], "status0": "x"}
+            )
+        )
+        assert result == {"a": "done", "b": "pending"}
+
+    def test_reserved_word_filter_key(self, tmp_path):
+        adapter = _make_sqlite_adapter(tmp_path)
+
+        async def seed():
+            async with adapter.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        'CREATE TABLE reserved_probe '
+                        '(data_id TEXT, status TEXT, "order" TEXT)'
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO reserved_probe VALUES "
+                        "('a', 'done', 'first'), ('b', 'pending', 'second')"
+                    )
+                )
+
+        asyncio.run(seed())
+        result = asyncio.run(
+            adapter.get_data("reserved_probe", {"order": "first"})
+        )
+        assert result == {"a": "done"}
