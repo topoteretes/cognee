@@ -589,6 +589,7 @@ class SQLAlchemyAdapter:
 
             A dictionary of data results keyed by their unique identifiers.
         """
+
         def quote_identifier(name: str) -> str:
             # Identifiers are emitted double-quoted; doubling embedded quotes
             # is what keeps a name from breaking out of the quoting. That
@@ -629,9 +630,7 @@ class SQLAlchemyAdapter:
             else:
                 query += ";"
                 results = await connection.execute(text(query))
-            return {
-                result["data_id"]: result["status"] for result in results.mappings()
-            }
+            return {result["data_id"]: result["status"] for result in results.mappings()}
 
     async def get_all_data_from_table(self, table_name: str, schema: str = "public"):
         """

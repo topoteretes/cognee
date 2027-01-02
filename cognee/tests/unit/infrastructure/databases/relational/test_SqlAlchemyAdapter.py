@@ -427,9 +427,7 @@ class TestGetDataFilters:
     def _seed(self, adapter):
         async def run():
             async with adapter.engine.begin() as conn:
-                await conn.execute(
-                    text("CREATE TABLE data_probe (data_id TEXT, status TEXT)")
-                )
+                await conn.execute(text("CREATE TABLE data_probe (data_id TEXT, status TEXT)"))
                 await conn.execute(
                     text(
                         "INSERT INTO data_probe VALUES "
@@ -442,9 +440,7 @@ class TestGetDataFilters:
     def test_list_filter_returns_matching_rows(self, tmp_path):
         adapter = _make_sqlite_adapter(tmp_path)
         self._seed(adapter)
-        result = asyncio.run(
-            adapter.get_data("data_probe", {"status": ["done", "pending"]})
-        )
+        result = asyncio.run(adapter.get_data("data_probe", {"status": ["done", "pending"]}))
         assert result == {"a": "done", "b": "pending", "c": "done"}
 
     def test_scalar_and_empty_list_filters(self, tmp_path):
@@ -481,12 +477,8 @@ class TestGetDataFilters:
                 )
 
         asyncio.run(seed())
-        assert asyncio.run(adapter.get_data("my-table", {"tenant-id": "t1"})) == {
-            "a": "done"
-        }
-        assert asyncio.run(adapter.get_data("my-table", {"order": "y"})) == {
-            "b": "pending"
-        }
+        assert asyncio.run(adapter.get_data("my-table", {"tenant-id": "t1"})) == {"a": "done"}
+        assert asyncio.run(adapter.get_data("my-table", {"order": "y"})) == {"b": "pending"}
         # Schema-qualified names quote each part (SQLite's main schema here).
         assert asyncio.run(adapter.get_data("main.my-table")) == {
             "a": "done",
@@ -509,16 +501,14 @@ class TestGetDataFilters:
         result = asyncio.run(adapter.get_data("data_probe", {"status": ("done",)}))
         assert result == {"a": "done", "c": "done"}
         assert asyncio.run(adapter.get_data("data_probe", {"status": ()})) == {}
+
     def test_list_and_scalar_filters_do_not_collide_on_param_names(self, tmp_path):
         adapter = _make_sqlite_adapter(tmp_path)
 
         async def seed():
             async with adapter.engine.begin() as conn:
                 await conn.execute(
-                    text(
-                        "CREATE TABLE collision_probe "
-                        "(data_id TEXT, status TEXT, status0 TEXT)"
-                    )
+                    text("CREATE TABLE collision_probe (data_id TEXT, status TEXT, status0 TEXT)")
                 )
                 await conn.execute(
                     text(
@@ -530,9 +520,7 @@ class TestGetDataFilters:
 
         asyncio.run(seed())
         result = asyncio.run(
-            adapter.get_data(
-                "collision_probe", {"status": ["done", "pending"], "status0": "x"}
-            )
+            adapter.get_data("collision_probe", {"status": ["done", "pending"], "status0": "x"})
         )
         assert result == {"a": "done", "b": "pending"}
 
@@ -542,10 +530,7 @@ class TestGetDataFilters:
         async def seed():
             async with adapter.engine.begin() as conn:
                 await conn.execute(
-                    text(
-                        'CREATE TABLE reserved_probe '
-                        '(data_id TEXT, status TEXT, "order" TEXT)'
-                    )
+                    text('CREATE TABLE reserved_probe (data_id TEXT, status TEXT, "order" TEXT)')
                 )
                 await conn.execute(
                     text(
@@ -555,7 +540,5 @@ class TestGetDataFilters:
                 )
 
         asyncio.run(seed())
-        result = asyncio.run(
-            adapter.get_data("reserved_probe", {"order": "first"})
-        )
+        result = asyncio.run(adapter.get_data("reserved_probe", {"order": "first"}))
         assert result == {"a": "done"}
