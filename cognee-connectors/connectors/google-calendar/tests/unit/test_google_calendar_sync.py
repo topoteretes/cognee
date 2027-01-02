@@ -183,6 +183,28 @@ def test_single_day_all_day_event_has_no_end(cal):
     assert " to " not in upserts[rid(holiday)]["content"].split("\n")[2]
 
 
+def test_timed_event_with_unspecified_end_only_renders_the_start(cal):
+    event = cal.put_event("primary", "Open-ended meeting", START, endTimeUnspecified=True)
+
+    upserts, _, _ = sync(cal, {})
+
+    assert upserts[rid(event)]["content"].splitlines()[2] == (
+        "When: 2026-10-12T10:00:00+05:30 (Asia/Kolkata), end unspecified"
+    )
+
+
+def test_all_day_event_with_unspecified_end_only_renders_the_first_day(cal):
+    event = cal.put_all_day(
+        "primary", "Open-ended offsite", "2026-11-08", days=3, endTimeUnspecified=True
+    )
+
+    upserts, _, _ = sync(cal, {})
+
+    assert upserts[rid(event)]["content"].splitlines()[2] == (
+        "When: all day, 2026-11-08, end unspecified"
+    )
+
+
 def test_working_location_events_are_skipped(cal):
     meeting = cal.put_event("primary", "Sync", START)
     cal.put_event("primary", "Office", START, eventType="workingLocation")
