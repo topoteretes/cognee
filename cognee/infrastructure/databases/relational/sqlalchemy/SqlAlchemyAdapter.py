@@ -596,6 +596,7 @@ class SQLAlchemyAdapter:
             if filters:
                 conditions = []
                 params = {}
+                param_index = 0
                 for key, value in filters.items():
                     if not key.isidentifier():
                         raise ValueError("Invalid filter key")
@@ -604,14 +605,17 @@ class SQLAlchemyAdapter:
                             conditions.append("1 = 0")
                             continue
                         placeholders = []
-                        for index, item in enumerate(value):
-                            param = f"{key}{index}"
+                        for item in value:
+                            param = f"p{param_index}"
+                            param_index += 1
                             placeholders.append(f":{param}")
                             params[param] = item
-                        conditions.append(f"{key} IN ({', '.join(placeholders)})")
+                        conditions.append(f'"{key}" IN ({", ".join(placeholders)})')
                     else:
-                        conditions.append(f"{key} = :{key}")
-                        params[key] = value
+                        param = f"p{param_index}"
+                        param_index += 1
+                        conditions.append(f'"{key}" = :{param}')
+                        params[param] = value
                 query += f" WHERE {' AND '.join(conditions)};"
                 results = await connection.execute(text(query), params)
             else:
