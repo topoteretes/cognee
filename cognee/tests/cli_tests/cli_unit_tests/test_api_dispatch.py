@@ -1,6 +1,7 @@
 """Unit tests for cognee.cli.api_dispatch."""
 
 import argparse
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -44,6 +45,40 @@ class TestDispatchRouting:
             dispatch(args)
 
         MockClient.assert_not_called()
+
+    @pytest.mark.parametrize("chunk_size", [None, 128, 0, -1])
+    def test_cognify_configured_chunk_size_reaches_http_request(self, chunk_size):
+        import httpx
+
+        from cognee.cli.api_client import CogneeApiClient
+        from cognee.cli.commands.cognify_command import CognifyCommand
+
+        parser = argparse.ArgumentParser()
+        CognifyCommand().configure_parser(parser)
+        parser.set_defaults(command="cognify", api_url="http://localhost:8000")
+        argv = ["--datasets", "docs", "--background", "--chunks-per-batch", "4"]
+        expected = {"datasets": ["docs"], "run_in_background": True, "chunks_per_batch": 4}
+        if chunk_size is not None:
+            argv += ["--chunk-size", str(chunk_size)]
+            expected["chunk_size"] = chunk_size
+
+        requests = []
+
+        def handle_request(request):
+            requests.append(request)
+            return httpx.Response(200, json={"status": "accepted"})
+
+        with (
+            httpx.Client(transport=httpx.MockTransport(handle_request)) as http,
+            patch.object(CogneeApiClient, "_get_client", return_value=http),
+        ):
+            dispatch(parser.parse_args(argv))
+
+        assert len(requests) == 1
+        request = requests[0]
+        assert request.method == "POST"
+        assert request.url.path == "/api/v1/cognify"
+        assert json.loads(request.content) == expected
 
     @patch("cognee.cli.api_dispatch.CogneeApiClient")
     def test_unsupported_command_raises(self, MockClient):

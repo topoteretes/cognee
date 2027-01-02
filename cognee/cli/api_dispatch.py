@@ -119,6 +119,7 @@ def _dispatch_cognify(client: CogneeApiClient, args: argparse.Namespace) -> None
     result = client.cognify(
         datasets=datasets,
         run_in_background=getattr(args, "background", False),
+        chunk_size=getattr(args, "chunk_size", None),
         chunks_per_batch=getattr(args, "chunks_per_batch", None),
     )
     if getattr(args, "background", False):

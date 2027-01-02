@@ -167,10 +167,14 @@ class CogneeApiClient:
         datasets: list[str] | None = None,
         run_in_background: bool = False,
         chunks_per_batch: int | None = None,
+        *,
+        chunk_size: int | None = None,
     ) -> dict:
         payload: dict[str, Any] = {"run_in_background": run_in_background}
         if datasets:
             payload["datasets"] = datasets
+        if chunk_size is not None:
+            payload["chunk_size"] = chunk_size
         if chunks_per_batch is not None:
             payload["chunks_per_batch"] = chunks_per_batch
         r = self._get_client().post(self._url("/api/v1/cognify"), json=payload)
