@@ -419,3 +419,143 @@ async def test_a_failed_evidence_delete_rolls_the_data_delete_back(tmp_path, mon
 
     assert await _data_count(adapter, data_id) == 1
     await adapter.engine.dispose()
+
+
+class TestGetDataFilters:
+    """get_data() list filters, row mapping, and identifier validation."""
+
+    def _seed(self, adapter):
+        async def run():
+            async with adapter.engine.begin() as conn:
+                await conn.execute(
+                    text("CREATE TABLE data_probe (data_id TEXT, status TEXT)")
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO data_probe VALUES "
+                        "('a', 'done'), ('b', 'pending'), ('c', 'done')"
+                    )
+                )
+
+        asyncio.run(run())
+
+    def test_list_filter_returns_matching_rows(self, tmp_path):
+        adapter = _make_sqlite_adapter(tmp_path)
+        self._seed(adapter)
+        result = asyncio.run(
+            adapter.get_data("data_probe", {"status": ["done", "pending"]})
+        )
+        assert result == {"a": "done", "b": "pending", "c": "done"}
+
+    def test_scalar_and_empty_list_filters(self, tmp_path):
+        adapter = _make_sqlite_adapter(tmp_path)
+        self._seed(adapter)
+        assert asyncio.run(adapter.get_data("data_probe", {"status": "done"})) == {
+            "a": "done",
+            "c": "done",
+        }
+        assert asyncio.run(adapter.get_data("data_probe", {"status": []})) == {}
+        assert asyncio.run(adapter.get_data("data_probe")) == {
+            "a": "done",
+            "b": "pending",
+            "c": "done",
+        }
+
+    def test_quoted_identifiers_stay_compatible(self, tmp_path):
+        """Hyphenated / digit-led / reserved names work via quote-escaping."""
+        adapter = _make_sqlite_adapter(tmp_path)
+
+        async def seed():
+            async with adapter.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        'CREATE TABLE "my-table" '
+                        '(data_id TEXT, status TEXT, "tenant-id" TEXT, "order" TEXT)'
+                    )
+                )
+                await conn.execute(
+                    text(
+                        'INSERT INTO "my-table" VALUES '
+                        "('a', 'done', 't1', 'x'), ('b', 'pending', 't2', 'y')"
+                    )
+                )
+
+        asyncio.run(seed())
+        assert asyncio.run(adapter.get_data("my-table", {"tenant-id": "t1"})) == {
+            "a": "done"
+        }
+        assert asyncio.run(adapter.get_data("my-table", {"order": "y"})) == {
+            "b": "pending"
+        }
+        # Schema-qualified names quote each part (SQLite's main schema here).
+        assert asyncio.run(adapter.get_data("main.my-table")) == {
+            "a": "done",
+            "b": "pending",
+        }
+        # An embedded quote is escaped, so it names a (missing) table rather
+        # than breaking out into a second statement.
+        from sqlalchemy.exc import OperationalError
+
+        with pytest.raises(OperationalError, match="no such table"):
+            asyncio.run(adapter.get_data('my-table"; DROP TABLE "my-table"; --'))
+        assert asyncio.run(adapter.get_data("my-table")) == {
+            "a": "done",
+            "b": "pending",
+        }
+
+    def test_tuple_filter_expands_like_a_list(self, tmp_path):
+        adapter = _make_sqlite_adapter(tmp_path)
+        self._seed(adapter)
+        result = asyncio.run(adapter.get_data("data_probe", {"status": ("done",)}))
+        assert result == {"a": "done", "c": "done"}
+        assert asyncio.run(adapter.get_data("data_probe", {"status": ()})) == {}
+    def test_list_and_scalar_filters_do_not_collide_on_param_names(self, tmp_path):
+        adapter = _make_sqlite_adapter(tmp_path)
+
+        async def seed():
+            async with adapter.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "CREATE TABLE collision_probe "
+                        "(data_id TEXT, status TEXT, status0 TEXT)"
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO collision_probe VALUES "
+                        "('a', 'done', 'x'), ('b', 'pending', 'x'), "
+                        "('c', 'done', 'y'), ('d', 'x', 'x')"
+                    )
+                )
+
+        asyncio.run(seed())
+        result = asyncio.run(
+            adapter.get_data(
+                "collision_probe", {"status": ["done", "pending"], "status0": "x"}
+            )
+        )
+        assert result == {"a": "done", "b": "pending"}
+
+    def test_reserved_word_filter_key(self, tmp_path):
+        adapter = _make_sqlite_adapter(tmp_path)
+
+        async def seed():
+            async with adapter.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        'CREATE TABLE reserved_probe '
+                        '(data_id TEXT, status TEXT, "order" TEXT)'
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO reserved_probe VALUES "
+                        "('a', 'done', 'first'), ('b', 'pending', 'second')"
+                    )
+                )
+
+        asyncio.run(seed())
+        result = asyncio.run(
+            adapter.get_data("reserved_probe", {"order": "first"})
+        )
+        assert result == {"a": "done"}
